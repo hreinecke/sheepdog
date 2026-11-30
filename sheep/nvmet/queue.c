@@ -572,7 +572,7 @@ void *uring_queue_thread(void *arg)
 	struct io_uring_sqe *pollin_sqe = NULL;
 	struct io_uring_sqe *io_evtfd_sqe = NULL;
 	sigset_t set;
-	int ret;
+	int ret, retry = RETRY_COUNT;
 
 	pthread_cleanup_push(pop_free, ep);
 
@@ -656,10 +656,23 @@ void *uring_queue_thread(void *arg)
 	skip_cqe:
 		if (ret == -EAGAIN || ret == -ETIME || ret == -EINPROGRESS) {
 			if (!ep->ctrl) {
+				if (--retry)
+					continue;
 				sd_err("qid %d no controller timeout",
 				       ep->qid);
 			} else if (!ep->ctrl->kato) {
-				/* KATO 0: keep-alive disabled, never time out */
+				/*
+				 * KATO 0: keep-alive disabled, never time
+				 * out. kato_countdown tracks the *last
+				 * negotiated* kato and gets reset to it on
+				 * every command (kato_reset_counter()), so
+				 * for a kato-less controller (e.g. the
+				 * discovery controller) it is pinned at 0;
+				 * falling through to the generic "ret < 0"
+				 * check below would wrongly kill the queue
+				 * on the very next idle poll.
+				 */
+				continue;
 			} else {
 				if (ep->qid != 0) {
 					if (ep->ctrl->kato_countdown)
@@ -680,9 +693,8 @@ void *uring_queue_thread(void *arg)
 			break;
 		}
 		if (ret < 0) {
-			int retry = ep->ctrl ?
-				ep->ctrl->kato_countdown : RETRY_COUNT;
-			ctrl_err(ep, "error %d retry %d", ret, retry);
+			ctrl_err(ep, "error %d retry %d", ret,
+				 ep->ctrl ? ep->ctrl->kato_countdown : retry);
 			break;
 		}
 	}
