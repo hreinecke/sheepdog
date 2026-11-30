@@ -439,6 +439,8 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 	ns = lookup_namespace(ep->ctrl, nsid);
 	if (!ns)
 		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+	if (!ns->registered)
+		return NVME_SC_NS_NOT_READY;
 
 	memset(&id, 0, sizeof(id));
 
@@ -532,6 +534,8 @@ static int handle_identify_ns_desc_list(struct nofuse_queue *ep, uint32_t nsid,
 	ns = lookup_namespace(ep->ctrl, nsid);
 	if (!ns)
 		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+	if (!ns->registered)
+		return NVME_SC_NS_NOT_READY;
 
 	memset(desc_list, 0, len);
 
@@ -604,6 +608,8 @@ static int handle_identify_cs_indep_ns(struct nofuse_queue *ep,
 	ns = lookup_namespace(ep->ctrl, nsid);
 	if (!ns)
 		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+	if (!ns->registered)
+		return NVME_SC_NS_NOT_READY;
 
 	memset(&id, 0, sizeof(id));
 	if (ep->ctrl->subsys->recycle_vid)
@@ -808,24 +814,10 @@ static int format_ana_log(struct nofuse_queue *ep,
 static int format_ns_chg_log(struct nofuse_queue *ep, void *data,
 			     off_t data_offset, size_t data_len)
 {
-	int len, log_len;
-	uint8_t *log_buf;
+	int log_len, ns_changed_log_len = sizeof(uint32_t) * 1024;
 
-	log_len = 1024 * sizeof(uint32_t);
-	log_buf = malloc(log_len);
-	if (!log_buf) {
-		ctrl_err(ep, "error allocating ana log");
-		return -ENOMEM;
-	}
-	memset(log_buf, 0, log_len);
-	len = configdb_ns_changed_log_entries(ep->ctrl->subsys->id,
-					      ep->ctrl->cntlid,
-					      log_buf, log_len);
-	if (len < 0) {
-		ctrl_err(ep, "error fetching ns changed log entries");
-		memset(log_buf, 0, log_len);
-	}
-
+	log_len = ns_changed_log_len;
+	pthread_mutex_lock(&ep->ctrl->ctrl_mutex);
 	if (log_len < data_offset) {
 		ctrl_err(ep, "offset %lu beyond log pag size %d",
 			 data_offset, log_len);
@@ -834,12 +826,13 @@ static int format_ns_chg_log(struct nofuse_queue *ep, void *data,
 		log_len += data_offset;
 		if (log_len > data_len)
 			log_len = data_len;
-		memcpy(data, log_buf + data_offset, log_len);
+		memcpy(data, ep->ctrl->ns_changed_log + data_offset, log_len);
 	}
 	ctrl_info(ep, "ns changed entries %ld offset %lu len %d",
-		  len / sizeof(uint32_t), data_offset, log_len);
-	free(log_buf);
+		  log_len / sizeof(uint32_t), data_offset, log_len);
+	memset(ep->ctrl->ns_changed_log, 0, ns_changed_log_len);
 	ep->ctrl->aen_masked &= ~NVME_AEN_CFG_NS_ATTR;
+	pthread_mutex_unlock(&ep->ctrl->ctrl_mutex);
 	return data_len;
 }
 
@@ -932,9 +925,15 @@ static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 		ctrl_err(ep, "invalid nsid %u", nsid);
 		return NVME_SC_INVALID_NS;
 	}
+	if (!qe->ns->registered) {
+		qe->ns = NULL;
+		return NVME_SC_NS_NOT_READY;
+	}
 
-	if (nofuse_node_in_recovery())
+	if (nofuse_node_in_recovery()) {
+		qe->ns = NULL;
 		return NVME_SC_ANA_TRANSITION;
+	}
 
 	qe->opcode = nvme_cmd_read;
 	qe->data_pos = le64toh(cmd->rw.slba) * qe->ns->blksize;
@@ -963,9 +962,15 @@ static int handle_write(struct nofuse_queue *ep, struct ep_qe *qe,
 		ctrl_err(ep, "invalid namespace %d", nsid);
 		return NVME_SC_INVALID_NS;
 	}
+	if (!qe->ns->registered) {
+		qe->ns = NULL;
+		return NVME_SC_NS_NOT_READY;
+	}
 
-	if (nofuse_node_in_recovery())
+	if (nofuse_node_in_recovery()) {
+		qe->ns = NULL;
 		return NVME_SC_ANA_TRANSITION;
+	}
 
 	qe->opcode = nvme_cmd_write;
 	qe->data_pos = le64toh(cmd->rw.slba) * qe->ns->blksize;
@@ -1022,9 +1027,15 @@ static int handle_dsm(struct nofuse_queue *ep, struct ep_qe *qe,
 		ctrl_err(ep, "dsm: invalid namespace %d", nsid);
 		return NVME_SC_INVALID_NS;
 	}
+	if (!qe->ns->registered) {
+		qe->ns = NULL;
+		return NVME_SC_NS_NOT_READY;
+	}
 
-	if (nofuse_node_in_recovery())
+	if (nofuse_node_in_recovery()) {
+		qe->ns = NULL;
 		return NVME_SC_ANA_TRANSITION;
+	}
 
 	qe->opcode = nvme_cmd_dsm;
 	qe->data_remaining = qe->data_len;
@@ -1143,6 +1154,10 @@ static int handle_flush(struct nofuse_queue *ep, struct ep_qe *qe,
 	if (!qe->ns) {
 		ctrl_err(ep, "flush: invalid namespace %d", nsid);
 		return NVME_SC_INVALID_NS;
+	}
+	if (!qe->ns->registered) {
+		qe->ns = NULL;
+		return NVME_SC_NS_NOT_READY;
 	}
 
 	ctrl_info(ep, "nsid %u tag %#x ccid %#x flush",

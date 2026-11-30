@@ -24,19 +24,6 @@ int configdb_get_subsys_attr(const char *nqn, const char *attr, char *buf);
 int configdb_set_subsys_attr(uint32_t subsys_id, const char *attr, const char *buf);
 int configdb_del_subsys(uint32_t id);
 
-int configdb_add_namespace(uint64_t oid, struct nofuse_namespace *ns);
-int configdb_lookup_namespace(const char *subsysnqn, uint32_t nsid,
-			      struct nofuse_namespace *ns);
-int configdb_get_namespace_attr(uint32_t subsys_id, uint32_t nsid,
-				const char *attr, char *buf);
-int configdb_set_namespace_attr(uint32_t subsys_id, uint32_t nsid,
-				const char *attr, const char *buf);
-int configdb_get_namespace_anagrp(const char *subsysnqn, uint32_t nsid,
-			       int *ana_grpid);
-int configdb_set_namespace_anagrp(const char *subsysnqn, uint32_t nsid,
-			       int ana_grpid);
-int configdb_del_namespace(uint32_t subsys_id, uint32_t nsid);
-
 int configdb_add_ana_group(unsigned int grpid);
 int configdb_del_ana_group(unsigned int grpid);
 

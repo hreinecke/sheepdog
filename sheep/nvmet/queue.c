@@ -830,28 +830,10 @@ void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
 
-void raise_aen(const char *subsysnqn, uint16_t cntlid, int level)
+static void _raise_aen(struct nofuse_queue *ep, int level)
 {
-	struct nofuse_subsystem *subsys =
-		lookup_subsystem_by_nqn(subsysnqn);
 	const char *aen_type = NULL;
-	struct nofuse_ctrl *ctrl;
-	struct nofuse_queue *ep = NULL;
 
-	if (!subsys)
-		return;
-	sd_mutex_lock(&subsys->cntlid_mutex);
-	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
-		if (!subsysnqn || strcmp(subsysnqn, subsys->nqn))
-			continue;
-		if (ctrl->cntlid != cntlid)
-			continue;
-		ep = ctrl->ep[0];
-		break;
-	}
-	sd_mutex_unlock(&subsys->cntlid_mutex);
-	if (!ep)
-		return;
 	switch (level) {
 	case NVME_AER_NOTICE_NS_CHANGED:
 		if (!(ep->ctrl->aen_masked & NVME_AEN_CFG_NS_ATTR)) {
@@ -887,4 +869,54 @@ void raise_aen(const char *subsysnqn, uint16_t cntlid, int level)
 		 */
 		eventfd_write(ep->io_evtfd, 1);
 	}
+}
+
+void raise_aen(const char *subsysnqn, uint16_t cntlid, int level)
+{
+	struct nofuse_subsystem *subsys =
+		lookup_subsystem_by_nqn(subsysnqn);
+	struct nofuse_ctrl *ctrl;
+	struct nofuse_queue *ep = NULL;
+
+	if (!subsys)
+		return;
+	sd_mutex_lock(&subsys->cntlid_mutex);
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
+		if (!subsysnqn || strcmp(subsysnqn, subsys->nqn))
+			continue;
+		if (ctrl->cntlid != cntlid)
+			continue;
+		ep = ctrl->ep[0];
+		break;
+	}
+	sd_mutex_unlock(&subsys->cntlid_mutex);
+	if (!ep)
+		return;
+	_raise_aen(ep, level);
+}
+
+void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid)
+{
+	struct nofuse_ctrl *ctrl;
+
+	sd_mutex_lock(&subsys->cntlid_mutex);
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
+		int i = 0;
+
+		pthread_mutex_lock(&ctrl->ctrl_mutex);
+		while (ctrl->ns_changed_log[i] != 0 &&
+			i < 1024)
+			i++;
+		if (i < 1024) {
+			ctrl->ns_changed_log[i] = nsid;
+		} else {
+			memset(ctrl->ns_changed_log, 0,
+			       sizeof(uint32_t) * 1024);
+			memset(ctrl->ns_changed_log, 0xff,
+			       sizeof(uint32_t));
+		}
+		pthread_mutex_unlock(&ctrl->ctrl_mutex);
+		_raise_aen(ctrl->ep[0], NVME_AER_NOTICE_NS_CHANGED);
+	}
+	sd_mutex_unlock(&subsys->cntlid_mutex);
 }

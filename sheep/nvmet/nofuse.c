@@ -267,10 +267,13 @@ static int register_vdi(struct nofuse_namespace *ns, bool unregister)
 		       ns->nsid, sd_strerror(ret));
 		ret = -ECOMM;
 	} else {
-		if (unregister)
+		if (unregister) {
 			ns->subsys->mnan--;
-		else
+			ns->subsys->nn--;
+		} else {
 			ns->subsys->mnan++;
+			ns->subsys->nn++;
+		}
 		ret = 0;
 	}
 	free(buf);
@@ -381,9 +384,8 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 {
 	struct nofuse_namespace *ns, *new = NULL;
 	struct sd_vnode *vnode;
-	bool do_register = false;
 	uint64_t oid;
-	int ret;
+	int ret = 0;
 
 	oid = vid_to_vdi_oid(nsid);
 	vnode = oid_to_first_vnode(oid, &this_ctx->vroot);
@@ -399,6 +401,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 	ns->blksize = NVME_BLOCK_SIZE;
 	ns->readonly = false;
 	ns->enabled = true;
+	ns->registered = false;
 	ns->ana_grpid = vnode->node->zone + 1;
 	memcpy(ns->uuid, inode->header.uuid, sizeof(ns->uuid));
 	ns->inode = inode;
@@ -409,15 +412,13 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 	ns->ops = vdi_register_ops();
 #endif
 
-	subsys->nn++;
 	sd_mutex_lock(&this_ctx->ns_lock);
 	new = rb_insert(&this_ctx->ns_root, ns, rb, ns_cmp);
 	if (new) {
 		if (memcmp(new->uuid, ns->uuid, sizeof(ns->uuid))) {
 			/* Namespace has changed */
 			sd_warn("Namespace '%06x' has changed", nsid);
-			ret = -1;
-			errno = EBUSY;
+			ret = -EBUSY;
 		} else {
 			/*
 			 * Can happen during start up: register_subsystems()'s
@@ -434,22 +435,26 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 			new->size = ns->size;
 			free(ns->inode);
 			free(ns);
-			ret = 0;
+			ns = NULL;
 		}
-	} else {
-		ret = configdb_add_namespace(oid, ns);
-		if (ret < 0) {
-			sd_warn("Failed to add namespace '%06x'", nsid);
-			rb_erase(&ns->rb, &this_ctx->ns_root);
-		} else
-			do_register = true;
 	}
 	sd_mutex_unlock(&this_ctx->ns_lock);
 
-	if (ret < 0)
+	if (ret < 0) {
+		raise_ns_changed_aen(subsys, ns->nsid);
 		free(ns);
-	else if (do_register)
+	} else if (ns) {
 		ret = register_vdi(ns, false);
+		if (ret < 0) {
+			sd_mutex_lock(&this_ctx->ns_lock);
+			rb_erase(&ns->rb, &this_ctx->ns_root);
+			sd_mutex_unlock(&this_ctx->ns_lock);
+			free(ns);
+		} else {
+			ns->registered = true;
+			raise_ns_changed_aen(subsys, ns->nsid);
+		}
+	}
 	return ret;
 }
 
@@ -476,10 +481,8 @@ static int unregister_namespace(uint32_t subsys_id, uint32_t nsid)
 		sd_warn("Failed to unregister namespace '%06x'", nsid);
 
 	sd_mutex_lock(&this_ctx->ns_lock);
-	ret = configdb_del_namespace(subsys_id, nsid);
-	if (ret < 0)
-		sd_warn("Failed to delete namespace '%06x'", nsid);
-	ns->subsys->nn--;
+	ns->registered = false;
+	raise_ns_changed_aen(ns->subsys, nsid);
 	free(ns->inode);
 	free(ns);
 	return ret;

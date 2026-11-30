@@ -261,6 +261,7 @@ struct nofuse_namespace {
 	unsigned int blksize;
 	bool readonly;
 	bool enabled;
+	bool registered;
 	struct sd_inode *inode;
 	struct sd_mutex inode_lock;
 	/*
@@ -302,6 +303,7 @@ struct nofuse_ctrl {
 	char hostnqn[MAX_NQN_SIZE + 1];
 	struct sd_inode *host_inode;
 	struct nofuse_queue *ep[NVMF_NUM_QUEUES + 1];
+	uint32_t ns_changed_log[1024];
 	const uint8_t *host_key;
 	size_t host_key_len;
 	uint8_t host_key_hash;
@@ -377,6 +379,7 @@ static inline uint32_t aen_pending(struct nofuse_ctrl *ctrl)
 }
 
 void raise_aen(const char *subsysnqn, uint16_t cntlid, int level);
+void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid);
 
 void get_random_bytes(uint8_t *bytes, uint32_t len);
 int auth_gen_session_key(struct nofuse_queue_auth *auth,
