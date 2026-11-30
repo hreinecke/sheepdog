@@ -284,28 +284,13 @@ static int tcp_init_listener(struct nofuse_port *port)
 	int listenfd;
 	int ret, reuse = 1;
 	struct addrinfo *ai, hints;
-	char bindaddr[256];
-	char trsvcid[32];
-	char adrfam_str[32];
+	const char *bindaddr = "0.0.0.0";
 	sa_family_t adrfam = AF_INET;
 
-	ret = configdb_get_port_attr(port->portid, "bindaddr", bindaddr);
-	if (ret < 0) {
-		port_err(port, "failed to get bindaddr, error %d", ret);
-		return ret;
-	}
-	ret = configdb_get_port_attr(port->portid, "trsvcid", trsvcid);
-	if (ret < 0) {
-		port_err(port, "failed to get trsvcid, errot %d", ret);
-		return ret;
-	}
-	ret = configdb_get_port_attr(port->portid, "adrfam", adrfam_str);
-	if (ret < 0) {
-		port_err(port, "failed to get adrfam, error %d", ret);
-		return ret;
-	}
-	if (!strcmp(adrfam_str, "ipv6"))
+	if (!strcmp(port->adrfam, "ipv6")) {
 		adrfam = AF_INET6;
+		bindaddr = "::";
+	}
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = adrfam;
@@ -313,7 +298,7 @@ static int tcp_init_listener(struct nofuse_port *port)
 	hints.ai_protocol = IPPROTO_TCP;
 	hints.ai_flags = AI_NUMERICSERV | AI_PASSIVE;
 
-	ret = getaddrinfo(bindaddr, trsvcid, &hints, &ai);
+	ret = getaddrinfo(bindaddr, port->trsvcid, &hints, &ai);
 	if (ret != 0) {
 		port_err(port, "getaddrinfo() failed: %s",
 			  gai_strerror(ret));
@@ -342,7 +327,7 @@ static int tcp_init_listener(struct nofuse_port *port)
 	ret = bind(listenfd, ai->ai_addr, ai->ai_addrlen);
 	if (ret < 0) {
 		port_err(port, "socket %s:%s bind error %d",
-			  bindaddr, trsvcid, errno);
+			  bindaddr, port->trsvcid, errno);
 		ret = -errno;
 		goto err_close;
 	}
@@ -356,7 +341,7 @@ static int tcp_init_listener(struct nofuse_port *port)
 		ret = -errno;
 		goto err_close;
 	}
-	port_info(port, "listening on %s:%s", bindaddr, trsvcid);
+	port_info(port, "listening on %s:%s", bindaddr, port->trsvcid);
 	port->transport.tcp.listenfd = listenfd;
 	return 0;
 err_close:

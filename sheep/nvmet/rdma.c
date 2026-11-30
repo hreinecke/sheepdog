@@ -351,32 +351,17 @@ out_destroy_comp:
 static int rdma_init_listener(struct nofuse_port *port)
 {
 	struct rdma_addrinfo *ai, hints, *tmp_ai;
-	char bindaddr[256];
-	char trsvcid[32];
-	char adrfam_str[32];
+	const char *bindaddr = "0.0.0.0";
 	sa_family_t adrfam = AF_INET;
 	struct rdma_cm_id *listener;
 	struct rdma_event_channel *ec;
 	int flags;
 	int ret;
 
-	ret = configdb_get_port_attr(port->portid, "bindaddr", bindaddr);
-	if (ret < 0) {
-		port_err(port, "failed to get bindaddr, error %d", ret);
-		return ret;
-	}
-	ret = configdb_get_port_attr(port->portid, "trsvcid", trsvcid);
-	if (ret < 0) {
-		port_err(port, "failed to get trsvcid, errot %d", ret);
-		return ret;
-	}
-	ret = configdb_get_port_attr(port->portid, "adrfam", adrfam_str);
-	if (ret < 0) {
-		port_err(port, "failed to get adrfam, error %d", ret);
-		return ret;
-	}
-	if (!strcmp(adrfam_str, "ipv6"))
+	if (!strcmp(port->adrfam, "ipv6")) {
 		adrfam = AF_INET6;
+		bindaddr = "::";
+	}
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = adrfam;
@@ -384,7 +369,7 @@ static int rdma_init_listener(struct nofuse_port *port)
 	hints.ai_port_space = RDMA_PS_TCP;
 	hints.ai_flags = RAI_FAMILY | RAI_NUMERICHOST | RAI_PASSIVE;
 
-	ret = rdma_getaddrinfo(bindaddr, trsvcid, &hints, &ai);
+	ret = rdma_getaddrinfo(bindaddr, port->trsvcid, &hints, &ai);
 	if (ret != 0) {
 		port_err(port, "getaddrinfo() failed: %s",
 			  gai_strerror(ret));
@@ -430,20 +415,21 @@ static int rdma_init_listener(struct nofuse_port *port)
 	ret = rdma_bind_addr(listener, ai->ai_src_addr);
 	if (ret) {
 		port_err(port, "failed to bind address to rdma port %s:%s",
-			 bindaddr, trsvcid);
+			 bindaddr, port->trsvcid);
 		goto out_destroy_id;
 	}
 
 	ret = rdma_listen(listener, BACKLOG);
 	if (ret) {
 		port_err(port, "failed to listen on rdma port %s:%s",
-			 bindaddr, trsvcid);
+			 bindaddr, port->trsvcid);
 		goto out_destroy_id;
 	}
 
 	port->transport.rdma.id = listener;
 	port->transport.rdma.ec = ec;
-	port_info(port, "listening on rdma port %s:%s", bindaddr, trsvcid);
+	port_info(port, "listening on rdma port %s:%s",
+		  bindaddr, port->trsvcid);
 
 	return 0;
 

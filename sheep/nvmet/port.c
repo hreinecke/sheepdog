@@ -36,6 +36,10 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 	port->portid = id;
 	if (traddr && !strchr(traddr, '.'))
 		adrfam = "ipv6";
+	strcpy(port->adrfam, adrfam);
+	strcpy(port->trtype, transport);
+	strcpy(port->traddr, traddr);
+	snprintf(port->trsvcid, sizeof(port->trsvcid), "%u", trsvcid);
 
 	ret = configdb_add_port(id, transport, traddr, adrfam, trsvcid);
 	if (ret < 0) {
@@ -59,6 +63,7 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 		treq = NULL;
 
 	if (tsas) {
+		strcpy(port->tsas, tsas);
 		ret = configdb_set_port_attr(port->portid, "tsas", tsas);
 		if (ret) {
 			port_err(port, "cannot set TSAS to '%s', error %d",
@@ -69,6 +74,7 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 			port->transport.tcp.tls = true;
 	}
 	if (treq) {
+		strcpy(port->treq, treq);
 		ret = configdb_set_port_attr(port->portid, "treq", treq);
 		if (ret) {
 			port_err(port, "cannot set TREQ to '%s', error %d",
@@ -185,13 +191,9 @@ int del_port(struct nofuse_port *port)
 
 static int start_listener(struct nofuse_port *port)
 {
-	char transport[8];
 	int ret;
 
-	ret = configdb_get_port_attr(port->portid, "trtype", transport);
-	if (ret < 0)
-		return ret;
-	if (!strcmp(transport, "rdma")) {
+	if (!strcmp(port->trtype, "rdma")) {
 #ifdef HAVE_RDMA
 		port->ops = rdma_register_ops();
 #else

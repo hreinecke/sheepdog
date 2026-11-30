@@ -281,6 +281,7 @@ struct nofuse_port {
 	void *(*thread_func)(void *);
 	struct list_head ep_list;
 	pthread_mutex_t ep_mutex;
+	int portid;
 	union {
 #ifdef HAVE_RDMA
 		struct {
@@ -293,7 +294,13 @@ struct nofuse_port {
 			bool tls;
 		} tcp;
 	} transport;
-	int portid;
+	struct list_head subsys_list;
+	char trtype[8];
+	char adrfam[8];
+	char treq[16];
+	char tsas[16];
+	char traddr[NVMF_TRADDR_SIZE];
+	char trsvcid[NVMF_TRSVCID_SIZE];
 };
 
 struct nofuse_ctrl {
@@ -439,6 +446,7 @@ struct nofuse_port *add_port(unsigned int id,const char *transport,
 int del_port(struct nofuse_port *port);
 int start_port(struct nofuse_port *port);
 int stop_port(struct nofuse_port *port);
+int port_disc_entries(const char *hostnqn, uint8_t *log, int log_len);
 int add_ana_group(int portid, int ana_grpid, int ana_state);
 int del_ana_group(int portid, int ana_grpid);
 
