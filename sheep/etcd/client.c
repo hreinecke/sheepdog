@@ -1100,6 +1100,14 @@ etcd_parse_member_response (struct json_object *etcd_resp, void *arg)
 		}
 
 		urls_obj = json_object_object_get(mb_obj, "clientURLs");
+		/*
+		 * A member that hasn't joined/started yet is listed with
+		 * "clientURLs": null rather than an empty array; json-c
+		 * represents that as a non-NULL json_type_null object, so
+		 * json_object_array_length() would assert on it below.
+		 */
+		if (!urls_obj || json_object_get_type(urls_obj) != json_type_array)
+			continue;
 		for (j = 0; j < json_object_array_length(urls_obj); j++) {
 			struct json_object *url_obj;
 			const char *url;
