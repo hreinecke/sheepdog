@@ -18,7 +18,7 @@ services:
         ipv4_address: ${SHEEP0_IP}
       sheep-br:
     volumes:
-      - ${STORE}/0:${SHEEP_STORE}
+      - sheep0-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7000:7000"
       - "127.0.0.1:8000:8000"
@@ -48,7 +48,7 @@ services:
         ipv4_address: ${SHEEP1_IP}
       sheep-br:
     volumes:
-      - ${STORE}/1:${SHEEP_STORE}
+      - sheep1-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7001:7000"
       - "127.0.0.1:8001:8001"
@@ -78,7 +78,7 @@ services:
         ipv4_address: ${SHEEP2_IP}
       sheep-br:
     volumes:
-      - ${STORE}/2:${SHEEP_STORE}
+      - sheep2-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7002:7000"
       - "127.0.0.1:8002:8002"
@@ -108,7 +108,7 @@ services:
         ipv4_address: ${SHEEP3_IP}
       sheep-br:
     volumes:
-      - ${STORE}/3:${SHEEP_STORE}
+      - sheep3-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7003:7000"
       - "127.0.0.1:8003:8003"
@@ -138,7 +138,7 @@ services:
         ipv4_address: ${SHEEP4_IP}
       sheep-br:
     volumes:
-      - ${STORE}/4:${SHEEP_STORE}
+      - sheep4-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7004:7000"
       - "127.0.0.1:8004:8004"
@@ -168,7 +168,7 @@ services:
         ipv4_address: ${SHEEP5_IP}
       sheep-br:
     volumes:
-      - ${STORE}/5:${SHEEP_STORE}
+      - sheep5-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7005:7000"
       - "127.0.0.1:8005:8005"
@@ -198,7 +198,7 @@ services:
         ipv4_address: ${SHEEP6_IP}
       sheep-br:
     volumes:
-      - ${STORE}/6:${SHEEP_STORE}
+      - sheep6-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7006:7000"
       - "127.0.0.1:8006:8006"
@@ -228,7 +228,7 @@ services:
         ipv4_address: ${SHEEP7_IP}
       sheep-br:
     volumes:
-      - ${STORE}/7:${SHEEP_STORE}
+      - sheep7-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7007:7000"
       - "127.0.0.1:8007:8007"
@@ -258,7 +258,7 @@ services:
         ipv4_address: ${SHEEP8_IP}
       sheep-br:
     volumes:
-      - ${STORE}/8:${SHEEP_STORE}
+      - sheep8-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7008:7000"
       - "127.0.0.1:8008:8008"
@@ -288,7 +288,7 @@ services:
         ipv4_address: ${SHEEP9_IP}
       sheep-br:
     volumes:
-      - ${STORE}/9:${SHEEP_STORE}
+      - sheep9-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7009:7000"
       - "127.0.0.1:8009:8009"
@@ -318,7 +318,7 @@ services:
         ipv4_address: ${SHEEP10_IP}
       sheep-br:
     volumes:
-      - ${STORE}/10:${SHEEP_STORE}
+      - sheep10-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7010:7000"
       - "127.0.0.1:8010:8010"
@@ -348,7 +348,7 @@ services:
         ipv4_address: ${SHEEP11_IP}
       sheep-br:
     volumes:
-      - ${STORE}/11:${SHEEP_STORE}
+      - sheep11-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7011:7000"
       - "127.0.0.1:8011:8011"
@@ -378,7 +378,7 @@ services:
         ipv4_address: ${SHEEP12_IP}
       sheep-br:
     volumes:
-      - ${STORE}/12:${SHEEP_STORE}
+      - sheep12-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7012:7000"
       - "127.0.0.1:8012:8012"
@@ -408,7 +408,7 @@ services:
         ipv4_address: ${SHEEP13_IP}
       sheep-br:
     volumes:
-      - ${STORE}/13:${SHEEP_STORE}
+      - sheep13-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7013:7000"
       - "127.0.0.1:8013:8013"
@@ -438,7 +438,7 @@ services:
         ipv4_address: ${SHEEP14_IP}
       sheep-br:
     volumes:
-      - ${STORE}/14:${SHEEP_STORE}
+      - sheep14-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7014:7000"
       - "127.0.0.1:8014:8014"
@@ -468,7 +468,7 @@ services:
         ipv4_address: ${SHEEP15_IP}
       sheep-br:
     volumes:
-      - ${STORE}/15:${SHEEP_STORE}
+      - sheep15-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7015:7000"
       - "127.0.0.1:8015:8015"
@@ -498,7 +498,7 @@ services:
         ipv4_address: ${SHEEP16_IP}
       sheep-br:
     volumes:
-      - ${STORE}/16:${SHEEP_STORE}
+      - sheep16-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7016:7000"
       - "127.0.0.1:8016:8016"
@@ -528,7 +528,7 @@ services:
         ipv4_address: ${SHEEP17_IP}
       sheep-br:
     volumes:
-      - ${STORE}/17:${SHEEP_STORE}
+      - sheep17-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7017:7000"
       - "127.0.0.1:8017:8017"
@@ -558,7 +558,7 @@ services:
         ipv4_address: ${SHEEP18_IP}
       sheep-br:
     volumes:
-      - ${STORE}/18:${SHEEP_STORE}
+      - sheep18-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7018:7000"
       - "127.0.0.1:8018:8018"
@@ -588,7 +588,7 @@ services:
         ipv4_address: ${SHEEP19_IP}
       sheep-br:
     volumes:
-      - ${STORE}/19:${SHEEP_STORE}
+      - sheep19-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7019:7000"
       - "127.0.0.1:8019:8019"
@@ -618,7 +618,7 @@ services:
         ipv4_address: ${SHEEP20_IP}
       sheep-br:
     volumes:
-      - ${STORE}/20:${SHEEP_STORE}
+      - sheep20-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7020:7000"
       - "127.0.0.1:8020:8020"
@@ -648,7 +648,7 @@ services:
         ipv4_address: ${SHEEP21_IP}
       sheep-br:
     volumes:
-      - ${STORE}/21:${SHEEP_STORE}
+      - sheep21-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7021:7000"
       - "127.0.0.1:8021:8021"
@@ -678,7 +678,7 @@ services:
         ipv4_address: ${SHEEP22_IP}
       sheep-br:
     volumes:
-      - ${STORE}/22:${SHEEP_STORE}
+      - sheep22-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7022:7000"
       - "127.0.0.1:8022:8022"
@@ -708,7 +708,7 @@ services:
         ipv4_address: ${SHEEP23_IP}
       sheep-br:
     volumes:
-      - ${STORE}/23:${SHEEP_STORE}
+      - sheep23-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7023:7000"
       - "127.0.0.1:8023:8023"
@@ -726,6 +726,152 @@ services:
       - SHEEP_TRSVCID=8023
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
+
+volumes:
+  sheep0-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/0
+  sheep1-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/1
+  sheep2-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/2
+  sheep3-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/3
+  sheep4-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/4
+  sheep5-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/5
+  sheep6-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/6
+  sheep7-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/7
+  sheep8-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/8
+  sheep9-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/9
+  sheep10-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/10
+  sheep11-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/11
+  sheep12-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/12
+  sheep13-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/13
+  sheep14-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/14
+  sheep15-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/15
+  sheep16-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/16
+  sheep17-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/17
+  sheep18-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/18
+  sheep19-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/19
+  sheep20-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/20
+  sheep21-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/21
+  sheep22-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/22
+  sheep23-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STORE}/23
 
 networks:
   etcd-br:
