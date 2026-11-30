@@ -1415,6 +1415,10 @@ static void *nofuse_main(void *arg)
 	}
 	strcpy(disc_subsys->nqn, NVME_DISC_SUBSYS_NAME);
 	disc_subsys->type = NVME_NQN_CUR;
+	disc_subsys->qid_max = 1;
+	sd_init_mutex(&disc_subsys->inode_lock);
+	sd_init_mutex(&disc_subsys->cntlid_mutex);
+	INIT_LIST_HEAD(&disc_subsys->ctrl_list);
 	sd_mutex_lock(&this_ctx->subsys_lock);
 	new = rb_insert(&this_ctx->subsys_root, disc_subsys,
 			rb, subsys_nqn_cmp);
