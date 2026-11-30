@@ -710,7 +710,7 @@ static int md_info(int argc, char **argv)
 		return node_md_info(&sd_nid);
 
 	rb_for_each_entry(n, &sd_nroot, rb) {
-		if (!raw_output)
+		if (!raw_output && !json_output)
 			fprintf(stdout, "Node %d:\n", i++);
 		ret = node_md_info(&n->nid);
 		if (ret != EXIT_SUCCESS)
