@@ -790,6 +790,13 @@ void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 	if (cntlid_min > cntlid_max)
 		return;
 	sd_mutex_lock(&subsys->cntlid_mutex);
+	/*
+	 * Disconnecting stale controllers is only needed when a bound is
+	 * narrowing; but the new bound must be stored unconditionally, or
+	 * an initial registration (subsys->cntlid_min/cntlid_max still
+	 * zero) or a widening update (more zones go away) would leave the
+	 * allocator stuck on the previous, possibly empty, range.
+	 */
 	if (cntlid_min > subsys->cntlid_min) {
 		list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
 			if (subsys != ctrl->subsys)
@@ -797,8 +804,8 @@ void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			if (ctrl->cntlid < cntlid_min)
 				disconnect_ctrl(ctrl);
 		}
-		subsys->cntlid_min = cntlid_min;
 	}
+	subsys->cntlid_min = cntlid_min;
 	if (cntlid_max < subsys->cntlid_max) {
 		list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
 			if (subsys != ctrl->subsys)
@@ -806,8 +813,8 @@ void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			if (ctrl->cntlid > cntlid_max)
 				disconnect_ctrl(ctrl);
 		}
-		subsys->cntlid_max = cntlid_max;
 	}
+	subsys->cntlid_max = cntlid_max;
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
 

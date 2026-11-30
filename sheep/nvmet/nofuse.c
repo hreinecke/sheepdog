@@ -104,8 +104,10 @@ int subsys_alloc_cntlid(struct nofuse_subsystem *subsys, uint16_t *cntlid)
 	int ret = 0;
 
 	if (*cntlid == 0xFFFF) {
+		/* cntlid_max is inclusive, but find_next_zero_bit()'s
+		 * size argument is an exclusive bound. */
 		c = find_next_zero_bit(subsys->cntlid_map,
-				       subsys->cntlid_max,
+				       subsys->cntlid_max + 1,
 				       subsys->cntlid_min);
 		if (c <= subsys->cntlid_max) {
 			atomic_set_bit(c, subsys->cntlid_map);
@@ -934,9 +936,13 @@ static void change_subsys_cntlid(struct nofuse_subsystem *subsys,
 		cntlid_max = 65519;
 	sd_debug("restricting cntlid for subsystem '%s' (%d zones) to %u-%u",
 		 subsys->nqn, nr_zones, cntlid_min, cntlid_max);
-	if (cntlid_min < subsys->cntlid_min)
-		/* need to disconnect the now-stale controllers */
-		terminate_stale_ctrls(subsys, cntlid_min, cntlid_max);
+	/*
+	 * Always apply the new range, not just when it shrinks: on initial
+	 * registration subsys->cntlid_min/cntlid_max are still zero, so a
+	 * guard here would skip setting them and leave cntlid allocation
+	 * stuck at the empty [0, 0) range forever.
+	 */
+	terminate_stale_ctrls(subsys, cntlid_min, cntlid_max);
 }
 
 static void process_node_event(struct nofuse_event *ev)
