@@ -4,6 +4,18 @@ ENV="etcd-cluster.env"
 SHEEP="sheep-cluster.yaml"
 DOG=../dog/dog
 
+eval $(grep -E '^(SHEEP_STORE|STORE)=' $ENV)
+
+# The sheepN-data volume bind-mounts ${STORE}/<node> from the host, but
+# unlike a plain compose bind-mount, a named volume's bind driver_opts
+# won't auto-create a missing source -- it just fails the 'up' below.
+# ${STORE} defaults to /var/lib/sheep, which the invoking user typically
+# can't create or write to directly, so create the node directories from
+# a throwaway container instead -- dockerd itself runs as root and can
+# always create its own bind-mount sources.
+echo "mkdir -p /store/0 /store/1 /store/2 /store/3 /store/4" | \
+    docker run -i --rm --volume ${STORE}:/store busybox
+
 for node in $(seq 0 4); do
     docker compose --env-file ${ENV} -f ${SHEEP} up -d sheep${node}
 done

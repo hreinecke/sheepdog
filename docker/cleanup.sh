@@ -19,4 +19,6 @@ if [[ -d ${STORE} ]]; then
     echo 'rm -rf /store/[0-9] /store/[0-9][0-9]' | \
 	docker run -i --rm --volume ${STORE}:/store busybox 2> /dev/null
 fi
-docker exec sheepdog-etcd-etcd0-1 etcdctl del --prefix sheepdog
+if docker ps --filter name=sheepdog-etcd-etcd0-1 --format '{{.Names}}' | grep -q .; then
+    docker exec sheepdog-etcd-etcd0-1 etcdctl del --prefix sheepdog
+fi
