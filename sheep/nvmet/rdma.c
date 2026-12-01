@@ -357,7 +357,7 @@ static int rdma_init_listener(struct nofuse_port *port)
 	int flags;
 	int ret;
 
-	if (!strcmp(port->disc.adrfam, "ipv6")) {
+	if (port->disc.adrfam == NVMF_ADDR_FAMILY_IP6) {
 		adrfam = AF_INET6;
 		bindaddr = "::";
 	}

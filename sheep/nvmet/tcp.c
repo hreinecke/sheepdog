@@ -286,7 +286,7 @@ static int tcp_init_listener(struct nofuse_port *port)
 	const char *bindaddr = "0.0.0.0";
 	sa_family_t adrfam = AF_INET;
 
-	if (!strcmp(port->disc.adrfam, "ipv6")) {
+	if (port->disc.adrfam == NVMF_ADDR_FAMILY_IP6) {
 		adrfam = AF_INET6;
 		bindaddr = "::";
 	}

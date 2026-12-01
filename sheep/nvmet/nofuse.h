@@ -277,8 +277,8 @@ struct nofuse_namespace {
 struct nofuse_disc_port {
 	struct list_node node;
 	uint16_t portid;
-	char trtype[8];
-	char adrfam[8];
+	uint8_t trtype;
+	uint8_t adrfam;
 	char traddr[NVMF_TRADDR_SIZE];
 	char trsvcid[NVMF_TRSVCID_SIZE];
 	char treq[16];
@@ -448,10 +448,10 @@ int del_subsys(const char *nqn);
 
 struct nofuse_disc_port *lookup_disc_port(unsigned int portid);
 struct nofuse_disc_port *add_disc_port(uint16_t portid,
-		const char *transport, const char *traddr,
-		const char *adrfam, unsigned int trsvcid, const char *tsas);
+		uint8_t transport, const char *traddr,
+		uint8_t adrfam, unsigned int trsvcid, const char *tsas);
 void del_disc_port(struct nofuse_disc_port *port);
-struct nofuse_port *add_port(unsigned int id, const char *transport,
+struct nofuse_port *add_port(unsigned int id, uint8_t transport,
 			     const char *trmode, const char *traddr,
 			     int trsvcid, int tls_keyring);
 int del_port(struct nofuse_port *port);

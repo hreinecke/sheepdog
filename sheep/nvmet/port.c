@@ -36,17 +36,17 @@ struct nofuse_disc_port *lookup_disc_port(unsigned int portid)
 	return disc_port;
 }
 
-static struct nofuse_disc_port *_disc_port_lookup(const char *transport,
-		const char *traddr, const char *adrfam, unsigned int trsvcid)
+static struct nofuse_disc_port *_disc_port_lookup(uint8_t transport,
+		const char *traddr, uint8_t adrfam, unsigned int trsvcid)
 {
 	struct nofuse_disc_port *disc_port = NULL, *d;
 	char t[NVMF_TRSVCID_SIZE];
 
 	snprintf(t, sizeof(t), "%u", trsvcid);
 	list_for_each_entry(d, &disc_port_list, node) {
-		if (!strcmp(d->trtype, transport) &&
+		if (d->trtype == transport &&
+		    d->adrfam == adrfam &&
 		    !strcmp(d->traddr, traddr) &&
-		    !strcmp(d->adrfam, adrfam) &&
 		    !strcmp(d->trsvcid, t)) {
 			disc_port = d;
 			break;
@@ -56,8 +56,8 @@ static struct nofuse_disc_port *_disc_port_lookup(const char *transport,
 }
 
 struct nofuse_disc_port *add_disc_port(uint16_t portid,
-		const char *transport, const char *traddr,
-		const char *adrfam, unsigned int trsvcid, const char *tsas)
+		uint8_t transport, const char *traddr,
+		uint8_t adrfam, unsigned int trsvcid, const char *tsas)
 {
 	struct nofuse_disc_port *disc_port;
 
@@ -67,9 +67,9 @@ struct nofuse_disc_port *add_disc_port(uint16_t portid,
 		disc_port = xzalloc(sizeof(*disc_port));
 		if (!disc_port)
 			goto out_unlock;
-		strcpy(disc_port->trtype, transport);
+		disc_port->trtype = transport;
+		disc_port->adrfam = adrfam;
 		strcpy(disc_port->traddr, traddr);
-		strcpy(disc_port->adrfam, adrfam);
 		snprintf(disc_port->trsvcid, sizeof(disc_port->trsvcid),
 			"%u", trsvcid);
 		if (tsas)
@@ -93,12 +93,12 @@ void del_disc_port(struct nofuse_disc_port *disc_port)
 	free(disc_port);
 }
 
-struct nofuse_port *add_port(unsigned int id, const char *transport,
+struct nofuse_port *add_port(unsigned int id, uint8_t transport,
 			     const char *tsas, const char *traddr,
 			     int trsvcid, int tls_keyring)
 {
 	struct nofuse_port *port;
-	const char *adrfam = "ipv4";
+	uint8_t adrfam = NVMF_ADDR_FAMILY_IP4;
 	const char *treq = "required";
 
 	port = malloc(sizeof(*port));
@@ -108,9 +108,9 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 	port->transport.tcp.listenfd = -1;
 	port->portid = id;
 	if (traddr && !strchr(traddr, '.'))
-		adrfam = "ipv6";
-	strcpy(port->disc.adrfam, adrfam);
-	strcpy(port->disc.trtype, transport);
+		adrfam = NVMF_ADDR_FAMILY_IP6;
+	port->disc.adrfam = adrfam;
+	port->disc.trtype = transport;
 	strcpy(port->disc.traddr, traddr);
 	snprintf(port->disc.trsvcid, sizeof(port->disc.trsvcid),
 		 "%u", trsvcid);
@@ -121,14 +121,14 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 			treq = "not required";
 			tsas = "tls1.3";
 		}
-	} else if (!strcmp(transport, "tcp"))
+	} else if (transport == NVMF_TRTYPE_TCP)
 		tsas = NULL;
 	else
 		treq = NULL;
 
 	if (tsas) {
 		strcpy(port->disc.tsas, tsas);
-		if (!strcmp(transport, "tcp"))
+		if (transport == NVMF_TRTYPE_TCP)
 			port->transport.tcp.tls = true;
 	}
 	if (treq) {
@@ -236,7 +236,7 @@ static int start_listener(struct nofuse_port *port)
 {
 	int ret;
 
-	if (!strcmp(port->disc.trtype, "rdma")) {
+	if (port->disc.trtype == NVMF_TRTYPE_RDMA) {
 #ifdef HAVE_RDMA
 		port->ops = rdma_register_ops();
 #else
@@ -358,27 +358,8 @@ void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
 	strncpy(entry->traddr, port->traddr, sizeof(entry->traddr));
 	strncpy(entry->trsvcid, port->trsvcid, sizeof(entry->trsvcid));
 
-	if (!strcmp(port->trtype, "tcp"))
-		entry->trtype = NVMF_TRTYPE_TCP;
-	else if (!strcmp(port->trtype, "fc"))
-		entry->trtype = NVMF_TRTYPE_FC;
-	else if (!strcmp(port->trtype, "rdma"))
-		entry->trtype = NVMF_TRTYPE_RDMA;
-	else
-		entry->trtype = NVMF_TRTYPE_LOOP;
-
-	if (!strcmp(port->adrfam, ADRFAM_STR_IPV4))
-		entry->adrfam = NVMF_ADDR_FAMILY_IP4;
-	else if (!strcmp(port->adrfam, ADRFAM_STR_IPV6))
-		entry->adrfam = NVMF_ADDR_FAMILY_IP6;
-	else if (!strcmp(port->adrfam, ADRFAM_STR_FC))
-		entry->adrfam = NVMF_ADDR_FAMILY_FC;
-	else if (!strcmp(port->adrfam, ADRFAM_STR_IB))
-		entry->adrfam = NVMF_ADDR_FAMILY_IB;
-	else if (!strcmp(port->adrfam, ADRFAM_STR_PCI))
-		entry->adrfam = NVMF_ADDR_FAMILY_PCI;
-	else
-		entry->adrfam = NVMF_ADDR_FAMILY_LOOP;
+	entry->trtype = port->trtype;
+	entry->adrfam = port->adrfam;
 
 	entry->treq = NVMF_TREQ_NOT_SPECIFIED;
 	if (!strcmp(port->treq, "required"))

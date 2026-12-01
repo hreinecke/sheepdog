@@ -49,7 +49,7 @@ struct nofuse_context {
 	struct list_head event_list;
 	struct sd_mutex event_lock;
 	char *dbname;
-	char *transport;
+	uint8_t transport;
 	char *tsas;
 	char *traddr;
 	int tls_keyring;
@@ -745,10 +745,11 @@ retry:
 	vls = (struct vdi_lock_state *)buf;
 	for (int i = 0; i < rsp->data_length; i += sizeof(*vls)) {
 		struct sd_node *node, node_key;
-		const char *transport = "tcp";
+		uint8_t transport = NVMF_TRTYPE_TCP;
+		const char *tr_str = "tcp";
 		char *tsas;
 		char *traddr;
-		const char *adrfam = "ipv4";
+		uint8_t adrfam = NVMF_ADDR_FAMILY_IP4;
 		uint16_t trsvcid;
 
 		if (rsp->data_length - i < sizeof(*vls))
@@ -772,11 +773,13 @@ retry:
 			vls++;
 			continue;
 		}
-		if (tsas && strcmp(tsas, "tls1.3"))
-			transport = "rdma";
+		if (tsas && strcmp(tsas, "tls1.3")) {
+			transport = NVMF_TRTYPE_RDMA;
+			tr_str = "rdma";
+		}
 
 		if (!strchr(traddr, '.'))
-			adrfam = "ipv6";
+			adrfam = NVMF_ADDR_FAMILY_IP6;
 		if (lock_state == LOCK_STATE_LOCKED) {
 			sd_warn("nsid %"PRIx32" locked, disabling", ns->nsid);
 			vls++;
@@ -785,20 +788,20 @@ retry:
 			uint16_t portid = node->zone + 1;
 
 			sd_debug("adding port %d (%s:%s:%d)",
-				 portid, transport, traddr, trsvcid);
+				 portid, tr_str, traddr, trsvcid);
 			port = add_disc_port(portid, transport, traddr,
 					     adrfam, trsvcid, tsas);
 			if (!port) {
 				sd_warn("cannot add port '%s:%s:%d'",
-					transport, traddr, trsvcid);
+					tr_str, traddr, trsvcid);
 				if (traddr)
 					free(traddr);
 				vls++;
 				continue;
 			}
 		} else {
-			sd_debug("removing port %d (%s:%d)",
-				 node->zone + 1, traddr, trsvcid);
+			sd_debug("removing port %d (%s:%s:%d)",
+				 node->zone + 1, tr_str, traddr, trsvcid);
 			port = lookup_disc_port(node->zone + 1);
 			if (port)
 				del_disc_port(port);
@@ -1268,8 +1271,6 @@ static void nofuse_cleanup(void *arg)
 	rb_destroy(&ctx->subsys_root, struct nofuse_subsystem, rb);
 	if (ctx->traddr)
 		free(ctx->traddr);
-	if (ctx->transport)
-		free(ctx->transport);
 	if (ctx->tsas)
 		free(ctx->tsas);
 	free(ctx->dbname);
@@ -1302,7 +1303,8 @@ static void *nofuse_main(void *arg)
 	ctx->portid = agid;
 
 	sd_debug("register nvmet '%s' port traddr '%s' trsvcid '%d'",
-		 ctx->transport, ctx->traddr, ctx->trsvcid);
+		 ctx->transport == NVMF_TRTYPE_TCP ? "tcp" : "rdma",
+		 ctx->traddr, ctx->trsvcid);
 	port = add_port(agid, ctx->transport, ctx->tsas, ctx->traddr,
 			ctx->trsvcid, ctx->tls_keyring);
 	if (!port) {
@@ -1413,17 +1415,19 @@ int nofuse_init(const char *transport, const char *tsas,
 	if (!ctx)
 		return -1;
 	memset(ctx, 0, sizeof(struct nofuse_context));
-	if (strcmp(transport, "tcp") && strcmp(transport, "rdma")) {
+	if (!strcmp(transport, "tcp")) {
+		ctx->transport = NVMF_TRTYPE_TCP;
+	} else if (!strcmp(transport, "rdma")) {
+		ctx->transport = NVMF_TRTYPE_RDMA;
+	} else {
 		sd_err("Invalid transport '%s'", transport);
 		free(ctx);
 		return -1;
 	}
-	ctx->transport = strdup(transport);
 	if (tsas) {
-		if (!strcmp(transport, "tcp")) {
+		if (ctx->transport == NVMF_TRTYPE_TCP) {
 			if (strncmp(tsas, "tls", 3)) {
 				sd_err("invalid transport mode '%s'", tsas);
-				free(ctx->transport);
 				free(ctx);
 				return -1;
 			}
@@ -1434,13 +1438,12 @@ int nofuse_init(const char *transport, const char *tsas,
 			    strcmp(tsas, "ib") &&
 			    strcmp(tsas, "iwarp")) {
 				sd_err("invalid transport mode '%s'", tsas);
-				free(ctx->transport);
 				free(ctx);
 				return -1;
 			}
 			ctx->tsas = strdup(tsas);
 		}
-	} else if (!strcmp(transport, "rdma"))
+	} else if (ctx->transport == NVMF_TRTYPE_RDMA)
 		ctx->tsas = strdup("roce");
 	ctx->traddr = strdup(traddr);
 	ctx->trsvcid = trsvcid;
