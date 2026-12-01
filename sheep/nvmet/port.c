@@ -21,12 +21,6 @@ static struct sd_mutex disc_port_list_mutex = SD_MUTEX_INITIALIZER;
 
 static void *run_port(void *arg);
 
-/* subsystem reachable through a port */
-struct port_subsys {
-	struct list_node node;
-	uint32_t subsys_id;
-};
-
 struct nofuse_disc_port *lookup_disc_port(unsigned int portid)
 {
 	struct nofuse_disc_port *disc_port = NULL, *d;
@@ -73,7 +67,6 @@ struct nofuse_disc_port *add_disc_port(uint16_t portid,
 		disc_port = xzalloc(sizeof(*disc_port));
 		if (!disc_port)
 			goto out_unlock;
-		INIT_LIST_HEAD(&disc_port->subsys_list);
 		strcpy(disc_port->trtype, transport);
 		strcpy(disc_port->traddr, traddr);
 		strcpy(disc_port->adrfam, adrfam);
@@ -92,50 +85,12 @@ out_unlock:
 
 void del_disc_port(struct nofuse_disc_port *disc_port)
 {
-	struct port_subsys *ps, *_ps;
-
 	if (!disc_port)
 		return;
 	sd_mutex_lock(&disc_port_list_mutex);
 	list_del(&disc_port->node);
 	sd_mutex_unlock(&disc_port_list_mutex);
-	list_for_each_entry_safe(ps, _ps, &disc_port->subsys_list, node) {
-		list_del(&ps->node);
-		free(ps);
-	}
 	free(disc_port);
-}
-
-int port_add_subsys(struct nofuse_disc_port *port, uint32_t subsys_id)
-{
-	struct port_subsys *ps;
-
-	if (!port)
-		return -ENODEV;
-	list_for_each_entry(ps, &port->subsys_list, node) {
-		if (ps->subsys_id == subsys_id)
-			return 0;
-	}
-	ps = xzalloc(sizeof(*ps));
-	if (!ps)
-		return -ENOMEM;
-	ps->subsys_id = subsys_id;
-	INIT_LIST_NODE(&ps->node);
-	list_add_tail(&ps->node, &port->subsys_list);
-	return 0;
-}
-
-void port_del_subsys(struct nofuse_disc_port *port, uint32_t subsys_id)
-{
-	 struct port_subsys *ps, *_ps;
-
-	 list_for_each_entry_safe(ps, _ps, &port->subsys_list, node) {
-		 if (ps->subsys_id == subsys_id) {
-			 list_del(&ps->node);
-			 free(ps);
-			 break;
-		 }
-	 }
 }
 
 struct nofuse_port *add_port(unsigned int id, const char *transport,
@@ -150,7 +105,6 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 	if (!port)
 		return NULL;
 	memset(port, 0, sizeof(*port));
-	INIT_LIST_HEAD(&port->disc.subsys_list);
 	port->transport.tcp.listenfd = -1;
 	port->portid = id;
 	if (traddr && !strchr(traddr, '.'))
@@ -389,10 +343,12 @@ static void *run_port(void *arg)
 	return NULL;
 }
 
-static void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
-			      struct nofuse_disc_port *port,
-			      struct nofuse_subsystem *subsys)
+void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
+		       struct nofuse_disc_port *port,
+		       struct nofuse_subsystem *subsys)
 {
+	if (!entry)
+		return;
 	memset(entry, 0, sizeof(*entry));
 	entry->cntlid = (uint16_t)NVME_CNTLID_DYNAMIC;
 	entry->asqsz = htole16(NVMF_AQ_DEPTH);
@@ -456,10 +412,8 @@ static void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
 }
 
 /*
- * Discovery log entries for 'hostnqn': every port's subsys_list entry
- * whose subsystem still exists and permits this host
- * (subsys_host_allowed()), formatted directly from the in-memory
- * port/subsystem data.
+ * Discovery log entries for 'hostnqn': traverse every port
+ * and call 'format_port_disc_log' on each.
  *
  * Call this twice, like any log-entries helper: once with log == NULL to
  * get the required length, once with a real buffer of that length.
@@ -471,27 +425,9 @@ size_t format_host_disc_log(const char *hostnqn, uint8_t *log, size_t log_len)
 
 	sd_mutex_lock(&disc_port_list_mutex);
 	list_for_each_entry(port, &disc_port_list, node) {
-		struct port_subsys *ps;
-
-		list_for_each_entry(ps, &port->subsys_list, node) {
-			struct nofuse_subsystem *subsys =
-				lookup_subsystem_by_id(ps->subsys_id);
-			int n;
-			bool found = false;
-
-			if (!subsys)
-				continue;
-			n = nofuse_check_allowed_hosts(subsys, hostnqn, &found);
-			if (!n || !found)
-				continue;
-			if (log && cur < log_len) {
-				struct nvmf_disc_rsp_page_entry *entry =
-					(struct nvmf_disc_rsp_page_entry *)
-					(log + cur);
-				format_disc_entry(entry, port, subsys);
-			}
-			cur += sizeof(struct nvmf_disc_rsp_page_entry);
-		}
+		cur += format_port_disc_log(port, hostnqn,
+					    log ? log + cur : NULL,
+					    log ? log_len - cur : 0);
 	}
 	sd_mutex_unlock(&disc_port_list_mutex);
 	return cur;

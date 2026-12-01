@@ -605,6 +605,30 @@ int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
 	return num_allowed_hosts;
 }
 
+size_t format_port_disc_log(struct nofuse_disc_port *port, const char *hostnqn,
+			    uint8_t *log, size_t log_len)
+{
+	struct nofuse_subsystem *subsys;
+	size_t cur = 0;
+
+	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+		int n;
+		bool found = false;
+
+		n = nofuse_check_allowed_hosts(subsys, hostnqn, &found);
+		if (!n || !found)
+			continue;
+		if (log && cur < log_len) {
+			struct nvmf_disc_rsp_page_entry *entry =
+				(struct nvmf_disc_rsp_page_entry *)
+				(log + cur);
+			format_disc_entry(entry, port, subsys);
+		}
+		cur += sizeof(struct nvmf_disc_rsp_page_entry);
+	}
+	return cur;
+}
+
 int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
 			 struct sd_inode **host_inode)
 {
@@ -772,20 +796,12 @@ retry:
 				vls++;
 				continue;
 			}
-			ret = port_add_subsys(port, acl_id);
-			if (ret < 0) {
-				sd_warn("cannot register subsys port %u",
-					portid);
-				del_disc_port(port);
-			}
 		} else {
 			sd_debug("removing port %d (%s:%d)",
 				 node->zone + 1, traddr, trsvcid);
 			port = lookup_disc_port(node->zone + 1);
-			if (port) {
-				port_del_subsys(port, acl_id);
+			if (port)
 				del_disc_port(port);
-			}
 		}
 		if (traddr)
 			free(traddr);
@@ -1038,9 +1054,7 @@ static void process_nofuse_event(struct nofuse_event *ev)
 
 int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 {
-	int ret;
 	struct nofuse_subsystem *new, *subsys = xzalloc(sizeof(*subsys));
-	struct nofuse_disc_port *port;
 
 	if (!this_ctx) {
 		sd_warn("Ignoring register subsystem '%s', nvmet not running",
@@ -1072,28 +1086,13 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 	if (this_ctx->nr_zones > 0)
 		change_subsys_cntlid(subsys, this_ctx->nr_zones);
 
-	/*
-	 * Without this, the subsystem is never joined to the local
-	 * port in 'subsys_port', and it can never show up in the
-	 * discovery log page.
-	 */
-	port = lookup_disc_port(this_ctx->portid);
-	if (port) {
-		ret = port_add_subsys(port, subsys_id);
-		if (ret < 0)
-			sd_warn("Failed to add port %u for subsystem '%s'",
-				this_ctx->portid, subsysnqn);
-		else
-			uatomic_inc(&genctr);
-	} else
-		ret = -ENODEV;
-	return ret;
+	uatomic_inc(&genctr);
+	return 0;
 }
 
 int nvmet_unregister_subsystem(uint32_t subsys_id)
 {
 	struct nofuse_subsystem *subsys;
-	struct nofuse_disc_port *port;
 
 	if (!this_ctx || stopped) {
 		sd_warn("Ignoring unregister subsystem '%06x', nvmet not running",
@@ -1110,13 +1109,7 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 	}
 	rb_erase(&subsys->rb, &this_ctx->subsys_root);
 	sd_mutex_unlock(&this_ctx->subsys_lock);
-	port = lookup_disc_port(this_ctx->portid);
-	if (port) {
-		port_del_subsys(port, subsys_id);
-		uatomic_inc(&genctr);
-	} else
-		sd_warn("port %u for subsystem '%06x' already removed",
-			this_ctx->portid, subsys_id);
+	uatomic_inc(&genctr);
 	if (subsys->inode)
 		free(subsys->inode);
 	free(subsys);

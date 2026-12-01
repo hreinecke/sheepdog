@@ -275,7 +275,6 @@ struct nofuse_namespace {
 };
 
 struct nofuse_disc_port {
-	struct list_head subsys_list;
 	struct list_node node;
 	uint16_t portid;
 	char trtype[8];
@@ -458,8 +457,6 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 int del_port(struct nofuse_port *port);
 int start_port(struct nofuse_port *port);
 int stop_port(struct nofuse_port *port);
-int port_add_subsys(struct nofuse_disc_port *port, uint32_t subsys_id);
-void port_del_subsys(struct nofuse_disc_port *port, uint32_t subsys_id);
 int add_ana_group(int portid, int ana_grpid, int ana_state);
 int del_ana_group(int portid, int ana_grpid);
 
@@ -488,6 +485,11 @@ int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
 			struct sd_inode **host_inode);
 int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
 			       const char *hostnqn, bool *found);
+void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
+		       struct nofuse_disc_port *port,
+		       struct nofuse_subsystem *subsys);
+size_t format_port_disc_log(struct nofuse_disc_port *port, const char *hostnqn,
+			    uint8_t *log, size_t log_len);
 size_t format_host_disc_log(const char *hostnqn, uint8_t *disc_log,
 			    size_t disc_log_len);
 
