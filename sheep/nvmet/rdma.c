@@ -20,7 +20,6 @@
 #include "sheep.h"
 #include "nofuse.h"
 #include "ops.h"
-#include "configdb.h"
 
 #define BACKLOG			16
 #define RESOLVE_TIMEOUT		5000
@@ -358,7 +357,7 @@ static int rdma_init_listener(struct nofuse_port *port)
 	int flags;
 	int ret;
 
-	if (!strcmp(port->adrfam, "ipv6")) {
+	if (!strcmp(port->disc.adrfam, "ipv6")) {
 		adrfam = AF_INET6;
 		bindaddr = "::";
 	}
@@ -369,7 +368,7 @@ static int rdma_init_listener(struct nofuse_port *port)
 	hints.ai_port_space = RDMA_PS_TCP;
 	hints.ai_flags = RAI_FAMILY | RAI_NUMERICHOST | RAI_PASSIVE;
 
-	ret = rdma_getaddrinfo(bindaddr, port->trsvcid, &hints, &ai);
+	ret = rdma_getaddrinfo(bindaddr, port->disc.trsvcid, &hints, &ai);
 	if (ret != 0) {
 		port_err(port, "getaddrinfo() failed: %s",
 			  gai_strerror(ret));
@@ -415,21 +414,21 @@ static int rdma_init_listener(struct nofuse_port *port)
 	ret = rdma_bind_addr(listener, ai->ai_src_addr);
 	if (ret) {
 		port_err(port, "failed to bind address to rdma port %s:%s",
-			 bindaddr, port->trsvcid);
+			 bindaddr, port->disc.trsvcid);
 		goto out_destroy_id;
 	}
 
 	ret = rdma_listen(listener, BACKLOG);
 	if (ret) {
 		port_err(port, "failed to listen on rdma port %s:%s",
-			 bindaddr, port->trsvcid);
+			 bindaddr, port->disc.trsvcid);
 		goto out_destroy_id;
 	}
 
 	port->transport.rdma.id = listener;
 	port->transport.rdma.ec = ec;
 	port_info(port, "listening on rdma port %s:%s",
-		  bindaddr, port->trsvcid);
+		  bindaddr, port->disc.trsvcid);
 
 	return 0;
 

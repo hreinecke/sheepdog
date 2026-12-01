@@ -576,26 +576,48 @@ int identify_active_ns(struct nofuse_subsystem *subsys, uint32_t start_nsid,
 	return id_len;
 }
 
-int check_allowed_hosts(const char *hostnqn, const char *subsysnqn,
+static int __check_allowed_hosts(struct nofuse_subsystem *subsys,
+				 const char *hostnqn, bool *found)
+{
+	int num_allowed_hosts = 0;
+
+	if (subsys->inode) {
+		for (int i = 0; i < sizeof(subsys->inode->metadata);
+		     i += SD_MAX_VDI_LEN) {
+			char *h = (char *)&subsys->inode->metadata[i];
+			if (!strlen(h))
+				continue;
+			if (hostnqn) {
+				if (strcmp(hostnqn, h))
+					continue;
+				if (found)
+					*found = true;
+			}
+			num_allowed_hosts++;
+		}
+	}
+	return num_allowed_hosts;
+}
+
+int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
+			       const char *hostnqn, bool *found)
+{
+	int num_allowed_hosts = 0;
+
+	sd_mutex_lock(&subsys->inode_lock);
+	num_allowed_hosts = __check_allowed_hosts(subsys, hostnqn, found);
+	sd_mutex_unlock(&subsys->inode_lock);
+	return num_allowed_hosts;
+}
+
+int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
 			 struct sd_inode **host_inode)
 {
-	struct nofuse_subsystem *subsys =
-		lookup_subsystem_by_nqn(subsysnqn);
 	bool allowed = false;
-	int i, num_allowed_hosts = 0, ret;
+	int num_allowed_hosts = 0, ret;
 
-	if (!subsys)
-		return SD_RES_INVALID_PARMS;
-	sd_mutex_lock(&subsys->inode_lock);
-	for (i = 0; i < sizeof(subsys->inode->metadata); i += SD_MAX_VDI_LEN) {
-		char *host = (char *)&subsys->inode->metadata[i];
-		if (!strlen(host))
-			continue;
-		if (!strcmp(host, hostnqn))
-			allowed = true;
-		num_allowed_hosts++;
-	}
-	sd_mutex_unlock(&subsys->inode_lock);
+	num_allowed_hosts = nofuse_check_allowed_hosts(subsys, hostnqn,
+						       &allowed);
 	if (allowed) {
 		uint32_t vid;
 
@@ -620,6 +642,29 @@ int check_allowed_hosts(const char *hostnqn, const char *subsysnqn,
 	if (!num_allowed_hosts)
 		ret = SD_RES_SUCCESS;
 	return ret;
+}
+
+int format_host_disc_log(const char *hostnqn, char *disc_log,
+			 size_t disc_log_len)
+{
+	struct nofuse_subsystem *subsys;
+	char *log = disc_log;
+	size_t log_len = 0;
+	off_t offset = 0;
+
+	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+		int n;
+		bool found = false;
+
+		n = nofuse_check_allowed_hosts(subsys, hostnqn, &found);
+		if (!n || !found)
+			continue;
+		log = disc_log ? disc_log + offset : NULL;
+		log_len = disc_log_len ? disc_log_len - offset : 0;
+		
+		offset += format_port_disc_log(subsys, log, log_len);
+	}
+	return offset;
 }
 
 const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
@@ -708,8 +753,6 @@ retry:
 		char *traddr;
 		const char *adrfam = "ipv4";
 		uint16_t trsvcid;
-		bool port_present;
-		bool tls = false;
 
 		if (rsp->data_length - i < sizeof(*vls))
 			break;
@@ -725,7 +768,6 @@ retry:
 			vls++;
 			continue;
 		}
-		port_present = configdb_check_port(node->zone + 1);
 
 		traddr = str_to_tr(vls->owner, &trsvcid, &tsas);
 		if (!traddr) {
@@ -733,12 +775,9 @@ retry:
 			vls++;
 			continue;
 		}
-		if (tsas) {
-			if (!strcmp(tsas, "tls1.3"))
-				tls = true;
-			else
-				transport = "rdma";
-		}
+		if (tsas && strcmp(tsas, "tls1.3"))
+			transport = "rdma";
+
 		if (!strchr(traddr, '.'))
 			adrfam = "ipv6";
 		if (lock_state == LOCK_STATE_LOCKED) {
@@ -746,18 +785,8 @@ retry:
 			vls++;
 			continue;
 		} else if (lock_state == LOCK_STATE_SHARED) {
-			uint16_t portid = node->zone + 1;
-			sd_debug("adding port %d (%s:%s:%d)",
-				 portid, transport, traddr, trsvcid);
-
-			if (port_present) {
-				sd_debug("port '%s:%s:%d' present, skipping",
-					 transport, traddr, trsvcid);
-				vls++;
-				continue;
-			}
-			ret = configdb_add_port(portid, transport,
-						traddr, adrfam, trsvcid);
+			ret = add_disc_port(transport, traddr,
+					    adrfam, trsvcid, tsas);
 			if (ret < 0) {
 				sd_warn("cannot add port '%s:%s:%d', error %d",
 					transport, traddr, trsvcid, ret);
@@ -766,30 +795,12 @@ retry:
 				vls++;
 				continue;
 			}
-			if (tsas)
-				configdb_set_port_attr(portid, "tsas", tsas);
-			if (tls)
-				configdb_set_port_attr(portid, "treq",
-						       "not required");
-			ret = configdb_add_ana_port_group(portid);
-			if (ret < 0) {
-				sd_warn("cannot register ana port group %d",
-					portid);
-				configdb_del_port(portid);
-			}
-			ret = configdb_add_subsys_port(acl_id, portid);
-			if (ret < 0) {
-				sd_warn("cannot register subsys port %d",
-					node->zone + 1);
-				configdb_del_ana_port_group(portid);
-				configdb_del_port(portid);
-			}
+			sd_debug("adding port %u (%s:%s:%d)",
+				 ret, transport, traddr, trsvcid);
 		} else {
 			sd_debug("removing port %d (%s:%d)",
 				 node->zone + 1, traddr, trsvcid);
-			configdb_del_subsys_port(acl_id, node->zone + 1);
-			configdb_del_ana_port_group(node->zone + 1);
-			configdb_del_port(node->zone + 1);
+			del_disc_port(transport, traddr, adrfam, trsvcid);
 		}
 		if (traddr)
 			free(traddr);
@@ -1258,7 +1269,6 @@ static int register_subsystems(unsigned int agid)
 	FOR_EACH_VDI(vid, vdi_inuse) {
 		struct nofuse_subsystem *subsys;
 		uint64_t oid;
-		int i, num_allowed_hosts = 0;
 
 		if (!inode)
 			inode = xmalloc(sizeof(*inode));
@@ -1299,36 +1309,6 @@ static int register_subsystems(unsigned int agid)
 		if (subsys->inode)
 			free(subsys->inode);
 		subsys->inode = inode;
-
-		for (i = 0; i < sizeof(inode->metadata); i += SD_MAX_VDI_LEN)
-			if (strlen((char *)&inode->metadata[i]))
-				num_allowed_hosts++;
-		/*
-		 * configdb_add_host_subsys() below refuses to link a host to
-		 * a subsystem that still has allow_any_host set, so a
-		 * subsystem that already has explicit members by the time we
-		 * scan it (e.g. a restart) needs this cleared *before* the
-		 * add loop runs, not after -- otherwise every link attempt
-		 * in that loop silently no-ops.
-		 */
-		ret = configdb_set_subsys_attr(vid, "allow_any_host",
-					       num_allowed_hosts ? "0" : "1");
-		if (ret)
-			sd_warn("failed to set 'allow_any_host'");
-
-		num_allowed_hosts = 0;
-		for (i = 0; i < sizeof(inode->metadata); i += SD_MAX_VDI_LEN) {
-			char *host = (char *)&inode->metadata[i];
-			if (!strlen(host))
-				continue;
-			configdb_add_host(host);
-			ret = configdb_add_host_subsys(host, inode->name);
-			if (ret < 0)
-				sd_warn("failed to add host %s to subsys %s",
-					host, inode->name);
-			else
-				num_allowed_hosts++;
-		}
 		sd_mutex_unlock(&subsys->inode_lock);
 
 		register_ns_root(subsys, vdi_inuse, vdi_deleted);

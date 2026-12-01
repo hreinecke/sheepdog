@@ -82,7 +82,7 @@ int connect_queue(struct nofuse_queue *ep, uint16_t cntlid,
 	}
 
 	if (!is_discovery) {
-		ret = check_allowed_hosts(hostnqn, nqn, &host_inode);
+		ret = check_allowed_hosts(subsys, hostnqn, &host_inode);
 		if (ret != SD_RES_SUCCESS) {
 			sd_err("rejecting host NQN '%s' for subsys '%s': %s",
 			       hostnqn, nqn, sd_strerror(ret));

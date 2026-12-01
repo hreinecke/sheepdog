@@ -15,7 +15,6 @@
 #include "nofuse.h"
 #include "tcp.h"
 #include "ops.h"
-#include "configdb.h"
 #include "tls.h"
 
 #define NVME_OPCODE_MASK 0x3
@@ -287,7 +286,7 @@ static int tcp_init_listener(struct nofuse_port *port)
 	const char *bindaddr = "0.0.0.0";
 	sa_family_t adrfam = AF_INET;
 
-	if (!strcmp(port->adrfam, "ipv6")) {
+	if (!strcmp(port->disc.adrfam, "ipv6")) {
 		adrfam = AF_INET6;
 		bindaddr = "::";
 	}
@@ -298,7 +297,7 @@ static int tcp_init_listener(struct nofuse_port *port)
 	hints.ai_protocol = IPPROTO_TCP;
 	hints.ai_flags = AI_NUMERICSERV | AI_PASSIVE;
 
-	ret = getaddrinfo(bindaddr, port->trsvcid, &hints, &ai);
+	ret = getaddrinfo(bindaddr, port->disc.trsvcid, &hints, &ai);
 	if (ret != 0) {
 		port_err(port, "getaddrinfo() failed: %s",
 			  gai_strerror(ret));
@@ -327,7 +326,7 @@ static int tcp_init_listener(struct nofuse_port *port)
 	ret = bind(listenfd, ai->ai_addr, ai->ai_addrlen);
 	if (ret < 0) {
 		port_err(port, "socket %s:%s bind error %d",
-			  bindaddr, port->trsvcid, errno);
+			  bindaddr, port->disc.trsvcid, errno);
 		ret = -errno;
 		goto err_close;
 	}
@@ -341,7 +340,8 @@ static int tcp_init_listener(struct nofuse_port *port)
 		ret = -errno;
 		goto err_close;
 	}
-	port_info(port, "listening on %s:%s", bindaddr, port->trsvcid);
+	port_info(port, "listening on %s:%s",
+		  bindaddr, port->disc.trsvcid);
 	port->transport.tcp.listenfd = listenfd;
 	return 0;
 err_close:

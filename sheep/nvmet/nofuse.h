@@ -274,6 +274,17 @@ struct nofuse_namespace {
 	bool refresh_pending;
 };
 
+struct nofuse_disc_port {
+	struct list_node node;
+	uint16_t portid;
+	char trtype[8];
+	char adrfam[8];
+	char traddr[NVMF_TRADDR_SIZE];
+	char trsvcid[NVMF_TRSVCID_SIZE];
+	char treq[16];
+	char tsas[16];
+};
+
 struct nofuse_port {
 	struct list_node node;
 	pthread_t pthread;
@@ -294,13 +305,7 @@ struct nofuse_port {
 			bool tls;
 		} tcp;
 	} transport;
-	struct list_head subsys_list;
-	char trtype[8];
-	char adrfam[8];
-	char treq[16];
-	char tsas[16];
-	char traddr[NVMF_TRADDR_SIZE];
-	char trsvcid[NVMF_TRSVCID_SIZE];
+	struct nofuse_disc_port disc;
 };
 
 struct nofuse_ctrl {
@@ -440,6 +445,17 @@ int del_host(const char *nqn);
 int add_subsys(const char *nqn, int type);
 int del_subsys(const char *nqn);
 
+unsigned int disc_port_id(struct nofuse_disc_port *disc_port);
+size_t format_port_disc_log(struct nofuse_subsystem *subsys, char *disc_log,
+			    size_t disc_log_len);
+struct nofuse_disc_port *disc_port_lookup(const char *transport,
+					  const char *traddr,
+					  const char *adrfam,
+					  unsigned int trsvcid);
+int add_disc_port(const char *transport, const char *traddr,
+		  const char *adrfam, unsigned int trsvcid, const char *tsas);
+void del_disc_port(const char *transport, const char *traddr,
+		   const char *adrfam, unsigned int trsvcid);
 struct nofuse_port *add_port(unsigned int id,const char *transport,
 			     const char *trmode, const char *traddr,
 			     int trsvcid, int tls_keyring);
@@ -471,8 +487,12 @@ int subsys_alloc_cntlid(struct nofuse_subsystem *subsys,
 void subsys_dealloc_cntlid(struct nofuse_subsystem *subsys,
 			   uint16_t cntlid);
 
-int check_allowed_hosts(const char *hostnqn, const char *subsysnqn,
+int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
 			struct sd_inode **host_inode);
+int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
+			       const char *hostnqn, bool *found);
+int format_host_disc_log(const char *hostnqn, char *disc_log,
+			 size_t disc_log_len);
 
 bool nofuse_node_in_recovery(void);
 unsigned int nofuse_genctr(void);

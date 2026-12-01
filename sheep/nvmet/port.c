@@ -13,11 +13,170 @@
 #include "sheep.h"
 #include "nofuse.h"
 #include "ops.h"
-#include "configdb.h"
+#include "crc32.h"
 
-LIST_HEAD(port_linked_list);
+LIST_HEAD(port_list);
+static struct sd_mutex port_list_mutex = SD_MUTEX_INITIALIZER;
+LIST_HEAD(disc_port_list);
+static struct sd_mutex disc_port_list_mutex = SD_MUTEX_INITIALIZER;
 
 static void *run_port(void *arg);
+
+unsigned int disc_port_id(struct nofuse_disc_port *disc_port)
+{
+	unsigned long id = crc32(0L, NULL, 0);
+	unsigned char *p, *e;
+
+	if (!disc_port)
+		return 0;
+	p = (unsigned char *)disc_port->trtype;
+	e = (unsigned char *)disc_port->treq;
+	id = crc32(id, p, (e - p));
+	return (id & 0xffff);
+}
+
+size_t format_port_disc_log(struct nofuse_subsystem *subsys, char *disc_log,
+			    size_t disc_log_len)
+{
+	struct nofuse_disc_port *d;
+	struct nvmf_disc_rsp_page_entry *entry;
+	char *l;
+	size_t offset = 0;
+
+	list_for_each_entry(d, &disc_port_list, node) {
+		if (!disc_log || !disc_log_len)
+			goto next;
+		l = disc_log + offset;
+		entry = (struct nvmf_disc_rsp_page_entry *)l;
+		memset(entry, 0, sizeof(*entry));
+		entry->cntlid = (uint16_t)NVME_CNTLID_DYNAMIC;
+		entry->asqsz = htole16(NVMF_AQ_DEPTH);
+		entry->subtype = NVME_NQN_NVM;
+		entry->treq = NVMF_TREQ_NOT_SPECIFIED;
+		strncpy(entry->subnqn, subsys->nqn, NVMF_NQN_FIELD_LEN);
+		entry->portid = d->portid;
+		if (!strcmp(d->adrfam, ADRFAM_STR_IPV4)) {
+			entry->adrfam = NVMF_ADDR_FAMILY_IP4;
+		} else if (!strcmp(d->adrfam, ADRFAM_STR_IPV6)) {
+			entry->adrfam = NVMF_ADDR_FAMILY_IP6;
+		} else if (!strcmp(d->adrfam, ADRFAM_STR_FC)) {
+			entry->adrfam = NVMF_ADDR_FAMILY_FC;
+		} else if (!strcmp(d->adrfam, ADRFAM_STR_IB)) {
+			entry->adrfam = NVMF_ADDR_FAMILY_IB;
+		} else if (!strcmp(d->adrfam, ADRFAM_STR_PCI)) {
+			entry->adrfam = NVMF_ADDR_FAMILY_PCI;
+		} else {
+			entry->adrfam = NVMF_ADDR_FAMILY_LOOP;
+		}
+		if (!strcmp(d->trtype, "tcp")) {
+			entry->trtype = NVMF_TRTYPE_TCP;
+		} else if (!strcmp(d->trtype, "fc")) {
+			entry->trtype = NVMF_TRTYPE_FC;
+		} else if (!strcmp(d->trtype, "rdma")) {
+			entry->trtype = NVMF_TRTYPE_RDMA;
+		} else {
+			entry->trtype = NVMF_TRTYPE_LOOP;
+		}
+		memcpy(entry->traddr, d->traddr, sizeof(entry->traddr));
+		memcpy(entry->trsvcid, d->trsvcid, sizeof(entry->trsvcid));
+		if (!strcmp(d->treq, "required"))
+			entry->treq = NVMF_TREQ_REQUIRED;
+		else if (!strcmp(d->treq, "not required"))
+			entry->treq = NVMF_TREQ_NOT_REQUIRED;
+		else
+			entry->treq = NVMF_TREQ_NOT_SPECIFIED;
+		if (entry->trtype == NVMF_TRTYPE_TCP) {
+			if (!strcmp(d->tsas, "tls1.3"))
+				entry->tsas.tcp.sectype =
+					NVMF_TCP_SECTYPE_TLS13;
+			else
+				entry->tsas.tcp.sectype =
+					NVMF_TCP_SECTYPE_NONE;
+		} else if (entry->trtype == NVMF_TRTYPE_RDMA) {
+			entry->tsas.rdma.qptype = NVMF_RDMA_QPTYPE_CONNECTED;
+			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_ROCEV2;
+			entry->tsas.rdma.cms = NVMF_RDMA_CMS_RDMA_CM;
+			entry->tsas.rdma.pkey = 0;
+		}
+	next:
+		offset += sizeof(*entry);
+	}
+	return offset;
+}
+
+static struct nofuse_disc_port *_disc_port_lookup(const char *transport,
+		const char *traddr, const char *adrfam, unsigned int trsvcid)
+{
+	struct nofuse_disc_port *disc_port = NULL, *d;
+	char t[NVMF_TRSVCID_SIZE];
+
+	snprintf(t, sizeof(t), "%u", trsvcid);
+	list_for_each_entry(d, &disc_port_list, node) {
+		if (!strcmp(d->trtype, transport) &&
+		    !strcmp(d->traddr, traddr) &&
+		    !strcmp(d->adrfam, adrfam) &&
+		    !strcmp(d->trsvcid, t)) {
+			disc_port = d;
+			break;
+		}
+	}
+	return disc_port;
+}
+
+struct nofuse_disc_port *disc_port_lookup(const char *transport,
+		const char *traddr, const char *adrfam, unsigned int trsvcid)
+{
+	struct nofuse_disc_port *disc_port;
+
+	sd_mutex_lock(&disc_port_list_mutex);
+	disc_port = _disc_port_lookup(transport, traddr, adrfam, trsvcid);
+	sd_mutex_unlock(&disc_port_list_mutex);
+	return disc_port;
+}
+
+int add_disc_port(const char *transport, const char *traddr,
+		  const char *adrfam, unsigned int trsvcid, const char *tsas)
+{
+	struct nofuse_disc_port *disc_port;
+	int ret;
+
+	sd_mutex_lock(&disc_port_list_mutex);
+	disc_port = _disc_port_lookup(transport, traddr, adrfam, trsvcid);
+	if (!disc_port) {
+		disc_port = xzalloc(sizeof(*disc_port));
+		if (!disc_port) {
+			ret = -ENOMEM;
+			goto out_unlock;
+		}
+		strcpy(disc_port->trtype, transport);
+		strcpy(disc_port->traddr, traddr);
+		strcpy(disc_port->adrfam, adrfam);
+		snprintf(disc_port->trsvcid, sizeof(disc_port->trsvcid),
+			"%u", trsvcid);
+		if (tsas)
+			strcpy(disc_port->tsas, tsas);
+		disc_port->portid = disc_port_id(disc_port);
+		list_add_tail(&disc_port->node, &disc_port_list);
+	}
+	ret = disc_port->portid;
+out_unlock:
+	sd_mutex_unlock(&disc_port_list_mutex);
+	return ret;
+}
+
+void del_disc_port(const char *transport, const char *traddr,
+		   const char *adrfam, unsigned int trsvcid)
+{
+	struct nofuse_disc_port *disc_port;
+
+	sd_mutex_lock(&disc_port_list_mutex);
+	disc_port = _disc_port_lookup(transport, traddr, adrfam, trsvcid);
+	if (disc_port)
+		list_del(&disc_port->node);
+	sd_mutex_unlock(&disc_port_list_mutex);
+	if (disc_port)
+		free(disc_port);
+}
 
 struct nofuse_port *add_port(unsigned int id, const char *transport,
 			     const char *tsas, const char *traddr,
@@ -26,7 +185,6 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 	struct nofuse_port *port;
 	const char *adrfam = "ipv4";
 	const char *treq = "required";
-	int ret;
 
 	port = malloc(sizeof(*port));
 	if (!port)
@@ -36,22 +194,12 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 	port->portid = id;
 	if (traddr && !strchr(traddr, '.'))
 		adrfam = "ipv6";
-	strcpy(port->adrfam, adrfam);
-	strcpy(port->trtype, transport);
-	strcpy(port->traddr, traddr);
-	snprintf(port->trsvcid, sizeof(port->trsvcid), "%u", trsvcid);
+	strcpy(port->disc.adrfam, adrfam);
+	strcpy(port->disc.trtype, transport);
+	strcpy(port->disc.traddr, traddr);
+	snprintf(port->disc.trsvcid, sizeof(port->disc.trsvcid),
+		 "%u", trsvcid);
 
-	ret = configdb_add_port(id, transport, traddr, adrfam, trsvcid);
-	if (ret < 0) {
-		port_err(port, "cannot register port, error %d", ret);
-		goto out_free_port;
-	}
-	
-	ret = configdb_add_ana_port_group(port->portid);
-	if (ret < 0) {
-		port_err(port, "cannot add ana group to port, error %d", ret);
-		goto out_del_port;
-	}
 	if (tls_keyring) {
 		if (!tsas) {
 			treq = "not required";
@@ -63,38 +211,26 @@ struct nofuse_port *add_port(unsigned int id, const char *transport,
 		treq = NULL;
 
 	if (tsas) {
-		strcpy(port->tsas, tsas);
-		ret = configdb_set_port_attr(port->portid, "tsas", tsas);
-		if (ret) {
-			port_err(port, "cannot set TSAS to '%s', error %d",
-				 tsas, ret);
-			goto out_del_port;
-		}
+		strcpy(port->disc.tsas, tsas);
 		if (!strcmp(transport, "tcp"))
 			port->transport.tcp.tls = true;
 	}
 	if (treq) {
-		strcpy(port->treq, treq);
-		ret = configdb_set_port_attr(port->portid, "treq", treq);
-		if (ret) {
-			port_err(port, "cannot set TREQ to '%s', error %d",
-				 treq, ret);
-			goto out_del_port;
-		}
+		strcpy(port->disc.treq, treq);
 	}
 
 	pthread_mutex_init(&port->ep_mutex, NULL);
 	INIT_LIST_HEAD(&port->ep_list);
 	INIT_LIST_NODE(&port->node);
-	list_add_tail(&port->node, &port_linked_list);
+	sd_mutex_lock(&port_list_mutex);
+	list_add_tail(&port->node, &port_list);
+	sd_mutex_unlock(&port_list_mutex);
+	sd_mutex_lock(&disc_port_list_mutex);
+	list_add_tail(&port->disc.node, &disc_port_list);
+	sd_mutex_unlock(&disc_port_list_mutex);
 	port_info(port, "created");
 
 	return port;
-out_del_port:
-	configdb_del_port(port->portid);
-out_free_port:
-	free(port);
-	return NULL;
 }
 
 int start_port(struct nofuse_port *port)
@@ -165,26 +301,18 @@ int stop_port(struct nofuse_port *port)
 
 int del_port(struct nofuse_port *port)
 {
-	int ret;
-
 	port_info(port, "deleting");
 	if (port->pthread) {
 		port_err(port, "port still running");
 		return -EBUSY;
 	}
-	ret = configdb_del_ana_port_group(port->portid);
-	if (ret < 0) {
-		port_err(port, "cannot delete ana group from port, error %d",
-			  ret);
-		return ret;
-	}
-	ret = configdb_del_port(port->portid);
-	if (ret < 0) {
-		configdb_add_ana_port_group(port->portid);
-		return ret;
-	}
 	pthread_mutex_destroy(&port->ep_mutex);
+	sd_mutex_lock(&disc_port_list_mutex);
+	list_del(&port->disc.node);
+	sd_mutex_unlock(&disc_port_list_mutex);
+	sd_mutex_lock(&port_list_mutex);
 	list_del(&port->node);
+	sd_mutex_unlock(&port_list_mutex);
 	free(port);
 	return 0;
 }
@@ -193,7 +321,7 @@ static int start_listener(struct nofuse_port *port)
 {
 	int ret;
 
-	if (!strcmp(port->trtype, "rdma")) {
+	if (!strcmp(port->disc.trtype, "rdma")) {
 #ifdef HAVE_RDMA
 		port->ops = rdma_register_ops();
 #else
