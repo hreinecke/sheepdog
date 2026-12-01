@@ -747,7 +747,7 @@ retry:
 		struct sd_node *node, node_key;
 		uint8_t transport = NVMF_TRTYPE_TCP;
 		const char *tr_str = "tcp";
-		char *tsas;
+		char *tsas = NULL;
 		char *traddr;
 		uint8_t adrfam = NVMF_ADDR_FAMILY_IP4;
 		uint16_t trsvcid;

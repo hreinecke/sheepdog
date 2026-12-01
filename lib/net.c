@@ -481,6 +481,8 @@ char *str_to_tr(const char *ipstr, uint16_t *port, char **trmode)
 		if (trmode)
 			*trmode = strdup(t + 1);
 		t[0] = '\0';
+	} else if (trmode) {
+		*trmode = NULL;
 	}
 	if (port) {
 		unsigned long p;
@@ -490,7 +492,8 @@ char *str_to_tr(const char *ipstr, uint16_t *port, char **trmode)
 		if (portstr == end) {
 			free(hoststr);
 			if (trmode) {
-				free(*trmode);
+				if (*trmode)
+					free(*trmode);
 				*trmode = NULL;
 			}
 			return NULL;
