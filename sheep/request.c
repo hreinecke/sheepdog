@@ -28,6 +28,12 @@
 #define REQUEST_RETRY_FAST	4
 /* cap of the exponential backoff, in milliseconds */
 #define REQUEST_RETRY_MAX_DELAY	1000
+/*
+ * Once backed off to the 1s steady state, a request stuck retrying forever
+ * (e.g. a peer permanently desynced on cluster epoch) would otherwise retry
+ * silently at sd_debug; warn roughly once every this many attempts instead.
+ */
+#define REQUEST_RETRY_WARN_COUNT 30
 
 static void del_requeue_request(struct request *req)
 {
@@ -618,8 +624,16 @@ void requeue_request(struct request *req, unsigned int max_delay)
 	}
 	stat_request_end(req);
 
+	req->retry_count++;
+	if (req->retry_count % REQUEST_RETRY_WARN_COUNT == 0)
+		sd_warn("op %s still retrying after %u attempts, last result "
+			"'%s', epoch %" PRIu32 ", sys epoch %" PRIu32,
+			op_name(req->op), req->retry_count,
+			sd_strerror(req->rp.result), req->rq.epoch,
+			sys->cinfo.epoch);
+
 	/* Eagerly retry when no delay is given or until we need to back off */
-	if (!max_delay || req->retry_count++ < REQUEST_RETRY_FAST) {
+	if (!max_delay || req->retry_count <= REQUEST_RETRY_FAST) {
 		queue_request(req);
 		return;
 	}
