@@ -4,6 +4,27 @@
  *  code or tables extracted from it, as desired without restriction.
  */
 
+#include "crc32.h"
+#include "compiler.h"
+
+#if defined(ENABLE_ISAL)
+
+#include "../lib/isa-l/include/crc.h"
+
+/*
+ * crc32_gzip_refl() implements the reflected CRC-32 (the RFC 1952 / gzip
+ * variant, polynomial 0xedb88320), which is the same CRC-32 this function
+ * has always computed -- verified bit-for-bit against the table-based
+ * implementation this replaces, including chained/incremental calls.
+ */
+uint32_t
+crc32(uint32_t crc, const void *buf, size_t size)
+{
+	return crc32_gzip_refl(crc, buf, size);
+}
+
+#else
+
 /*
  *  First, the polynomial itself and its table of feedback terms.  The
  *  polynomial is
@@ -44,8 +65,6 @@
  */
 
 /* https://web.mit.edu/freebsd/head/sys/libkern/crc32.c */
-
-#include "crc32.h"
 
 const uint32_t crc32_tab[] = {
 	0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f,
@@ -110,3 +129,5 @@ crc32(uint32_t crc, const void *buf, size_t size)
 		crc = crc32_tab[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
 	return ~crc;
 }
+
+#endif
