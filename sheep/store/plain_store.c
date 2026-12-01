@@ -426,8 +426,13 @@ do_mmap:
 	 * the filesystem actually runs out of space. Reserve the range
 	 * synchronously first, so running out of space fails this request
 	 * cleanly instead.
+	 *
+	 * Skip this for a zero-length write (e.g. an empty vid-index range
+	 * update): there is nothing to reserve, and fallocate(2) rejects
+	 * len == 0 with EINVAL, which would otherwise be misread as a
+	 * genuine disk failure and take the whole disk, and this node, down.
 	 */
-	if (is_sparse_object(entry->oid) &&
+	if (is_sparse_object(entry->oid) && len > 0 &&
 	    xfallocate(entry->fd, 0, offset, len) < 0)
 		return err_to_sderr(entry->path, entry->oid, errno);
 
