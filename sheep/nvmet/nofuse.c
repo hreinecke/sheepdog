@@ -25,7 +25,6 @@
 #include "nofuse.h"
 #include "ops.h"
 #include "tls.h"
-#include "configdb.h"
 
 unsigned long genctr;
 
@@ -168,6 +167,7 @@ static int lookup_nodes(struct nofuse_context *ctx)
 	struct sd_node *ent;
 	struct sd_req req;
 	struct sd_rsp *rsp = (struct sd_rsp *)&req;
+	struct nofuse_subsystem *subsys;
 
 	size = sizeof(*ent) * SD_MAX_NODES;
 	buf = xzalloc(size);
@@ -205,13 +205,8 @@ static int lookup_nodes(struct nofuse_context *ctx)
 			free(n);
 			n = o;
 		} else {
-			ret = configdb_add_ana_group(n->zone + 1);
-			if (ret < 0) {
-				sd_warn("Cannot add ANA group '%d'",
-					n->zone + 1);
-				free(n);
-				ret = 0;
-				continue;
+			rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+				raise_ana_changed_aen(subsys);
 			}
 		}
 		rb_insert(&ctx->nroot, n, rb, node_cmp);
@@ -490,13 +485,13 @@ static int unregister_namespace(uint32_t subsys_id, uint32_t nsid)
 
 /*
  * Fill in the ANA group descriptors for 'subsys_id' as seen from 'portid',
- * walking the live namespace list instead of querying configdb. A port
- * always reports itself as optimized for the ANA group matching its own
- * portid (ports and ANA groups share the same id space, see
- * lookup_nodes()/register_ana_groups()) and non-optimized for every other
- * group a namespace happens to be in; chgcnt tracking isn't wired up on
- * either the configdb or in-memory path, so it stays 0 here as it always
- * has.
+ * walking the live namespace list. A port always reports itself as optimized
+ * for the ANA group matching its own portid (ports and ANA groups share the
+ * same id space, see lookup_nodes()) and non-optimized for every other
+ * group a namespace happens to be in. If 'optimized' is set all portids
+ * report as optimized.
+ * We don't really change the ANA configuration on the fly, so chgcnt
+ * is always 0.
  */
 int ana_log_entries(uint32_t subsys_id, unsigned int portid,
 		    uint8_t *log, int log_len)
@@ -644,29 +639,6 @@ int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
 	return ret;
 }
 
-int format_host_disc_log(const char *hostnqn, char *disc_log,
-			 size_t disc_log_len)
-{
-	struct nofuse_subsystem *subsys;
-	char *log = disc_log;
-	size_t log_len = 0;
-	off_t offset = 0;
-
-	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
-		int n;
-		bool found = false;
-
-		n = nofuse_check_allowed_hosts(subsys, hostnqn, &found);
-		if (!n || !found)
-			continue;
-		log = disc_log ? disc_log + offset : NULL;
-		log_len = disc_log_len ? disc_log_len - offset : 0;
-		
-		offset += format_port_disc_log(subsys, log, log_len);
-	}
-	return offset;
-}
-
 const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
 				 const char *hostnqn,
 				 const char *subsysnqn,
@@ -708,6 +680,7 @@ static void update_vdi_lock_state(struct nofuse_namespace *ns,
 	struct sd_rsp *rsp = (struct sd_rsp *)&req;
 	enum lock_state lock_state;
 	struct vdi_lock_state *vls;
+	struct nofuse_disc_port *port;
 	int ret;
 
 	buf_len = sizeof(struct vdi_lock_state) * 16;
@@ -785,22 +758,34 @@ retry:
 			vls++;
 			continue;
 		} else if (lock_state == LOCK_STATE_SHARED) {
-			ret = add_disc_port(transport, traddr,
-					    adrfam, trsvcid, tsas);
-			if (ret < 0) {
-				sd_warn("cannot add port '%s:%s:%d', error %d",
-					transport, traddr, trsvcid, ret);
+			uint16_t portid = node->zone + 1;
+
+			sd_debug("adding port %d (%s:%s:%d)",
+				 portid, transport, traddr, trsvcid);
+			port = add_disc_port(portid, transport, traddr,
+					     adrfam, trsvcid, tsas);
+			if (!port) {
+				sd_warn("cannot add port '%s:%s:%d'",
+					transport, traddr, trsvcid);
 				if (traddr)
 					free(traddr);
 				vls++;
 				continue;
 			}
-			sd_debug("adding port %u (%s:%s:%d)",
-				 ret, transport, traddr, trsvcid);
+			ret = port_add_subsys(port, acl_id);
+			if (ret < 0) {
+				sd_warn("cannot register subsys port %u",
+					portid);
+				del_disc_port(port);
+			}
 		} else {
 			sd_debug("removing port %d (%s:%d)",
 				 node->zone + 1, traddr, trsvcid);
-			del_disc_port(transport, traddr, adrfam, trsvcid);
+			port = lookup_disc_port(node->zone + 1);
+			if (port) {
+				port_del_subsys(port, acl_id);
+				del_disc_port(port);
+			}
 		}
 		if (traddr)
 			free(traddr);
@@ -964,8 +949,6 @@ static void process_node_event(struct nofuse_event *ev)
 	struct nofuse_subsystem *subsys;
 	int nr_nodes;
 
-	uatomic_inc(&genctr);
-
 	nr_nodes = lookup_nodes(this_ctx);
 	if (nr_nodes < 0) {
 		sd_err("failed to lookup nodes");
@@ -1002,7 +985,7 @@ static void process_member_event(struct nofuse_event *ev)
 	struct nofuse_subsystem *subsys =
 		lookup_subsystem_by_id(ev->new_acl);
 	struct sd_inode_header *inode = xmalloc(sizeof(*inode));
-	int ret, i;
+	int ret;
 
 	if (!subsys || !inode)
 		return;
@@ -1011,43 +994,11 @@ static void process_member_event(struct nofuse_event *ev)
 					    SD_INODE_HEADER_SIZE, 0);
 	if (ret != SD_RES_SUCCESS) {
 		sd_warn("Failed to read ACL %"PRIx32" metadata", subsys->id);
-		goto out_unlock;
+	} else {
+		free(subsys->inode);
+		subsys->inode = inode;
+		inode = NULL;
 	}
-	for (i = 0; i < sizeof(inode->metadata); i += SD_MAX_VDI_LEN) {
-		char *old = subsys->inode ?
-			(char *)&subsys->inode->metadata[i] : NULL;
-		char *new = (char *)&inode->metadata[i];
-
-		if (!old || !strlen(old)) {
-			if (!strlen(new))
-				continue;
-			/*
-			 * The subsystem was registered with no
-			 * explicit members (nofuse.c's startup scan
-			 * defaults a member-less ACL to
-			 * allow_any_host=1), and configdb_add_host_
-			 * subsys() below refuses to link a host to a
-			 * subsys that still has it set -- clear it
-			 * before adding, now that we know there's a
-			 * real member to restrict to.
-			 */
-			configdb_set_subsys_attr(subsys->id,
-						 "allow_any_host", "0");
-			configdb_add_host(new);
-			configdb_add_host_subsys(new, subsys->nqn);
-		} else if (!strlen(new)) {
-			configdb_del_host_subsys(old, subsys->nqn);
-		} else if (strcmp(new, old)) {
-			configdb_del_host_subsys(old, subsys->nqn);
-			configdb_add_host(new);
-			configdb_add_host_subsys(new, subsys->nqn);
-		}
-	}
-	free(subsys->inode);
-	subsys->inode = inode;
-	inode = NULL;
-
-out_unlock:
 	sd_mutex_unlock(&subsys->inode_lock);
 	if (inode)
 		free(inode);
@@ -1060,6 +1011,8 @@ static void process_nofuse_event(struct nofuse_event *ev)
 			ev->type);
 		return;
 	}
+	uatomic_inc(&genctr);
+
 	switch (ev->type) {
 	case NOFUSE_EVENT_ACL_CHANGE:
 		sd_debug("process 'ACL CHANGE' event");
@@ -1083,35 +1036,19 @@ static void process_nofuse_event(struct nofuse_event *ev)
 	}
 }
 
-static int register_ana_groups(struct nofuse_context *ctx,
-			       unsigned int agid)
-{
-	int ret = 0;
-	struct sd_node *node;
-
-	sd_mutex_lock(&ctx->root_lock);
-	rb_for_each_entry(node, &ctx->nroot, rb) {
-		int grpid = node->zone + 1;
-
-		ret = configdb_add_ana_group(grpid);
-		if (ret < 0)
-			sd_warn("cannot register ANA group %u", grpid);
-
-	}
-	sd_mutex_unlock(&ctx->root_lock);
-	return ret;
-}
-
 int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 {
 	int ret;
 	struct nofuse_subsystem *new, *subsys = xzalloc(sizeof(*subsys));
+	struct nofuse_disc_port *port;
 
 	if (!this_ctx) {
 		sd_warn("Ignoring register subsystem '%s', nvmet not running",
 			subsysnqn);
 		return 0;
 	}
+	if (!subsys)
+		return -ENOMEM;
 	strcpy(subsys->nqn, subsysnqn);
 	sd_mutex_lock(&this_ctx->subsys_lock);
 	subsys->id = subsys_id;
@@ -1130,15 +1067,6 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 	} else
 		sd_debug("register subsystem '%s' (%06x)",
 			 subsys->nqn, subsys->id);
-	sd_mutex_unlock(&this_ctx->subsys_lock);
-	ret = configdb_add_subsys(subsys->nqn, subsys->id, subsys->type);
-	if (ret < 0) {
-		sd_warn("Failed to register subsystem '%s'", subsys->nqn);
-		rb_erase(&subsys->rb, &this_ctx->subsys_root);
-		free(subsys);
-		return ret;
-	}
-	sd_mutex_lock(&this_ctx->root_lock);
 	this_ctx->nr_zones = get_zones_nr_from(&this_ctx->nroot);
 	sd_mutex_unlock(&this_ctx->root_lock);
 	if (this_ctx->nr_zones > 0)
@@ -1146,21 +1074,26 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 
 	/*
 	 * Without this, the subsystem is never joined to the local
-	 * port in 'subsys_port', so it can never show up in the
-	 * discovery log page (configdb_host_disc_entries() joins
-	 * through subsys_port).
+	 * port in 'subsys_port', and it can never show up in the
+	 * discovery log page.
 	 */
-	ret = configdb_add_subsys_port(subsys_id, this_ctx->portid);
-	if (ret < 0)
-		sd_warn("Failed to add port %u for subsystem '%s'",
-			this_ctx->portid, subsysnqn);
+	port = lookup_disc_port(this_ctx->portid);
+	if (port) {
+		ret = port_add_subsys(port, subsys_id);
+		if (ret < 0)
+			sd_warn("Failed to add port %u for subsystem '%s'",
+				this_ctx->portid, subsysnqn);
+		else
+			uatomic_inc(&genctr);
+	} else
+		ret = -ENODEV;
 	return ret;
 }
 
 int nvmet_unregister_subsystem(uint32_t subsys_id)
 {
 	struct nofuse_subsystem *subsys;
-	int ret;
+	struct nofuse_disc_port *port;
 
 	if (!this_ctx || stopped) {
 		sd_warn("Ignoring unregister subsystem '%06x', nvmet not running",
@@ -1177,18 +1110,17 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 	}
 	rb_erase(&subsys->rb, &this_ctx->subsys_root);
 	sd_mutex_unlock(&this_ctx->subsys_lock);
-	/* subsys_port.subsys_id is ON DELETE RESTRICT */
-	ret = configdb_del_subsys_port(subsys->id, this_ctx->portid);
-	if (ret < 0)
-		sd_warn("Failed to remove port %u for subsystem '%06x'",
-			this_ctx->portid, subsys->id);
-	ret = configdb_del_subsys(subsys->id);
-	if (ret < 0)
-		sd_warn("Failed to delete subsystem %06x", subsys->id);
+	port = lookup_disc_port(this_ctx->portid);
+	if (port) {
+		port_del_subsys(port, subsys_id);
+		uatomic_inc(&genctr);
+	} else
+		sd_warn("port %u for subsystem '%06x' already removed",
+			this_ctx->portid, subsys_id);
 	if (subsys->inode)
 		free(subsys->inode);
 	free(subsys);
-	return ret;
+	return 0;
 }
 
 #define FOR_EACH_VDI(nr, vdis) FOR_EACH_BIT(nr, vdis, SD_NR_VDIS)
@@ -1365,12 +1297,6 @@ static void *nofuse_main(void *arg)
 
 	pthread_cleanup_push(nofuse_cleanup, arg);
 
-	ret = configdb_open(ctx->dbname);
-	if (ret < 0) {
-		sd_err("Failed to open configdb");
-		goto out_pop;
-	}
-
 	ret = lookup_nodes(ctx);
 	if (ret < 0) {
 		sd_err("failed to get node list");
@@ -1381,12 +1307,6 @@ static void *nofuse_main(void *arg)
 
 	agid = sys->this_node.zone + 1;
 	ctx->portid = agid;
-
-	ret = register_ana_groups(ctx, agid);
-	if (ret < 0) {
-		sd_err("failed to register ANA groups for port %d", agid);
-		goto out_close;
-	}
 
 	sd_debug("register nvmet '%s' port traddr '%s' trsvcid '%d'",
 		 ctx->transport, ctx->traddr, ctx->trsvcid);
@@ -1408,20 +1328,14 @@ static void *nofuse_main(void *arg)
 	sd_init_mutex(&disc_subsys->inode_lock);
 	sd_init_mutex(&disc_subsys->cntlid_mutex);
 	INIT_LIST_HEAD(&disc_subsys->ctrl_list);
-	sd_mutex_lock(&this_ctx->subsys_lock);
-	new = rb_insert(&this_ctx->subsys_root, disc_subsys,
+	sd_mutex_lock(&ctx->subsys_lock);
+	new = rb_insert(&ctx->subsys_root, disc_subsys,
 			rb, subsys_nqn_cmp);
-	sd_mutex_unlock(&this_ctx->subsys_lock);
+	sd_mutex_unlock(&ctx->subsys_lock);
 	if (new) {
 		sd_warn("discovery subsystem already present");
 		free(disc_subsys);
 		disc_subsys = new;
-	}
-	ret = configdb_add_subsys(disc_subsys->nqn, disc_subsys->id,
-				  disc_subsys->type);
-	if (ret < 0) {
-		sd_err("failed to create default discovery subsystem");
-		goto out_destroy;
 	}
 
 	ret = register_subsystems(agid);
@@ -1479,20 +1393,12 @@ static void *nofuse_main(void *arg)
 out_stop:
 	pthread_cleanup_pop(1);
 out_destroy:
-	rb_destroy(&this_ctx->subsys_root, struct nofuse_subsystem, rb);
+	rb_destroy(&ctx->subsys_root, struct nofuse_subsystem, rb);
 out_close:
-	/*
-	 * Port and configdb teardown both happen here, in this thread
-	 * (reached both by falling out of the loop above and by the
-	 * earlier 'goto out_close' error paths), so that nofuse_exit()
-	 * (running on the main sheep thread) never touches configdb
-	 * concurrently with this thread's own configdb_close() below.
-	 */
 	if (port) {
 		stop_port(port);
 		del_port(port);
 	}
-	configdb_close(ctx->dbname);
 out_pop:
 	pthread_cleanup_pop(1);
 	return NULL;
@@ -1583,11 +1489,9 @@ void nofuse_exit(void)
 	stopped = 1;
 
 	/*
-	 * nofuse_main() tears down the port and configdb itself, in its
-	 * own thread, once it notices 'stopped'; doing that here instead
-	 * would race with it accessing the same configdb connection.
-	 * Just signal and wait for that, then it frees this_ctx via its
-	 * own pthread_cleanup_pop().
+	 * nofuse_main() tears down the port, in its
+	 * own thread, once it notices 'stopped'. so just
+	 * wait for it to finish.
 	 */
 	if (!this_ctx)
 		return;

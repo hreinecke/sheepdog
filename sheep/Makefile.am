@@ -39,7 +39,7 @@ endif
 if BUILD_NVMET
 sheep_SOURCES		+= nvmet/nofuse.c nvmet/nvmeof.c nvmet/port.c \
 			   nvmet/queue.c nvmet/tcp.c \
-			   nvmet/vdi.c nvmet/configdb.c
+			   nvmet/vdi.c
 if BUILD_IO_URING
 sheep_SOURCES		+= nvmet/uring.c
 endif
@@ -114,7 +114,6 @@ endif
 if BUILD_IO_URING
 sheep_LDADD		+= -luring
 endif
-sheep_LDADD		+= -lsqlite3
 endif
 
 if BUILD_TRACE

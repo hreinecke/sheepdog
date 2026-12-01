@@ -17,7 +17,6 @@
 #include "sheep.h"
 #include "nofuse.h"
 #include "ops.h"
-#include "configdb.h"
 
 unsigned long num_queues;
 
@@ -32,9 +31,8 @@ int connect_queue(struct nofuse_queue *ep, uint16_t cntlid,
 	int ret = 0;
 
 	if (!strcmp(subsysnqn, NVME_DISC_SUBSYS_NAME)) {
-		ret = configdb_get_discovery_nqn(nqn);
-		if (ret < 0)
-			strcpy(nqn, subsysnqn);
+		/* TODO: unique discovery subsystem NQNs */
+		strcpy(nqn, subsysnqn);
 		is_discovery = true;
 	} else
 		strcpy(nqn, subsysnqn);
@@ -917,6 +915,17 @@ void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid)
 		}
 		pthread_mutex_unlock(&ctrl->ctrl_mutex);
 		_raise_aen(ctrl->ep[0], NVME_AER_NOTICE_NS_CHANGED);
+	}
+	sd_mutex_unlock(&subsys->cntlid_mutex);
+}
+
+void raise_ana_changed_aen(struct nofuse_subsystem *subsys)
+{
+	struct nofuse_ctrl *ctrl;
+
+	sd_mutex_lock(&subsys->cntlid_mutex);
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
+		_raise_aen(ctrl->ep[0], NVME_AER_NOTICE_ANA);
 	}
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }

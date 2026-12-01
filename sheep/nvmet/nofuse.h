@@ -275,6 +275,7 @@ struct nofuse_namespace {
 };
 
 struct nofuse_disc_port {
+	struct list_head subsys_list;
 	struct list_node node;
 	uint16_t portid;
 	char trtype[8];
@@ -392,6 +393,7 @@ static inline uint32_t aen_pending(struct nofuse_ctrl *ctrl)
 
 void raise_aen(const char *subsysnqn, uint16_t cntlid, int level);
 void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid);
+void raise_ana_changed_aen(struct nofuse_subsystem *subsys);
 
 void get_random_bytes(uint8_t *bytes, uint32_t len);
 int auth_gen_session_key(struct nofuse_queue_auth *auth,
@@ -445,24 +447,19 @@ int del_host(const char *nqn);
 int add_subsys(const char *nqn, int type);
 int del_subsys(const char *nqn);
 
-unsigned int disc_port_id(struct nofuse_disc_port *disc_port);
-size_t format_port_disc_log(struct nofuse_subsystem *subsys, char *disc_log,
-			    size_t disc_log_len);
-struct nofuse_disc_port *disc_port_lookup(const char *transport,
-					  const char *traddr,
-					  const char *adrfam,
-					  unsigned int trsvcid);
-int add_disc_port(const char *transport, const char *traddr,
-		  const char *adrfam, unsigned int trsvcid, const char *tsas);
-void del_disc_port(const char *transport, const char *traddr,
-		   const char *adrfam, unsigned int trsvcid);
-struct nofuse_port *add_port(unsigned int id,const char *transport,
+struct nofuse_disc_port *lookup_disc_port(unsigned int portid);
+struct nofuse_disc_port *add_disc_port(uint16_t portid,
+		const char *transport, const char *traddr,
+		const char *adrfam, unsigned int trsvcid, const char *tsas);
+void del_disc_port(struct nofuse_disc_port *port);
+struct nofuse_port *add_port(unsigned int id, const char *transport,
 			     const char *trmode, const char *traddr,
 			     int trsvcid, int tls_keyring);
 int del_port(struct nofuse_port *port);
 int start_port(struct nofuse_port *port);
 int stop_port(struct nofuse_port *port);
-int port_disc_entries(const char *hostnqn, uint8_t *log, int log_len);
+int port_add_subsys(struct nofuse_disc_port *port, uint32_t subsys_id);
+void port_del_subsys(struct nofuse_disc_port *port, uint32_t subsys_id);
 int add_ana_group(int portid, int ana_grpid, int ana_state);
 int del_ana_group(int portid, int ana_grpid);
 
@@ -491,8 +488,8 @@ int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
 			struct sd_inode **host_inode);
 int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
 			       const char *hostnqn, bool *found);
-int format_host_disc_log(const char *hostnqn, char *disc_log,
-			 size_t disc_log_len);
+size_t format_host_disc_log(const char *hostnqn, uint8_t *disc_log,
+			    size_t disc_log_len);
 
 bool nofuse_node_in_recovery(void);
 unsigned int nofuse_genctr(void);

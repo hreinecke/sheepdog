@@ -17,7 +17,6 @@
 #include "nofuse.h"
 #include "ops.h"
 #include "nvme.h"
-#include "configdb.h"
 #include "firmware.h"
 
 static int handle_property_set(struct nofuse_queue *ep, struct ep_qe *qe,
@@ -703,12 +702,12 @@ static int handle_identify(struct nofuse_queue *ep, struct ep_qe *qe,
 static int format_disc_log(struct nofuse_queue *ep,
 			   void *data, off_t data_offset, size_t data_len)
 {
-	int len, log_len, genctr, num_recs = 0, ret;
+	int len, log_len, genctr, num_recs = 0;
 	uint8_t *log_buf;
 	struct nvmf_disc_rsp_page_hdr *log_hdr;
 	struct nvmf_disc_rsp_page_entry *log_ptr;
 
-	len = configdb_host_disc_entries(ep->ctrl->hostnqn, NULL, 0);
+	len = format_host_disc_log(ep->ctrl->hostnqn, NULL, 0);
 	if (len < 0) {
 		ctrl_err(ep, "error formatting discovery log page");
 		return len;
@@ -725,19 +724,15 @@ static int format_disc_log(struct nofuse_queue *ep,
 	log_ptr = log_hdr->entries;
 
 	if (num_recs) {
-		len = configdb_host_disc_entries(ep->ctrl->hostnqn,
-					      (uint8_t *)log_ptr, len);
+		len = format_host_disc_log(ep->ctrl->hostnqn,
+					   (uint8_t *)log_ptr, len);
 		if (len < 0) {
 			ctrl_err(ep, "error fetching discovery log entries");
 			num_recs = 0;
 		}
 	}
 
-	ret = configdb_host_genctr(ep->ctrl->hostnqn, &genctr);
-	if (ret < 0) {
-		ctrl_info(ep, "error retrieving genctr");
-		genctr = nofuse_genctr();
-	}
+	genctr = nofuse_genctr();
 	log_hdr->recfmt = 1;
 	log_hdr->numrec = htole64(num_recs);
 	log_hdr->genctr = htole64(genctr);
