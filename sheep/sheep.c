@@ -814,6 +814,44 @@ static void show_features(int feat) /* feat: 0; show cdrv only */
 	}
 }
 
+#define JOIN_WAIT_WARN_INTERVAL 30 /* seconds */
+
+/*
+ * Log a periodic warning while this node is stuck in SD_STATUS_WAIT, since
+ * a cluster driver (etcd, corosync, zookeeper) that silently fails to
+ * deliver the accept event otherwise leaves clients retrying forever
+ * against an unformed cluster with no visible error anywhere.
+ */
+static void warn_if_stuck_waiting(void)
+{
+	static time_t wait_since, last_warn;
+	time_t now;
+
+	if (sys_get_status() != SD_STATUS_WAIT) {
+		wait_since = 0;
+		return;
+	}
+
+	now = time(NULL);
+	if (!wait_since) {
+		wait_since = now;
+		return;
+	}
+	if (now - wait_since < JOIN_WAIT_WARN_INTERVAL ||
+	    now - last_warn < JOIN_WAIT_WARN_INTERVAL)
+		return;
+
+	last_warn = now;
+	if (sys->cinfo.ctime == 0)
+		sd_warn("still waiting for 'dog cluster format' after %lds",
+			(long)(now - wait_since));
+	else
+		sd_warn("still waiting to join the cluster after %lds, "
+			"check connectivity to the other nodes and to the "
+			"cluster driver (etcd/corosync/zookeeper)",
+			(long)(now - wait_since));
+}
+
 int main(int argc, char **argv, char **envp)
 {
 	int ch, longindex, ret, port = SD_LISTEN_PORT, io_port = SD_LISTEN_PORT;
@@ -1393,6 +1431,7 @@ int main(int argc, char **argv, char **envp)
 			   (unsigned long)getpid());
 #endif
 		event_loop(1000);
+		warn_if_stuck_waiting();
 	}
 	if (sys_get_status() == SD_STATUS_KILLED) {
 		rc = 1;
