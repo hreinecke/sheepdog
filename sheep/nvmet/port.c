@@ -378,7 +378,15 @@ void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
 	if (entry->trtype == NVMF_TRTYPE_RDMA) {
 		entry->adrfam = NVMF_ADDR_FAMILY_IP4;
 		entry->tsas.rdma.qptype = NVMF_RDMA_QPTYPE_CONNECTED;
-		entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_ROCEV2;
+		entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_NOT_SPECIFIED;
+		if (!strcmp(port->tsas, "roce"))
+			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_ROCE;
+		else if (!strcmp(port->tsas, "rocev2"))
+			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_ROCEV2;
+		else if (!strcmp(port->tsas, "iwarp"))
+			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_IWARP;
+		else if (!strcmp(port->tsas, "ib"))
+			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_IB;
 		entry->tsas.rdma.cms = NVMF_RDMA_CMS_RDMA_CM;
 		entry->tsas.rdma.pkey = 0;
 	}
