@@ -48,7 +48,6 @@ struct nofuse_context {
 	int event_evtfd;
 	struct list_head event_list;
 	struct sd_mutex event_lock;
-	char *dbname;
 	uint8_t transport;
 	char *tsas;
 	char *traddr;
@@ -1273,7 +1272,6 @@ static void nofuse_cleanup(void *arg)
 		free(ctx->traddr);
 	if (ctx->tsas)
 		free(ctx->tsas);
-	free(ctx->dbname);
 	free(ctx);
 }
 
@@ -1447,7 +1445,6 @@ int nofuse_init(const char *transport, const char *tsas,
 		ctx->tsas = strdup("roce");
 	ctx->traddr = strdup(traddr);
 	ctx->trsvcid = trsvcid;
-	ctx->dbname = strdup("nofuse.sqlite");
 	INIT_RB_ROOT(&ctx->nroot);
 	INIT_RB_ROOT(&ctx->vroot);
 	sd_init_mutex(&ctx->root_lock);
