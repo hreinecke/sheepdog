@@ -48,18 +48,32 @@ struct nofuse_context {
 	int event_evtfd;
 	struct list_head event_list;
 	struct sd_mutex event_lock;
-	uint8_t transport;
-	char *tsas;
-	char *traddr;
 	int tls_keyring;
 	unsigned int portid;
-	int trsvcid;
 	int nr_nodes;
 	int nr_zones;
 	uatomic_bool in_recovery;
 };
 
 struct nofuse_context *this_ctx;
+
+/*
+ * Map the NVMe port described in the io_* fields of a node_id to the NVMe
+ * transport type; *tsas is set to the transport specific mode, or NULL.
+ */
+static uint8_t nid_to_nvme_transport(const struct node_id *nid,
+				     const char **tsas)
+{
+	*tsas = NULL;
+	if (!transport_type_is_rdma(nid->io_type)) {
+		if (nid->io_flags & IO_TRANSPORT_FLAGS_TLS)
+			*tsas = "tls1.3";
+		return NVMF_TRTYPE_TCP;
+	}
+	if (nid->io_type != IO_TRANSPORT_TYPE_RDMA)
+		*tsas = transport_type_to_str(nid->io_type);
+	return NVMF_TRTYPE_RDMA;
+}
 
 enum nofuse_event_type {
 	NOFUSE_EVENT_ACL_CHANGE,
@@ -232,17 +246,13 @@ static int register_vdi(struct nofuse_namespace *ns, bool unregister)
 
 	sd_debug("%sregister VDI %"PRIx32, unregister ? "un" : "",
 		 ns->nsid);
-	buf = xzalloc(256);
-	sprintf(buf, "%s:%u", this_ctx->traddr, this_ctx->trsvcid);
-	if (this_ctx->tsas) {
-		strcat(buf, ":");
-		strcat(buf, this_ctx->tsas);
-	}
+	buf = xzalloc(sizeof(struct node_id));
+	memcpy(buf, &sys->this_node.nid, sizeof(struct node_id));
 	sd_init_req(&req, unregister ?
 		    SD_OP_UNREGISTER_VDI : SD_OP_REGISTER_VDI);
 	req.vdi_lock.vid = ns->nsid;
 	req.vdi_lock.acl = ns->subsys_id;
-	req.data_length = 256;
+	req.data_length = sizeof(struct node_id);
 	req.flags = SD_FLAG_CMD_WRITE;
 
 	ret = sheep_exec_req(&sys->this_node.nid, &req, buf);
@@ -744,16 +754,17 @@ retry:
 	vls = (struct vdi_lock_state *)buf;
 	for (int i = 0; i < rsp->data_length; i += sizeof(*vls)) {
 		struct sd_node *node, node_key;
-		uint8_t transport = NVMF_TRTYPE_TCP;
-		const char *tr_str = "tcp";
-		char *tsas = NULL;
-		char *traddr;
+		const struct node_id *nvme;
+		uint8_t transport;
+		const char *tr_str;
+		const char *tsas = NULL;
+		const char *traddr;
 		uint8_t adrfam = NVMF_ADDR_FAMILY_IP4;
 		uint16_t trsvcid;
 
 		if (rsp->data_length - i < sizeof(*vls))
 			break;
-		if (!strlen(vls->owner)) {
+		if (!vls->sender.io_port) {
 			vls++;
 			continue;
 		}
@@ -766,18 +777,13 @@ retry:
 			continue;
 		}
 
-		traddr = str_to_tr(vls->owner, &trsvcid, &tsas);
-		if (!traddr) {
-			sd_warn("failed to parse owner '%s'", vls->owner);
-			vls++;
-			continue;
-		}
-		if (tsas && strcmp(tsas, "tls1.3")) {
-			transport = NVMF_TRTYPE_RDMA;
-			tr_str = "rdma";
-		}
+		nvme = &vls->sender;
+		trsvcid = nvme->io_port;
+		traddr = addr_to_str(nvme->io_addr, 0);
+		tr_str = transport_type_to_str(nvme->io_type);
+		transport = nid_to_nvme_transport(nvme, &tsas);
 
-		if (!strchr(traddr, '.'))
+		if (strchr(traddr, ':'))
 			adrfam = NVMF_ADDR_FAMILY_IP6;
 		if (lock_state == LOCK_STATE_LOCKED) {
 			sd_warn("nsid %"PRIx32" locked, disabling", ns->nsid);
@@ -793,8 +799,6 @@ retry:
 			if (!port) {
 				sd_warn("cannot add port '%s:%s:%d'",
 					tr_str, traddr, trsvcid);
-				if (traddr)
-					free(traddr);
 				vls++;
 				continue;
 			}
@@ -805,8 +809,6 @@ retry:
 			if (port)
 				del_disc_port(port);
 		}
-		if (traddr)
-			free(traddr);
 		vls++;
 	}
 	free(buf);
@@ -1268,10 +1270,6 @@ static void nofuse_cleanup(void *arg)
 	sd_mutex_unlock(&ctx->root_lock);
 	rb_destroy(&ctx->ns_root, struct nofuse_namespace, rb);
 	rb_destroy(&ctx->subsys_root, struct nofuse_subsystem, rb);
-	if (ctx->traddr)
-		free(ctx->traddr);
-	if (ctx->tsas)
-		free(ctx->tsas);
 	free(ctx);
 }
 
@@ -1286,6 +1284,8 @@ static void *nofuse_main(void *arg)
 	struct nofuse_subsystem *disc_subsys, *new;
 	int ret, agid;
 	struct nofuse_port *port = NULL;
+	const char *tsas, *traddr;
+	uint8_t transport;
 
 	pthread_cleanup_push(nofuse_cleanup, arg);
 
@@ -1300,11 +1300,13 @@ static void *nofuse_main(void *arg)
 	agid = sys->this_node.zone + 1;
 	ctx->portid = agid;
 
+	transport = nid_to_nvme_transport(&sys->this_node.nid, &tsas);
+	traddr = addr_to_str(sys->this_node.nid.io_addr, 0);
 	sd_debug("register nvmet '%s' port traddr '%s' trsvcid '%d'",
-		 ctx->transport == NVMF_TRTYPE_TCP ? "tcp" : "rdma",
-		 ctx->traddr, ctx->trsvcid);
-	port = add_port(agid, ctx->transport, ctx->tsas, ctx->traddr,
-			ctx->trsvcid, ctx->tls_keyring);
+		 transport_type_to_str(sys->this_node.nid.io_type), traddr,
+		 sys->this_node.nid.io_port);
+	port = add_port(agid, transport, tsas, traddr,
+			sys->this_node.nid.io_port, ctx->tls_keyring);
 	if (!port) {
 		sd_err("failed to add nvmet port");
 		goto out_close;
@@ -1397,14 +1399,11 @@ out_pop:
 	return NULL;
 }
 
-int nofuse_init(const char *transport, const char *tsas,
-		const char *traddr, int trsvcid)
+int nofuse_init(void)
 {
+	const struct node_id *nid = &sys->this_node.nid;
 	struct nofuse_context *ctx;
 	int err;
-
-	if (!traddr)
-		return 0;
 
 	/* Indicate that we are starting up */
 	stopped = 1;
@@ -1413,38 +1412,19 @@ int nofuse_init(const char *transport, const char *tsas,
 	if (!ctx)
 		return -1;
 	memset(ctx, 0, sizeof(struct nofuse_context));
-	if (!strcmp(transport, "tcp")) {
-		ctx->transport = NVMF_TRTYPE_TCP;
-	} else if (!strcmp(transport, "rdma")) {
-		ctx->transport = NVMF_TRTYPE_RDMA;
-	} else {
-		sd_err("Invalid transport '%s'", transport);
+
+	switch (nid->io_type) {
+	case IO_TRANSPORT_TYPE_TCP:
+	case IO_TRANSPORT_TYPE_ROCE:
+	case IO_TRANSPORT_TYPE_ROCEV2:
+	case IO_TRANSPORT_TYPE_IWARP:
+	case IO_TRANSPORT_TYPE_IB:
+		break;
+	default:
+		sd_err("Invalid transport type %u", nid->io_type);
 		free(ctx);
 		return -1;
 	}
-	if (tsas) {
-		if (ctx->transport == NVMF_TRTYPE_TCP) {
-			if (strncmp(tsas, "tls", 3)) {
-				sd_err("invalid transport mode '%s'", tsas);
-				free(ctx);
-				return -1;
-			}
-			ctx->tsas = strdup("tls1.3");
-		} else {
-			if (strcmp(tsas, "roce") &&
-			    strcmp(tsas, "rocev2") &&
-			    strcmp(tsas, "ib") &&
-			    strcmp(tsas, "iwarp")) {
-				sd_err("invalid transport mode '%s'", tsas);
-				free(ctx);
-				return -1;
-			}
-			ctx->tsas = strdup(tsas);
-		}
-	} else if (ctx->transport == NVMF_TRTYPE_RDMA)
-		ctx->tsas = strdup("roce");
-	ctx->traddr = strdup(traddr);
-	ctx->trsvcid = trsvcid;
 	INIT_RB_ROOT(&ctx->nroot);
 	INIT_RB_ROOT(&ctx->vroot);
 	sd_init_mutex(&ctx->root_lock);

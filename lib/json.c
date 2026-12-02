@@ -10,14 +10,15 @@
 
 void node_to_json(struct sd_node *node, struct json_object *obj)
 {
-	const char *node_id = node_to_str(node);
 #ifdef HAVE_DISKVNODES
 	struct json_object *disks_obj;
 	int i;
 #endif
 
 	json_object_object_add(obj, "nid",
-			       json_object_new_string(node_id));
+			       json_object_new_string(node_to_str(node)));
+	json_object_object_add(obj, "io_nid",
+			       json_object_new_string(io_node_to_str(node)));
 	json_object_object_add(obj, "zone",
 			       json_object_new_uint64(node->zone));
 	json_object_object_add(obj, "space",

@@ -42,11 +42,6 @@
 
 #undef SOCKFD_DEBUG
 
-struct nid_test_work {
-	struct list_node w_list;
-	struct node_id nid;
-};
-struct list_head to_connect_list;
 struct sockfd_cache {
 	struct rb_root root;
 	struct sd_rw_lock lock;
@@ -119,7 +114,7 @@ static inline int get_free_slot(struct sockfd_cache_entry *entry, bool *isIO)
 {
 	int idx = -1, i;
 
-	if (entry->nid.io_port && entry->channel_status == IO) {
+	if (entry->channel_status == IO) {
 		for (i = 0; i < fds_count; i++) {
 			if (entry->fds_io[i].fd == -1 ||
 				!uatomic_set_true(&entry->fds_io[i].in_use))
@@ -247,7 +242,7 @@ static void sockfd_cache_add_nolock(const struct node_id *nid)
 	}
 
 	memcpy(&new->nid, nid, sizeof(struct node_id));
-	new->channel_status = nid->io_port ? IO : NonIO;
+	new->channel_status = NonIO;
 	if (sockfd_cache_insert(new)) {
 		free_cache_entry(new);
 		return;
@@ -286,7 +281,7 @@ void sockfd_cache_add(const struct node_id *nid)
 	}
 
 	memcpy(&new->nid, nid, sizeof(struct node_id));
-	new->channel_status = nid->io_port ? IO : NonIO;
+	new->channel_status = NonIO;
 	if (sockfd_cache_insert(new)) {
 		free_cache_entry(new);
 		sd_rw_unlock(&sockfd_cache.lock);
@@ -393,18 +388,11 @@ static inline void check_idx(int idx)
 /* Add the node back if it is still alive */
 static inline int revalidate_node(const struct node_id *nid)
 {
-	bool use_io = nid->io_port ? true : false;
 	int fd;
 
-	if (use_io) {
-		fd = connect_to_addr(nid->io_addr, nid->io_port);
-		if (fd >= 0)
-			goto alive;
-	}
 	fd = connect_to_addr(nid->addr, nid->port);
 	if (fd < 0)
 		return false;
-alive:
 	close(fd);
 	sockfd_cache_add(nid);
 	return true;
@@ -422,58 +410,6 @@ static void prepare_conns(struct sockfd_cache_entry *entry, bool first_only)
 {
 	int idx;
 	struct node_id *nid = &entry->nid;
-	if (entry->channel_status == IO) {
-		for (idx = 0; idx < fds_count; idx++) {
-			/*
-			 * IO channel recovered or fds_count increased,
-			 * connect fds
-			 */
-			if (entry->fds_io[idx].fd != -1)
-				continue;
-			sd_rw_unlock(&sockfd_cache.lock);
-			int fd = connect_to_addr(nid->io_addr, nid->io_port);
-			sd_write_lock(&sockfd_cache.lock);
-			if (!sockfd_cache_search(nid)) {
-				/* the node left while we were connecting */
-				if (fd >= 0)
-					close(fd);
-				return;
-			}
-			if (fd >= 0) {
-				if (entry->fds_io[idx].fd != -1)
-					close(fd); /* someone got there first */
-				else
-					entry->fds_io[idx].fd = fd;
-				if (first_only) {
-					break;
-				}
-			} else {
-				/*
-				 * if any thread close and the fd to -1, we can
-				 * find it here and retest to confirm IO
-				 * channel is down
-				 */
-				entry->channel_status = NonIO;
-				struct nid_test_work *work =
-					xmalloc(sizeof(struct nid_test_work));
-				memcpy(&work->nid, &entry->nid,
-						sizeof(struct node_id));
-				list_add_tail(&work->w_list, &to_connect_list);
-				sd_err("fallback to non-io connection");
-				break; /*clear fds next round*/
-			}
-		}
-	} else {
-		for (idx = 0; idx < fds_count; idx++) {
-			if (entry->fds_io[idx].fd != -1 &&
-				uatomic_set_true(&entry->fds_io[idx].in_use)) {
-				close(entry->fds_io[idx].fd);
-				entry->fds_io[idx].fd = -1;
-				uatomic_set_false(&entry->fds_io[idx].in_use);
-			}
-		}
-	}
-
 	for (idx = 0; idx < fds_count; idx++) {
 		if (entry->fds_nio[idx].fd != -1)
 			continue;
@@ -569,11 +505,7 @@ static void sockfd_cache_put_long(const struct node_id *nid, int idx, bool isIO)
 {
 	struct sockfd_cache_entry *entry;
 #ifdef SOCKFD_DEBUG
-	bool use_io = nid->io_port ? true : false;
-	const uint8_t *addr = use_io ? nid->io_addr : nid->addr;
-	int port = use_io ? nid->io_port : nid->port;
-
-	sd_debug("%s idx %d", addr_to_str(addr, port), idx);
+	sd_debug("%s idx %d", addr_to_str(nid->addr, nid->port), idx);
 #endif
 	sd_read_lock(&sockfd_cache.lock);
 	entry = sockfd_cache_search(nid);
@@ -593,11 +525,7 @@ static void sockfd_cache_close(const struct node_id *nid, int idx, bool isIO)
 {
 	struct sockfd_cache_entry *entry;
 #ifdef SOCKFD_DEBUG
-	bool use_io = nid->io_port ? true : false;
-	const uint8_t *addr = use_io ? nid->io_addr : nid->addr;
-	int port = use_io ? nid->io_port : nid->port;
-
-	sd_debug("%s idx %d", addr_to_str(addr, port), idx);
+	sd_debug("%s idx %d", addr_to_str(nid->addr, nid->port), idx);
 #endif
 	sd_write_lock(&sockfd_cache.lock);
 	entry = sockfd_cache_search(nid);
@@ -735,58 +663,17 @@ void sockfd_cache_del(const struct node_id *nid, struct sockfd *sfd)
 	free(sfd);
 }
 
-void init_to_connect_list()
-{
-	INIT_LIST_HEAD(&to_connect_list);
-}
-
 static void *monitor_sd_node_connectivity(void *ignored)
 {
 	int err, nr, i;
 	struct node_id *nids;
 
 	sd_info("node connectivity monitor main loop");
-	init_to_connect_list();
 
 	for (;;) {
 		struct sockfd_cache_entry *entry;
 
-		if (list_empty(&to_connect_list))
-			sleep(MONITOR_INTERVAL);
-		else {
-			struct nid_test_work *work =
-				list_first_entry(&to_connect_list,
-					struct nid_test_work, w_list);
-			struct node_id *nid = &work->nid;
-
-			if (nid->io_port) {
-				int fd = connect_to_addr(nid->io_addr,
-					       nid->io_port);
-				sd_write_lock(&sockfd_cache.lock);
-				entry = sockfd_cache_search(nid);
-				if (entry) {
-					if (fd > 0) {
-						close(fd);
-						entry->channel_status = IO;
-						list_del(&work->w_list);
-						free(work);
-					} else { /*still can not connect*/
-						list_del(&work->w_list);
-						list_add_tail(&work->w_list,
-							&to_connect_list);
-					}
-				} else {
-					list_del(&work->w_list);
-					sd_err("entry for node %s not exists",
-						addr_to_str(nid->addr,
-							nid->port));
-					free(work);
-					if (fd > 0)
-						close(fd);
-				}
-				sd_rw_unlock(&sockfd_cache.lock);
-			}
-		}
+		sleep(MONITOR_INTERVAL);
 		/*
 		 * Take a copy of the node ids first.  prepare_conns() drops
 		 * the cache lock while it connects, so the tree must not be

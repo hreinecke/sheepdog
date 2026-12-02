@@ -830,8 +830,7 @@ static int gateway_forward_request(struct request *req)
 		hdr.obj.copy_policy = req->rq.obj.copy_policy;
 
 #ifdef HAVE_RDMA
-		if (nid->io_port &&
-		    nid->io_type != IO_TRANSPORT_TYPE_TCP) {
+		if (transport_type_is_rdma(nid->type)) {
 			struct rdma_forward_info_entry *e =
 				&rdma_fi.ent[rdma_fi.nr_send];
 

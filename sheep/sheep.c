@@ -21,8 +21,7 @@
 #endif
 
 #ifdef HAVE_NVMET
-extern int nofuse_init(const char *trtype, const char *tsas,
-		       const char *traddr, int trsvcid);
+extern int nofuse_init(void);
 extern void nofuse_exit(void);
 #endif
 
@@ -41,9 +40,9 @@ static const char bind_help[] =
 "when you want sheep to response dog without specified address and port.\n";
 
 static const char ioaddr_help[] =
-"Example:\n\t$ sheep -i host=192.168.1.1,port=7002 ...\n"
-"This tries to add a dedicated IO NIC of 192.168.1.1:7002 to transfer data.\n"
-"If IO NIC is down, sheep will fallback to non IO NIC to transfer data.\n";
+"Example:\n\t$ sheep -i rdma ...\n"
+"This makes sheep also accept IO requests over RDMA, on the same address\n"
+"and port as the TCP listener. Peers use RDMA to transfer data to this node.\n";
 
 static const char journal_help[] =
 "Available arguments:\n"
@@ -141,7 +140,7 @@ static struct sd_option sheep_options[] = {
 	{'f', "foreground", false, "make the program run in foreground"},
 	{'g', "gateway", false, "make the program run as a gateway mode"},
 	{'h', "help", false, "display this help and exit"},
-	{'i', "ioaddr", true, "use separate network card to handle IO requests"
+	{'i', "ioaddr", true, "also accept IO requests over RDMA (-i rdma)"
 	 " (default: disabled)", ioaddr_help},
 	{'j', "journal", true, "use journal file to log all the write "
 	 "operations. (default: disabled)", journal_help},
@@ -446,24 +445,46 @@ static struct option_parser wq_parsers[] = {
 	{ "async=", wq_async_parser },
 };
 
-static const char *io_addr, *io_pt;
-static int ionic_host_parser(const char *s)
+#ifdef HAVE_NVMET
+/* Describe the NVMe port in the io_* fields of a node_id */
+static int nvme_port_to_nid(struct node_id *nid, const char *transport,
+			    const char *tsas, const char *traddr, int trsvcid)
 {
-	io_addr = s;
+	if (str_to_addr(AF_UNSPEC, traddr, nid->io_addr, NULL) < 0) {
+		sd_err("Invalid traddr '%s'", traddr);
+		return -1;
+	}
+	nid->io_port = trsvcid;
+
+	if (!strcmp(transport, "tcp")) {
+		nid->io_type = IO_TRANSPORT_TYPE_TCP;
+		if (tsas) {
+			if (strncmp(tsas, "tls", 3)) {
+				sd_err("invalid transport mode '%s'", tsas);
+				return -1;
+			}
+			nid->io_flags |= IO_TRANSPORT_FLAGS_TLS;
+		}
+	} else if (!strcmp(transport, "rdma")) {
+		if (!tsas || !strcmp(tsas, "roce"))
+			nid->io_type = IO_TRANSPORT_TYPE_ROCE;
+		else if (!strcmp(tsas, "rocev2"))
+			nid->io_type = IO_TRANSPORT_TYPE_ROCEV2;
+		else if (!strcmp(tsas, "iwarp"))
+			nid->io_type = IO_TRANSPORT_TYPE_IWARP;
+		else if (!strcmp(tsas, "ib"))
+			nid->io_type = IO_TRANSPORT_TYPE_IB;
+		else {
+			sd_err("invalid transport mode '%s'", tsas);
+			return -1;
+		}
+	} else {
+		sd_err("Invalid transport '%s'", transport);
+		return -1;
+	}
 	return 0;
 }
-
-static int ionic_port_parser(const char *s)
-{
-	io_pt = s;
-	return 0;
-}
-
-static struct option_parser ionic_parsers[] = {
-	{ "host=", ionic_host_parser },
-	{ "port=", ionic_port_parser },
-	{ NULL, NULL },
-};
+#endif
 
 static char jpath[PATH_MAX];
 static bool jskip;
@@ -854,13 +875,14 @@ static void warn_if_stuck_waiting(void)
 
 int main(int argc, char **argv, char **envp)
 {
-	int ch, longindex, ret, port = SD_LISTEN_PORT, io_port = SD_LISTEN_PORT;
+	int ch, longindex, ret, port = SD_LISTEN_PORT;
 	int rc = 1, num;
 	const char *dirp = DEFAULT_OBJECT_DIR, *short_options;
 	char *dir, *pid_file = NULL, *bindaddr = NULL, log_path[PATH_MAX],
 		*argp = NULL, *base_dir = NULL, *log_options = NULL;
 	const char *cdrv_options = NULL, *opt = NULL;
 	bool explicit_addr = false;
+	bool use_rdma = false;
 	bool daemonize = true;
 	int32_t nr_vnodes = -1;
 	int64_t zone = -1;
@@ -1071,26 +1093,16 @@ int main(int argc, char **argv, char **envp)
 			cdrv_options = optarg;
 			break;
 		case 'i':
-			if (option_parse(optarg, ",", ionic_parsers) < 0)
-				exit(1);
-
-			if (str_to_addr(AF_UNSPEC, io_addr,
-					sys->this_node.nid.io_addr,
-					&sys->this_node.nid.io_port) < 0) {
-				sd_err("Bad addr: '%s'", io_addr);
+			if (strcmp(optarg, "rdma")) {
+				sd_err("Invalid IO transport '%s'", optarg);
 				exit(1);
 			}
-
-			if (io_pt)
-				if (sscanf(io_pt, "%u", &io_port) != 1) {
-					sd_err("Bad port '%s'", io_pt);
-					exit(1);
-				}
-			sys->this_node.nid.io_port = io_port;
-			sys->this_node.nid.io_type = IO_TRANSPORT_TYPE_TCP;
 #ifdef HAVE_RDMA
-			sys->this_node.nid.io_type =
-				IO_TRANSPORT_TYPE_RDMA;
+			use_rdma = true;
+			sys->this_node.nid.type = IO_TRANSPORT_TYPE_RDMA;
+#else
+			sd_err("RDMA support not compiled in");
+			exit(1);
 #endif
 			break;
 		case 'j':
@@ -1307,15 +1319,10 @@ int main(int argc, char **argv, char **envp)
 	if (ret)
 		goto cleanup_log;
 
-	if (io_addr) {
 #ifdef HAVE_RDMA
-		if (rdma_create_listen_port(io_addr, io_port))
-			goto cleanup_log;
-#else
-		if (create_listen_port(io_addr, io_port))
-			goto cleanup_log;
+	if (use_rdma && rdma_create_listen_port(bindaddr, port))
+		goto cleanup_log;
 #endif
-	}
 
 	ret = init_unix_domain_socket(dir);
 	if (ret)
@@ -1326,6 +1333,20 @@ int main(int argc, char **argv, char **envp)
 	ret = init_signal();
 	if (ret)
 		goto cleanup_log;
+
+#ifdef HAVE_NVMET
+	/* The NVMe port is part of this node's id, so set it up first */
+	if (transport) {
+		if (!traddr)
+			traddr = "127.0.0.1";
+		if (!trsvcid)
+			trsvcid = 4420;
+		ret = nvme_port_to_nid(&sys->this_node.nid, transport, tsas,
+				       traddr, trsvcid);
+		if (ret)
+			goto cleanup_log;
+	}
+#endif
 
 	/* This function must be called before create_cluster() */
 	ret = init_disk_space(dir);
@@ -1398,11 +1419,7 @@ int main(int argc, char **argv, char **envp)
 
 	#ifdef HAVE_NVMET
 	if (transport) {
-		if (!traddr)
-			traddr = "127.0.0.1";
-		if (!trsvcid)
-			trsvcid = 4420;
-		ret = nofuse_init(transport, tsas, traddr, trsvcid);
+		ret = nofuse_init();
 		if (ret)
 			goto cleanup_journal;
 	}

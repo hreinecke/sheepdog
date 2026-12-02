@@ -502,7 +502,6 @@ const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
 				 uint8_t *shash_id,
 				 size_t *key_len);
 
-int nofuse_init(const char *transport, const char *trmode,
-		const char *traddr, int trsvcid);
+int nofuse_init(void);
 void nofuse_exit(void);
 #endif

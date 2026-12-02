@@ -1414,7 +1414,7 @@ worker_fn int sheep_exec_req(const struct node_id *nid, struct sd_req *hdr,
 	int ret;
 
 #ifdef HAVE_RDMA
-	if (nid->io_port && nid->io_type != IO_TRANSPORT_TYPE_TCP) {
+	if (transport_type_is_rdma(nid->type)) {
 		ret = rdma_exec_req(nid, hdr, buf, sheep_need_retry,
 				    hdr->epoch, MAX_RETRY_COUNT);
 		if (ret < 0)

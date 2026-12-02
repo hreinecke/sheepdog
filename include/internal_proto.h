@@ -190,6 +190,15 @@ enum sd_node_status {
 
 #define IO_TRANSPORT_FLAGS_TLS 1
 
+/*
+ * addr/port/type/flags identify the sheep node and the transport peers use
+ * to reach it (TCP, or RDMA in addition to TCP).
+ *
+ * io_addr/io_port/io_type/io_flags describe the NVMe port (traddr, trsvcid,
+ * trtype/tsas) a node exports namespaces on. They are only filled in when
+ * nvmet registers a VDI (see struct vdi_lock_state); node comparison and
+ * hashing ignore them.
+ */
 struct node_id {
 	uint8_t addr[16];
 	uint16_t port;

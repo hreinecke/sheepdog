@@ -207,8 +207,8 @@ static struct rdma_conn *rdma_conn_create(const struct node_id *nid)
 		goto err;
 	}
 
-	snprintf(host, sizeof(host), "%s", addr_to_str(nid->io_addr, 0));
-	snprintf(service, sizeof(service), "%u", nid->io_port);
+	snprintf(host, sizeof(host), "%s", addr_to_str(nid->addr, 0));
+	snprintf(service, sizeof(service), "%u", nid->port);
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_port_space = RDMA_PS_TCP;

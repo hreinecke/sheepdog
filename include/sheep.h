@@ -325,6 +325,12 @@ static inline uint8_t transport_str_to_type(const char *tr)
 	return IO_TRANSPORT_TYPE_TCP;
 }
 
+/* True if the transport type needs RDMA verbs (anything but plain TCP) */
+static inline bool transport_type_is_rdma(uint8_t type)
+{
+	return type > IO_TRANSPORT_TYPE_TCP;
+}
+
 static inline const char *transport_type_to_str(uint8_t type)
 {
 	switch (type) {
@@ -399,9 +405,9 @@ static inline struct sd_node *str_to_node(const char *str, struct sd_node *id)
 	sscanf(str, "%7s %3[^:]:%s port:%d", tr, v, addr, &port);
 	id->nid.type = transport_str_to_type(tr);
 	id->nid.port = port;
-	if (strcmp(v, "ip6"))
+	if (!strcmp(v, "ip6"))
 		family = AF_INET6;
-	else if (strcmp(v, "ip"))
+	else if (!strcmp(v, "ip"))
 		family = AF_INET;
 	if (str_to_addr(family, addr, id->nid.addr, NULL) < 0)
 		return NULL;
@@ -415,11 +421,11 @@ static inline struct sd_node *str_to_io_node(const char *str, struct sd_node *id
 	char v[4], tr[8], ip[MAX_NODE_STR_LEN];
 
 	sscanf(str, "%7s %3[^:]:%s port:%d", tr, v, ip, &port);
-	id->nid.io_type = transport_str_to_type(v);
+	id->nid.io_type = transport_str_to_type(tr);
 	id->nid.io_port = port;
-	if (strcmp(v, "ip6"))
+	if (!strcmp(v, "ip6"))
 		family = AF_INET6;
-	else if (strcmp(v, "ip"))
+	else if (!strcmp(v, "ip"))
 		family = AF_INET;
 	if (str_to_addr(family, ip, id->nid.io_addr, NULL) < 0)
 		return NULL;

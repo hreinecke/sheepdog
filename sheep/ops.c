@@ -1528,6 +1528,53 @@ static int cluster_release_vdi_main(const struct sd_req *req,
 	return ret;
 }
 
+/*
+ * Fill in the participant details of a vdi (un)register request.
+ *
+ * Two kinds of participants exist:
+ *  - dog registers hosts/ACL members by name: the payload is a
+ *    SD_MAX_VDI_LEN string, stored as 'owner'.
+ *  - nvmet registers its own port: the payload is a struct node_id whose
+ *    io_* fields describe the NVMe port (address, service id, transport
+ *    type and flags). They are carried in 'sender' next to the registering
+ *    node's own address, and 'owner' stays empty.
+ */
+static int vdi_lock_get_participant(const struct sd_req *req, void *data,
+				    const struct sd_node *sender,
+				    struct vdi_lock_state *ls)
+{
+	memset(ls, 0, sizeof(*ls));
+	ls->vid = req->vdi_lock.vid;
+	ls->acl = req->vdi_lock.acl;
+	ls->index = req->vdi_lock.index;
+	ls->sender = sender->nid;
+
+	if (!req->data_length) {
+		sd_debug("No owner for vdi (un)register");
+		return SD_RES_INVALID_PARMS;
+	}
+
+	if (req->data_length == sizeof(struct node_id)) {
+		const struct node_id *port = data;
+
+		memcpy(ls->sender.io_addr, port->io_addr,
+		       sizeof(ls->sender.io_addr));
+		ls->sender.io_port = port->io_port;
+		ls->sender.io_type = port->io_type;
+		ls->sender.io_flags = port->io_flags;
+		return SD_RES_SUCCESS;
+	}
+
+	if (req->data_length > sizeof(ls->owner)) {
+		sd_debug("vdi (un)register owner '%s' too large",
+			 (char *)data);
+		return SD_RES_INVALID_PARMS;
+	}
+	memcpy(ls->owner, data, req->data_length);
+	ls->owner[sizeof(ls->owner) - 1] = '\0';
+	return SD_RES_SUCCESS;
+}
+
 static int cluster_register_vdi_main(const struct sd_req *req,
 				     struct sd_rsp *rsp,
 				     void *data, const struct sd_node *sender)
@@ -1541,21 +1588,9 @@ static int cluster_register_vdi_main(const struct sd_req *req,
 		return ret;
 	}
 
-	ls.vid = req->vdi_lock.vid;
-	ls.acl = req->vdi_lock.acl;
-	ls.sender = sender->nid;
-
-	if (req->data_length) {
-		if (req->data_length > sizeof(ls.owner)) {
-			sd_debug("vdi register owner '%s' too largs",
-				 (char *)data);
-			return SD_RES_INVALID_PARMS;
-		}
-		memcpy(ls.owner, data, req->data_length);
-	} else {
-		sd_debug("No owner for vdi register");
-		return SD_RES_INVALID_PARMS;
-	}
+	ret = vdi_lock_get_participant(req, data, sender, &ls);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
 
 	if (sys->node_status == SD_NODE_STATUS_COLLECTING_CINFO) {
 		sd_debug("logging vdi register information for later replay");
@@ -1591,22 +1626,9 @@ static int cluster_unregister_vdi_main(const struct sd_req *req,
 		return ret;
 	}
 
-	ls.vid = req->vdi_lock.vid;
-	ls.acl = req->vdi_lock.acl;
-	ls.sender = sender->nid;
-	ls.index = req->vdi_lock.index;
-
-	if (req->data_length) {
-		if (req->data_length > sizeof(ls.owner)) {
-			sd_debug("vdi unregister owner '%s' too largs",
-				 (char *)data);
-			return SD_RES_INVALID_PARMS;
-		}
-		strcpy(ls.owner, data);
-	} else {
-		sd_debug("No owner for vdi register");
-		return SD_RES_INVALID_PARMS;
-	}
+	ret = vdi_lock_get_participant(req, data, sender, &ls);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
 
 	if (sys->node_status == SD_NODE_STATUS_COLLECTING_CINFO) {
 		sd_debug("logging vdi unregister information for later replay");

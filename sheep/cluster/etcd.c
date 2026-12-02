@@ -396,7 +396,7 @@ static inline int etcd_kv_to_node(struct etcd_kv *kv,
 		return 0;
 	}
 	if (!strcmp(attr, "io_type")) {
-		node->node.nid.type = transport_str_to_type(kv->value);
+		node->node.nid.io_type = transport_str_to_type(kv->value);
 		return 0;
 	}
 	if (!strcmp(attr, "status")) {
