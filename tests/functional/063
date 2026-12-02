@@ -3,14 +3,12 @@
 # Test reweight
 . ./common
 
-_need_to_be_root
-
-_make_device 0 $((200 * 1024 ** 2))
-_make_device 1 $((200 * 1024 ** 2))
-_make_device 2 $((200 * 1024 ** 2))
-_make_device 3 $((200 * 1024 ** 2))
-_make_device 4 $((200 * 1024 ** 2))
-_make_device 5 $((200 * 1024 ** 2))
+_make_device 0 $((320 * 1024 ** 2))
+_make_device 1 $((320 * 1024 ** 2))
+_make_device 2 $((320 * 1024 ** 2))
+_make_device 3 $((320 * 1024 ** 2))
+_make_device 4 $((320 * 1024 ** 2))
+_make_device 5 $((320 * 1024 ** 2))
 
 #start three in different size
 for i in 0 1 2; do
@@ -25,9 +23,9 @@ _wait_for_sheep 4
 
 $DOG vdi create test 200M -P
 _node_info
-$DOG node list
+_node_list
 
-$DOG node md plug -f $STORE/4
+$DOG node md plug -f $(_md_disk 0 d4)
 _wait_for_sheep_recovery 0
 
 $DOG cluster reweight
@@ -35,5 +33,5 @@ _start_sheep 5
 _wait_for_sheep 5
 _wait_for_sheep_recovery 0
 _node_info
-$DOG node list
+_node_list
 $DOG cluster info | _filter_cluster_info
