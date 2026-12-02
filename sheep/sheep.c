@@ -39,10 +39,19 @@ static const char bind_help[] =
 "This tries to teach sheep listen to all the NICs available. It can be useful\n"
 "when you want sheep to response dog without specified address and port.\n";
 
-static const char ioaddr_help[] =
-"Example:\n\t$ sheep -i rdma ...\n"
+static const char rdma_help[] =
+"Example:\n\t$ sheep -I ...\n"
 "This makes sheep also accept IO requests over RDMA, on the same address\n"
 "and port as the TCP listener. Peers use RDMA to transfer data to this node.\n";
+
+static const char nvme_help[] =
+"Available arguments:\n"
+"\ttransport=: transport type (tcp or rdma)\n"
+"\ttraddr=: transport address (default: 127.0.0.1)\n"
+"\ttrsvcid=: transport service ID (default: 4420)\n"
+"\ttsas=: transport mode (tcp: tls; rdma: roce, rocev2, iwarp, ib)\n"
+"Example:\n\t$ sheep -i transport=tcp,traddr=192.168.1.1,trsvcid=4420 ...\n"
+"This makes sheep export its VDIs as NVMe namespaces on the given port.\n";
 
 static const char journal_help[] =
 "Available arguments:\n"
@@ -140,8 +149,12 @@ static struct sd_option sheep_options[] = {
 	{'f', "foreground", false, "make the program run in foreground"},
 	{'g', "gateway", false, "make the program run as a gateway mode"},
 	{'h', "help", false, "display this help and exit"},
-	{'i', "ioaddr", true, "also accept IO requests over RDMA (-i rdma)"
-	 " (default: disabled)", ioaddr_help},
+#ifdef HAVE_NVMET
+	{'i', "nvme", true, "export VDIs via NVMe on the given port "
+	 "(default: disabled)", nvme_help},
+#endif
+	{'I', "rdma", false, "also accept IO requests over RDMA "
+	 "(default: disabled)", rdma_help},
 	{'j', "journal", true, "use journal file to log all the write "
 	 "operations. (default: disabled)", journal_help},
 	{'l', "log", true,
@@ -158,12 +171,6 @@ static struct sd_option sheep_options[] = {
 #endif
 	{'R', "recovery", true, "specify the recovery speed throttling",
 	 recovery_help},
-#ifdef HAVE_NVMET
-	{'s', "trsvcid", true, "specify the transport service ID for nvmet"},
-	{'m', "tsas", true, "specify the transport mode for nvmet"},
-	{'a', "traddr", true, "specify the transport address for nvmet"},
-	{'t', "transport", true, "specify the transport type for nvmet"},
-#endif
 	{'u', "upgrade", false, "upgrade to the latest data layout"},
 	{'v', "version", false, "show the version"},
 	{'V', "vnodes", true, "set number of vnodes", vnodes_help},
@@ -484,6 +491,50 @@ static int nvme_port_to_nid(struct node_id *nid, const char *transport,
 	}
 	return 0;
 }
+#endif
+
+#ifdef HAVE_NVMET
+static const char *transport, *tsas, *traddr;
+static unsigned int trsvcid;
+
+static int nvme_transport_parser(const char *s)
+{
+	transport = s;
+	return 0;
+}
+
+static int nvme_traddr_parser(const char *s)
+{
+	if (!inetaddr_is_valid(s))
+		return -1;
+	traddr = s;
+	return 0;
+}
+
+static int nvme_trsvcid_parser(const char *s)
+{
+	errno = 0;
+	trsvcid = str_to_u16(s);
+	if (errno != 0 || !trsvcid) {
+		sd_err("Invalid trsvcid '%s'", s);
+		return -1;
+	}
+	return 0;
+}
+
+static int nvme_tsas_parser(const char *s)
+{
+	tsas = s;
+	return 0;
+}
+
+static struct option_parser nvme_parsers[] = {
+	{ "transport=", nvme_transport_parser },
+	{ "traddr=", nvme_traddr_parser },
+	{ "trsvcid=", nvme_trsvcid_parser },
+	{ "tsas=", nvme_tsas_parser },
+	{ NULL, NULL },
+};
 #endif
 
 static char jpath[PATH_MAX];
@@ -892,10 +943,6 @@ int main(int argc, char **argv, char **envp)
 	const char *http_options = NULL;
 #endif
 #ifdef HAVE_NVMET
-	const char *transport = NULL;
-	const char *tsas = NULL;
-	const char *traddr = NULL;
-	unsigned int trsvcid = 0;
 #endif
 	static struct logger_user_info sheep_info;
 	struct stat logdir_st;
@@ -1092,11 +1139,17 @@ int main(int argc, char **argv, char **envp)
 		case 'c':
 			cdrv_options = optarg;
 			break;
+#ifdef HAVE_NVMET
 		case 'i':
-			if (strcmp(optarg, "rdma")) {
-				sd_err("Invalid IO transport '%s'", optarg);
+			if (option_parse(optarg, ",", nvme_parsers) < 0)
+				exit(1);
+			if (!transport) {
+				sd_err("nvme: transport must be specified");
 				exit(1);
 			}
+			break;
+#endif
+		case 'I':
 #ifdef HAVE_RDMA
 			use_rdma = true;
 			sys->this_node.nid.type = IO_TRANSPORT_TYPE_RDMA;
@@ -1131,24 +1184,6 @@ int main(int argc, char **argv, char **envp)
 			if (max_exec_count > 0 && queue_work_interval > 0)
 				sys->rthrottling.throttling = true;
 			break;
-#ifdef HAVE_NVMET
-		case 't':
-			transport = optarg;
-			break;
-		case 'm':
-			tsas = optarg;
-			break;
-		case 'a':
-			traddr = optarg;
-			break;
-		case 's':
-			trsvcid = str_to_u32(optarg);
-			if (errno != 0) {
-				sd_err("Invalid trsvcid '%s'", optarg);
-				exit(1);
-			}
-			break;
-#endif
 		case 'v':
 			fprintf(stdout, "Sheepdog daemon version %s\n",
 				PACKAGE_VERSION);

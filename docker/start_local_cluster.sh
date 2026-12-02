@@ -45,7 +45,7 @@ SHEEP_RDMA_TRADDR="192.168.122.200/24"
 SHEEP_RDMA_MODE="rxe"
 SHEEP_OPTIONS=optimized
 
-export SHEEP_LOGGING SHEEP_CLUSTER_DRIVER SHEEP_TRANSPORT
+export SHEEP_LOGGING SHEEP_CLUSTER_DRIVER
 
 if [ "$1" == "rdma" ] ; then
     SHEEP_TRANSPORT=$1
@@ -58,14 +58,14 @@ if [ "$SHEEP_TRANSPORT" = "rdma" ] ; then
 else
     SHEEP_TRADDR="$SHEEP_TCP_TRADDR"
 fi
-export SHEEP_TRADDR
 
 [ -d /srv/sheep ] || mkdir /srv/sheep
 for node in $(seq 0 4); do
     [ -d /srv/sheep/${node} ] || mkdir /srv/sheep/${node}
     cp $SHEEP /srv/sheep/${node}
     pushd /srv/sheep/${node} > /dev/null
-    ./sheep /srv/sheep/${node} -p 700${node} -z ${node} -s 800${node}
+    ./sheep /srv/sheep/${node} -p 700${node} -z ${node} \
+	-i transport=${SHEEP_TRANSPORT},traddr=${SHEEP_TRADDR},trsvcid=800${node}
     popd > /dev/null
 done
 
