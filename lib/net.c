@@ -503,7 +503,8 @@ char *str_to_tr(const char *ipstr, uint16_t *port, char **trmode)
 	return hoststr;
 }
 
-int str_to_addr(const char *ipstr, uint8_t *addr, uint16_t *port)
+int str_to_addr(int family, const char *ipstr,
+		uint8_t *addr, uint16_t *port)
 {
 	struct addrinfo hints;
 	struct addrinfo *result, *rp;
@@ -518,7 +519,7 @@ int str_to_addr(const char *ipstr, uint8_t *addr, uint16_t *port)
 		return -EINVAL;
 
 	memset(&hints, 0, sizeof(struct addrinfo));
-	hints.ai_family = AF_UNSPEC;
+	hints.ai_family = family;
 	hints.ai_socktype = SOCK_STREAM;
 	hints.ai_flags = AI_NUMERICHOST;
 	hints.ai_protocol = 0;

@@ -393,13 +393,17 @@ static inline const char *io_node_to_str(const struct sd_node *id)
 
 static inline struct sd_node *str_to_node(const char *str, struct sd_node *id)
 {
-	int port;
+	int port, family = AF_UNSPEC;
 	char v[4], tr[8], addr[MAX_NODE_STR_LEN];
 
 	sscanf(str, "%7s %3[^:]:%s port:%d", tr, v, addr, &port);
 	id->nid.type = transport_str_to_type(tr);
 	id->nid.port = port;
-	if (str_to_addr(addr, id->nid.addr, NULL) < 0)
+	if (strcmp(v, "ip6"))
+		family = AF_INET6;
+	else if (strcmp(v, "ip"))
+		family = AF_INET;
+	if (str_to_addr(family, addr, id->nid.addr, NULL) < 0)
 		return NULL;
 
 	return id;
@@ -407,13 +411,17 @@ static inline struct sd_node *str_to_node(const char *str, struct sd_node *id)
 
 static inline struct sd_node *str_to_io_node(const char *str, struct sd_node *id)
 {
-	int port;
+	int port, family = AF_UNSPEC;
 	char v[4], tr[8], ip[MAX_NODE_STR_LEN];
 
 	sscanf(str, "%7s %3[^:]:%s port:%d", tr, v, ip, &port);
 	id->nid.io_type = transport_str_to_type(v);
 	id->nid.io_port = port;
-	if (str_to_addr(ip, id->nid.io_addr, NULL) < 0)
+	if (strcmp(v, "ip6"))
+		family = AF_INET6;
+	else if (strcmp(v, "ip"))
+		family = AF_INET;
+	if (str_to_addr(family, ip, id->nid.io_addr, NULL) < 0)
 		return NULL;
 
 	return id;
