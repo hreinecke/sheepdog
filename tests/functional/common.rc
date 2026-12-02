@@ -793,7 +793,10 @@ _make_device()
 _cleanup_devices()
 {
     local d
-    for d in `mount | grep $WD | sort -r | uniq | awk '{print $3}'`; do
+    # Extract the mount point from "<src> on <dir> type ..." rather than by
+    # field number: a source whose backing file was deleted is printed as
+    # "<img> (deleted) on <dir> ...", which shifts "on" into field 3.
+    for d in `mount | grep $WD | sed -n 's/^.* on \(.*\) type .*$/\1/p' | sort -r | uniq`; do
         sudo umount -l $d
         rm -f $d.img
     done
