@@ -507,11 +507,6 @@ static struct sockfd *sockfd_cache_get_long(const struct node_id *nid)
 	struct sockfd *sfd;
 	bool isIO = true;
 	int fd, idx = -1;
-#ifdef SOCKFD_DEBUG
-	bool use_io = nid->io_port ? true : false;
-	const uint8_t *addr;
-	int port;
-#endif
 
 grab:
 	entry = sockfd_cache_grab(nid, &idx, &isIO);
@@ -556,19 +551,9 @@ grab:
 		return NULL;
 
 #ifdef SOCKFD_DEBUG
-#ifdef HAVE_RDMA
-	/*
-	 * A peer whose IO NIC speaks RDMA is handled entirely by
-	 * rdma_exec_req()/gateway_forward_request()'s RDMA branch; plain TCP
-	 * must never dial its io_addr/io_port (nothing TCP is listening
-	 * there -- it's bound as an rdma_cm listener).
-	 */
-	if (nid->io_transport_type == IO_TRANSPORT_TYPE_RDMA)
-		use_io = false;
-#endif
-	addr = use_io ? nid->io_addr : nid->addr;
-	port = use_io ? nid->io_port : nid->port;
-	sd_debug("%s, idx %d", addr_to_str(addr, port), idx);
+	sd_debug("%s %s, idx %d",
+		 transport_type_to_str(nid->type),
+		 addr_to_str(nid->addr, nid->port), idx);
 #endif
 	sfd = xmalloc(sizeof(*sfd));
 	sfd->fd = fd;

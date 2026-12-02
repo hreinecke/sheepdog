@@ -181,22 +181,24 @@ enum sd_node_status {
 	SD_NODE_STATUS_OK,
 };
 
-#ifdef HAVE_RDMA
 #define IO_TRANSPORT_TYPE_TCP 1
 #define IO_TRANSPORT_TYPE_RDMA 2
-#endif
+#define IO_TRANSPORT_TYPE_ROCE 3
+#define IO_TRANSPORT_TYPE_ROCEV2 4
+#define IO_TRANSPORT_TYPE_IWARP 5
+#define IO_TRANSPORT_TYPE_IB 6
+
+#define IO_TRANSPORT_FLAGS_TLS 1
 
 struct node_id {
 	uint8_t addr[16];
 	uint16_t port;
 	uint8_t io_addr[16];
 	uint16_t io_port;
-#ifndef HAVE_RDMA
-	uint8_t pad[4];
-#else
-	uint8_t io_transport_type;
-	uint8_t pad[3];
-#endif
+	uint8_t type;
+	uint8_t flags;
+	uint8_t io_type;
+	uint8_t io_flags;
 };
 
 struct disk_info {

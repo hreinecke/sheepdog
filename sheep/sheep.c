@@ -1085,8 +1085,9 @@ int main(int argc, char **argv, char **envp)
 					exit(1);
 				}
 			sys->this_node.nid.io_port = io_port;
+			sys->this_node.nid.io_type = IO_TRANSPORT_TYPE_TCP;
 #ifdef HAVE_RDMA
-			sys->this_node.nid.io_transport_type =
+			sys->this_node.nid.io_type =
 				IO_TRANSPORT_TYPE_RDMA;
 #endif
 			break;

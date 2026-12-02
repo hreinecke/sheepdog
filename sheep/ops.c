@@ -1386,6 +1386,7 @@ static int local_repair_replica(struct request *req)
 
 	memcpy(nid.addr, req->rq.forw.addr, sizeof(nid.addr));
 	nid.port = req->rq.forw.port;
+	nid.type = IO_TRANSPORT_TYPE_TCP;
 	ret = sheep_exec_req(&nid, &hdr, buf);
 	if (ret < 0) {
 		sd_err("failed to execute READ_PEER: %s", strerror(-ret));

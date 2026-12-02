@@ -1649,6 +1649,7 @@ int create_cluster(int port, int64_t zone, int nr_vnodes,
 	}
 
 	sys->this_node.nid.port = port;
+	sys->this_node.nid.type = IO_TRANSPORT_TYPE_TCP;
 	sys->this_node.nr_vnodes = nr_vnodes;
 	if (zone == -1) {
 		/* use last 4 bytes as zone id */

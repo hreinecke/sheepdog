@@ -831,7 +831,7 @@ static int gateway_forward_request(struct request *req)
 
 #ifdef HAVE_RDMA
 		if (nid->io_port &&
-		    nid->io_transport_type == IO_TRANSPORT_TYPE_RDMA) {
+		    nid->io_type != IO_TRANSPORT_TYPE_TCP) {
 			struct rdma_forward_info_entry *e =
 				&rdma_fi.ent[rdma_fi.nr_send];
 

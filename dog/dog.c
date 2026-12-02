@@ -28,6 +28,7 @@ struct node_id sd_nid = {
 	/* default sdhost is "127.0.0.1" */
 	.addr = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1 },
 	.port = SD_LISTEN_PORT,
+	.type = IO_TRANSPORT_TYPE_TCP,
 };
 bool highlight = true;
 bool raw_output;

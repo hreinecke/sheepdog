@@ -310,11 +310,52 @@ static inline int nodes_to_buffer(struct rb_root *nroot,
 
 #define MAX_NODE_STR_LEN 256
 
+static inline uint8_t transport_str_to_type(const char *tr)
+{
+	if (!strcmp(tr, "rdma"))
+		return IO_TRANSPORT_TYPE_RDMA;
+	if (!strcmp(tr, "roce"))
+		return IO_TRANSPORT_TYPE_ROCE;
+	if (!strcmp(tr, "rocev2"))
+		return IO_TRANSPORT_TYPE_ROCEV2;
+	if (!strcmp(tr, "iwarp"))
+		return IO_TRANSPORT_TYPE_IWARP;
+	if (!strcmp(tr, "ib"))
+		return IO_TRANSPORT_TYPE_IB;
+	return IO_TRANSPORT_TYPE_TCP;
+}
+
+static inline const char *transport_type_to_str(uint8_t type)
+{
+	switch (type) {
+	case IO_TRANSPORT_TYPE_RDMA:
+		return "rdma";
+	case IO_TRANSPORT_TYPE_ROCE:
+		return "roce";
+	case IO_TRANSPORT_TYPE_ROCEV2:
+		return "rocev2";
+	case IO_TRANSPORT_TYPE_IWARP:
+		return "iwarp";
+	case IO_TRANSPORT_TYPE_IB:
+		return "ib";
+	default:
+		return "tcp";
+	}
+}
+
 static inline const char *node_id_to_str(const struct node_id *id, bool io)
 {
 	static __thread char str[MAX_NODE_STR_LEN];
 	int af = AF_INET6;
 	const uint8_t *addr = id->addr;
+	int port = id->port;
+	uint8_t type = id->type;
+
+	if (io) {
+		addr = id->io_addr;
+		port = id->io_port;
+		type = id->io_type;
+	}
 
 	/* Find address family type */
 	if (addr[12]) {
@@ -325,10 +366,10 @@ static inline const char *node_id_to_str(const struct node_id *id, bool io)
 			af = AF_INET;
 	}
 
-	snprintf(str, sizeof(str), "%s ip:%s port:%d",
-		(af == AF_INET) ? "IPv4" : "IPv6",
-		 io ? addr_to_str(id->io_addr, 0) : addr_to_str(id->addr, 0),
-		 io ? id->io_port : id->port);
+	snprintf(str, sizeof(str), "%s %s:%s port:%d",
+		 transport_type_to_str(type),
+		 (af == AF_INET) ? "ip" : "ip6",
+		 addr_to_str(addr, 0), port);
 
 	return str;
 }
@@ -353,11 +394,12 @@ static inline const char *io_node_to_str(const struct sd_node *id)
 static inline struct sd_node *str_to_node(const char *str, struct sd_node *id)
 {
 	int port;
-	char v[8], ip[MAX_NODE_STR_LEN];
+	char v[4], tr[8], addr[MAX_NODE_STR_LEN];
 
-	sscanf(str, "%s ip:%s port:%d", v, ip, &port);
+	sscanf(str, "%7s %3[^:]:%s port:%d", tr, v, addr, &port);
+	id->nid.type = transport_str_to_type(tr);
 	id->nid.port = port;
-	if (str_to_addr(ip, id->nid.addr, NULL) < 0)
+	if (str_to_addr(addr, id->nid.addr, NULL) < 0)
 		return NULL;
 
 	return id;
@@ -366,9 +408,10 @@ static inline struct sd_node *str_to_node(const char *str, struct sd_node *id)
 static inline struct sd_node *str_to_io_node(const char *str, struct sd_node *id)
 {
 	int port;
-	char v[8], ip[MAX_NODE_STR_LEN];
+	char v[4], tr[8], ip[MAX_NODE_STR_LEN];
 
-	sscanf(str, "%s ip:%s port:%d", v, ip, &port);
+	sscanf(str, "%7s %3[^:]:%s port:%d", tr, v, ip, &port);
+	id->nid.io_type = transport_str_to_type(v);
 	id->nid.io_port = port;
 	if (str_to_addr(ip, id->nid.io_addr, NULL) < 0)
 		return NULL;

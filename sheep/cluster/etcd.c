@@ -242,14 +242,12 @@ static int etcd_node_set_addr(struct etcd_node *node, const char *attr)
 			return 0;
 		strcpy(val, addr);
 		len = strlen(val);
-#ifdef HAVE_RDMA
-	} else if (!strcmp(attr, "io_transport_type")) {
-		if (node->node.nid.io_transport_type == IO_TRANSPORT_TYPE_RDMA)
-			strcpy(val, "rdma");
-		else
-			strcpy(val, "tcp");
+	} else if (!strcmp(attr, "type")) {
+		strcpy(val, transport_type_to_str(node->node.nid.type));
 		len = strlen(val);
-#endif
+	} else if (!strcmp(attr, "io_type")) {
+		strcpy(val, transport_type_to_str(node->node.nid.io_type));
+		len = strlen(val);
 	} else if (!strcmp(attr, "status")) {
 		strcpy(val, etcd_status_names[node->status]);
 		len = strlen(val);
@@ -334,12 +332,12 @@ static inline int etcd_node_upload(void)
 
 	rc = etcd_node_set_addr(&this_node, "addr");
 	if (rc) goto err;
+	rc = etcd_node_set_addr(&this_node, "type");
+	if (rc) goto err;
 	rc = etcd_node_set_addr(&this_node, "io_addr");
 	if (rc) goto err;
-#ifdef HAVE_RDMA
-	rc = etcd_node_set_addr(&this_node, "io_transport_type");
+	rc = etcd_node_set_addr(&this_node, "io_type");
 	if (rc) goto err;
-#endif
 	rc = etcd_node_set_addr(&this_node, "status");
 	if (rc) goto err;
 	rc = etcd_node_set_int_attr(&this_node, "zone",
@@ -393,19 +391,14 @@ static inline int etcd_kv_to_node(struct etcd_kv *kv,
 		str_to_io_node(kv->value, &node->node);
 		return 0;
 	}
-#ifdef HAVE_RDMA
-	if (!strcmp(attr, "io_transport_type")) {
-		if (!strcmp(kv->value, "rdma"))
-			node->node.nid.io_transport_type =
-				IO_TRANSPORT_TYPE_RDMA;
-		else if (!strcmp(kv->value, "tcp"))
-			node->node.nid.io_transport_type =
-				IO_TRANSPORT_TYPE_TCP;
-		else
-			sd_warn("invalid io transport type '%s'", kv->value);
+	if (!strcmp(attr, "type")) {
+		node->node.nid.type = transport_str_to_type(kv->value);
 		return 0;
 	}
-#endif
+	if (!strcmp(attr, "io_type")) {
+		node->node.nid.type = transport_str_to_type(kv->value);
+		return 0;
+	}
 	if (!strcmp(attr, "status")) {
 		node->status = etcd_status_from_string(kv->value);
 		return 0;
