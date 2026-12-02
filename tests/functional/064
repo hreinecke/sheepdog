@@ -3,12 +3,10 @@
 # Test node failure while reweighting
 . ./common
 
-_need_to_be_root
-
-_make_device 0 $((200 * 1024 ** 2)) # 200 MB
-_make_device 1 $((200 * 1024 ** 2)) # 200 MB
-_make_device 2 $((400 * 1024 ** 2)) # 400 MB
-_make_device 3 $((200 * 1024 ** 2))  # 200 MB
+_make_device 0 $((320 * 1024 ** 2)) # 320 MB
+_make_device 1 $((320 * 1024 ** 2)) # 320 MB
+_make_device 2 $((480 * 1024 ** 2)) # 480 MB
+_make_device 3 $((320 * 1024 ** 2)) # 320 MB
 
 #start three in different size
 for i in 0 1 2; do
@@ -19,12 +17,12 @@ _cluster_format -c 2
 
 $DOG vdi create test 100M -P
 _node_info
-$DOG node list
+_node_list
 
-$DOG node md plug -f $STORE/3
+$DOG node md plug -f $(_md_disk 0 d3)
 _wait_for_sheep_recovery 0
 _node_info
-$DOG node list
+_node_list
 
 $DOG cluster reweight
 
@@ -32,10 +30,10 @@ $DOG cluster reweight
 _kill_sheep 2
 _wait_for_sheep_recovery 0
 _node_info | grep -v ^2 # the content of sheep 2 is non-deterministic
-$DOG node list
+_node_list
 _start_sheep 2
 
 _wait_for_sheep_recovery 0
 _node_info
-$DOG node list
+_node_list
 $DOG cluster info | _filter_cluster_info
