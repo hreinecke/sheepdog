@@ -61,6 +61,13 @@ struct nofuse_context {
 	int nr_nodes;
 	int nr_zones;
 	uatomic_bool in_recovery;
+	/*
+	 * Set while register_subsystems() could not read all ACL and
+	 * namespace inodes, eg because it ran before this sheep had joined
+	 * the cluster; process_node_event() then scans again.  Only used by
+	 * the nofuse thread.
+	 */
+	bool rescan_subsystems;
 };
 
 struct nofuse_context *this_ctx;
@@ -1041,6 +1048,8 @@ static void change_subsys_cntlid(struct nofuse_subsystem *subsys,
 	terminate_stale_ctrls(subsys, cntlid_min, cntlid_max);
 }
 
+static int register_subsystems(unsigned int agid);
+
 static void process_node_event(struct nofuse_event *ev)
 {
 	struct nofuse_subsystem *subsys;
@@ -1052,6 +1061,12 @@ static void process_node_event(struct nofuse_event *ev)
 		return;
 	}
 	sd_debug("cluster has %d nodes", nr_nodes);
+
+	if (this_ctx->rescan_subsystems) {
+		sd_debug("rescanning for subsystems");
+		if (register_subsystems(this_ctx->portid) < 0)
+			sd_err("failed to register ACL VDIs");
+	}
 
 	sd_mutex_lock(&this_ctx->root_lock);
 	this_ctx->nr_zones = get_zones_nr_from(&this_ctx->nroot);
@@ -1301,12 +1316,14 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 
 #define FOR_EACH_VDI(nr, vdis) FOR_EACH_BIT(nr, vdis, SD_NR_VDIS)
 
-static void register_ns_root(struct nofuse_subsystem *subsys,
-			     unsigned long *vdi_inuse,
-			     unsigned long *vdi_deleted)
+/* Returns the number of inodes which couldn't be read */
+static int register_ns_root(struct nofuse_subsystem *subsys,
+			    unsigned long *vdi_inuse,
+			    unsigned long *vdi_deleted)
 {
 	unsigned long nsid;
 	struct sd_inode *inode = xmalloc(sizeof(*inode));
+	int nr_failed = 0;
 
 	FOR_EACH_VDI(nsid, vdi_inuse) {
 		uint64_t oid;
@@ -1319,7 +1336,8 @@ static void register_ns_root(struct nofuse_subsystem *subsys,
 		ret = sd_read_object(oid, (char *)inode,
 				     SD_INODE_SIZE, 0);
 		if (ret != SD_RES_SUCCESS) {
-			sd_err("Failed to read inode header");
+			sd_debug("Failed to read inode header");
+			nr_failed++;
 			continue;
 		}
 
@@ -1335,11 +1353,17 @@ static void register_ns_root(struct nofuse_subsystem *subsys,
 		inode = xmalloc(sizeof(*inode));
 	}
 	free(inode);
+	return nr_failed;
 }
 
+/*
+ * Register the subsystems and namespaces of all ACLs.  Inodes which can't
+ * be read are skipped and rescan_subsystems is set, so the next node change
+ * scans again; registering a subsystem or namespace twice is harmless.
+ */
 static int register_subsystems(unsigned int agid)
 {
-	int ret;
+	int ret, nr_failed = 0;
 	uint32_t vid;
 	struct sd_inode_header *inode = NULL;
 	struct sd_req req;
@@ -1389,7 +1413,8 @@ static int register_subsystems(unsigned int agid)
 		ret = sd_read_object(oid, (char *)inode,
 				     SD_INODE_HEADER_SIZE, 0);
 		if (ret != SD_RES_SUCCESS) {
-			sd_err("Failed to read inode header");
+			sd_debug("Failed to read inode header");
+			nr_failed++;
 			continue;
 		}
 
@@ -1419,12 +1444,16 @@ static int register_subsystems(unsigned int agid)
 		subsys->inode = inode;
 		sd_mutex_unlock(&subsys->inode_lock);
 
-		register_ns_root(subsys, vdi_inuse, vdi_deleted);
+		nr_failed += register_ns_root(subsys, vdi_inuse, vdi_deleted);
 		put_subsystem(subsys);
 		inode = NULL;
 	}
 
 	free(inode);
+	this_ctx->rescan_subsystems = nr_failed > 0;
+	if (this_ctx->rescan_subsystems)
+		sd_info("%d inodes could not be read, scanning again on the"
+			" next node change", nr_failed);
 	return 0;
 }
 
