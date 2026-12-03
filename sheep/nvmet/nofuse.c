@@ -814,6 +814,29 @@ retry:
 	free(buf);
 }
 
+/*
+ * Queue an event for nofuse_main()'s loop if the main thread is
+ * not stopped. Returns '0' if the event has been queued, -ESHUTDOWN
+ * otherwise.
+ */
+static int nofuse_queue_event(struct nofuse_event *ev)
+{
+	bool added = true;
+
+	sd_mutex_lock(&this_ctx->event_lock);
+	if (stopped)
+		added = false;
+	else
+		list_add_tail(&ev->node, &this_ctx->event_list);
+	sd_mutex_unlock(&this_ctx->event_lock);
+
+	if (!added)
+		return -ESHUTDOWN;
+
+	eventfd_write(this_ctx->event_evtfd, 1);
+	return 0;
+}
+
 void nvmet_notify_acl_change(uint32_t vid, uint32_t old_acl, uint32_t new_acl)
 {
 	struct nofuse_event *ev;
@@ -827,11 +850,8 @@ void nvmet_notify_acl_change(uint32_t vid, uint32_t old_acl, uint32_t new_acl)
 	ev->new_acl = new_acl;
 	ev->type = NOFUSE_EVENT_ACL_CHANGE;
 
-	sd_mutex_lock(&this_ctx->event_lock);
-	list_add_tail(&ev->node, &this_ctx->event_list);
-	sd_mutex_unlock(&this_ctx->event_lock);
-
-	eventfd_write(this_ctx->event_evtfd, 1);
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
 }
 
 void nvmet_notify_node_change(void)
@@ -844,11 +864,8 @@ void nvmet_notify_node_change(void)
 	ev = xmalloc(sizeof(*ev));
 	ev->type = NOFUSE_EVENT_NODE_CHANGE;
 
-	sd_mutex_lock(&this_ctx->event_lock);
-	list_add_tail(&ev->node, &this_ctx->event_list);
-	sd_mutex_unlock(&this_ctx->event_lock);
-
-	eventfd_write(this_ctx->event_evtfd, 1);
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
 }
 
 void nvmet_notify_lock_change(uint32_t vid, uint32_t acl)
@@ -863,11 +880,8 @@ void nvmet_notify_lock_change(uint32_t vid, uint32_t acl)
 	ev->vid = vid;
 	ev->new_acl = acl;
 
-	sd_mutex_lock(&this_ctx->event_lock);
-	list_add_tail(&ev->node, &this_ctx->event_list);
-	sd_mutex_unlock(&this_ctx->event_lock);
-
-	eventfd_write(this_ctx->event_evtfd, 1);
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
 }
 
 void nvmet_notify_member_change(uint32_t acl)
@@ -881,11 +895,8 @@ void nvmet_notify_member_change(uint32_t acl)
 	ev->type = NOFUSE_EVENT_MEMBER_CHANGE;
 	ev->new_acl = acl;
 
-	sd_mutex_lock(&this_ctx->event_lock);
-	list_add_tail(&ev->node, &this_ctx->event_list);
-	sd_mutex_unlock(&this_ctx->event_lock);
-
-	eventfd_write(this_ctx->event_evtfd, 1);
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
 }
 
 void nvmet_notify_recovery_change(bool recovery)
