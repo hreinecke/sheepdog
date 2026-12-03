@@ -1026,9 +1026,18 @@ static void process_member_event(struct nofuse_event *ev)
 
 static void process_nofuse_event(struct nofuse_event *ev)
 {
+	enum sd_status status;
+
 	if (!this_ctx) {
 		sd_warn("Ignoring event '%d', nvmet not running",
 			ev->type);
+		return;
+	}
+	status = sys_get_status();
+	if (status == SD_STATUS_KILLED || status == SD_STATUS_SHUTDOWN) {
+		sd_debug("sheep is %s, ignoring event '%d'",
+			 status == SD_STATUS_KILLED ? "killed" : "shutdown",
+			 ev->type);
 		return;
 	}
 	uatomic_inc(&genctr);
