@@ -28,6 +28,13 @@
 
 unsigned long genctr;
 
+/*
+ * nvmet state:
+ * 0: starting up
+ * 1: running
+ * 2: stopping; nofuse_main() and the port threads are shutting down
+ * 3: stopped; nofuse_main() is done (see nofuse_exit())
+ */
 unsigned long stopped;
 
 #ifdef HAVE_RDMA
@@ -1308,7 +1315,26 @@ static void nofuse_cleanup(void *arg)
 
 static void nofuse_stop(void *arg)
 {
-	uatomic_set(&stopped, 2);
+	unsigned long old = uatomic_read(&stopped);
+
+	/*
+	 * Move to 'stopping', but never back from 'stopped': nofuse_exit()
+	 * waits for nofuse_main() to set that.
+	 */
+	while (old < 2) {
+		unsigned long cur = uatomic_cmpxchg(&stopped, old, 2);
+
+		if (cur == old)
+			break;
+		old = cur;
+	}
+}
+
+static void nofuse_main_exit(void *arg)
+{
+	nofuse_stop(arg);
+	/* 'stopping' -> 'stopped' */
+	uatomic_inc(&stopped);
 }
 
 static void *nofuse_main(void *arg)
@@ -1323,15 +1349,16 @@ static void *nofuse_main(void *arg)
 	if (uatomic_read(&stopped) != 0) {
 		sd_err("nvmet not initialized (status %ld)",
 		       uatomic_read(&stopped));
+		nofuse_main_exit(arg);
 		return NULL;
 	}
 	/*
 	 * Don't free the context when we exit: other threads, nofuse_exit()
 	 * in particular, might still be using it.  Just mark nvmet as
-	 * stopped so that no new events are queued; nofuse_exit() frees
-	 * the context once it has joined us.
+	 * stopped so that no new events are queued, and tell nofuse_exit()
+	 * that we are done; it frees the context once it has joined us.
 	 */
-	pthread_cleanup_push(nofuse_stop, arg);
+	pthread_cleanup_push(nofuse_main_exit, arg);
 
 	ret = lookup_nodes(ctx);
 	if (ret < 0) {
@@ -1522,6 +1549,17 @@ void nofuse_exit(void)
 		return;
 
 	eventfd_write(ctx->event_evtfd, 1);
+
+	/*
+	 * nofuse_main() might be blocked in a request to this very sheep
+	 * (eg lookup_nodes() or sd_read_object() while processing an event),
+	 * and those requests are served by the main event loop, ie by us.
+	 * Keep the event loop running until the thread is done, otherwise
+	 * we would deadlock in the join below.  With the sheep being killed
+	 * or shut down any such request is failed immediately.
+	 */
+	while (uatomic_read(&stopped) < 3)
+		event_loop(100);
 	sd_thread_join(ctx->thread, NULL);
 
 	this_ctx = NULL;
