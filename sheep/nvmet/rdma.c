@@ -504,14 +504,14 @@ static int rdma_wait_for_event(struct rdma_event_channel *ec,
 		ret = select(FD_SETSIZE, &rfds, NULL, NULL, &tv);
 		if (ret < 0)
 			return ret;
-		if (stopped)
+		if (uatomic_read(&stopped) > 1)
 			return -ESHUTDOWN;
 	}
 
 	while (rdma_get_cm_event(ec, event)) {
 		if (errno != EAGAIN)
 			return -errno;
-		if (stopped)
+		if (uatomic_read(&stopped) > 1)
 			return -ESHUTDOWN;
 	}
 
@@ -578,7 +578,7 @@ static int rdma_rma_read(struct nofuse_queue *ep, struct ep_qe *qe,
 
 	for (;;) {
 		while (ibv_poll_cq(ep->transport.rdma.scq, 1, &wc) == 0)
-			if (stopped)
+			if (uatomic_read(&stopped) > 1)
 				return -ESHUTDOWN;
 		if (wc.wr_id == wr.wr_id)
 			break;
@@ -631,7 +631,7 @@ static int rdma_rma_write(struct nofuse_queue *ep, struct ep_qe *qe,
 
 	for (;;) {
 		while (ibv_poll_cq(ep->transport.rdma.scq, 1, &wc) == 0)
-			if (stopped)
+			if (uatomic_read(&stopped) > 1)
 				return -ESHUTDOWN;
 		if (wc.wr_id == wr.wr_id)
 			break;
@@ -718,7 +718,7 @@ static int rdma_send_msg(struct nofuse_queue *ep, struct ep_qe *qe,
 
 	for (;;) {
 		while (ibv_poll_cq(ep->transport.rdma.scq, 1, &wc) == 0)
-			if (stopped)
+			if (uatomic_read(&stopped) > 1)
 				return -ESHUTDOWN;
 		if (wc.wr_id == (uintptr_t)resp)
 			break;

@@ -92,7 +92,7 @@ extern struct list_head port_linked_list;
 
 enum { CONNECTED, STOPPED, DISCONNECTED };
 
-extern int stopped;
+extern unsigned long stopped;
 
 struct ep_qe {
 	int tag;

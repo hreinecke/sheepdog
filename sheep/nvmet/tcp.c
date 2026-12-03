@@ -71,6 +71,10 @@ static int tcp_ep_wait(struct nofuse_queue *ep, short events)
 
 	do {
 		ret = poll(&pfd, 1, IO_WAIT_TIMEOUT_MS);
+		if (uatomic_read(&stopped) > 1) {
+			errno = ESHUTDOWN;
+			ret = -1;
+		}
 	} while (ret < 0 && errno == EINTR);
 
 	if (ret < 0)
@@ -506,6 +510,10 @@ static int tcp_wait_for_connection(struct nofuse_port *port, void **id)
 		if (ret < 0) {
 			port_err(port, "select error %d", errno);
 			ret = -errno;
+			break;
+		}
+		if (uatomic_read(&stopped) > 1) {
+			ret = -ESHUTDOWN;
 			break;
 		}
 		if (ret > 0)

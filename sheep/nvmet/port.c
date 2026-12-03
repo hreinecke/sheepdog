@@ -294,9 +294,9 @@ static void *run_port(void *arg)
 
 	pthread_cleanup_push(pop_listener, port);
 
-	while (!stopped) {
+	while (uatomic_read(&stopped) < 2) {
 		ret = port->ops->wait_for_connection(port, &id);
-		if (stopped) {
+		if (uatomic_read(&stopped) > 1) {
 			if (!ret)
 				port->ops->destroy_connection(port, id);
 			break;

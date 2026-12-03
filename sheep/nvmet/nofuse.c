@@ -28,7 +28,8 @@
 
 unsigned long genctr;
 
-int stopped;
+unsigned long stopped;
+
 #ifdef HAVE_RDMA
 bool rdma_debug = true;
 #endif
@@ -824,7 +825,7 @@ static int nofuse_queue_event(struct nofuse_event *ev)
 	bool added = true;
 
 	sd_mutex_lock(&this_ctx->event_lock);
-	if (stopped)
+	if (uatomic_read(&stopped) > 1)
 		added = false;
 	else
 		list_add_tail(&ev->node, &this_ctx->event_list);
@@ -1081,9 +1082,14 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 	struct nofuse_subsystem *new, *subsys = xzalloc(sizeof(*subsys));
 
 	if (!this_ctx) {
-		sd_warn("Ignoring register subsystem '%s', nvmet not running",
-			subsysnqn);
+		sd_warn("%s: ignoring for subsystem '%s', nvmet not running",
+			__func__, subsysnqn);
 		return 0;
+	}
+	if (uatomic_read(&stopped) > 1) {
+		sd_warn("%s: ignoring for subsystem '%s', nvmet stopped",
+			__func__, subsysnqn);
+		return -ESHUTDOWN;
 	}
 	if (!subsys)
 		return -ENOMEM;
@@ -1118,10 +1124,15 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 {
 	struct nofuse_subsystem *subsys;
 
-	if (!this_ctx || stopped) {
-		sd_warn("Ignoring unregister subsystem '%06x', nvmet not running",
-			subsys_id);
+	if (!this_ctx) {
+		sd_warn("%s: ignoring for subsystem '%06x', nvmet not running",
+			__func__, subsys_id);
 		return 0;
+	}
+	if (uatomic_read(&stopped) > 1) {
+		sd_warn("%s: ignoring for subsystem '%06x', nvmet stopped",
+			__func__, subsys_id);
+		return -ESHUTDOWN;
 	}
 	sd_debug("unregister subsystem %06x", subsys_id);
 	sd_mutex_lock(&this_ctx->subsys_lock);
@@ -1295,7 +1306,7 @@ static void nofuse_cleanup(void *arg)
 
 static void nofuse_stop(void *arg)
 {
-	stopped = 1;
+	uatomic_set(&stopped, 2);
 }
 
 static void *nofuse_main(void *arg)
@@ -1307,6 +1318,11 @@ static void *nofuse_main(void *arg)
 	const char *tsas, *traddr;
 	uint8_t transport;
 
+	if (uatomic_read(&stopped) != 0) {
+		sd_err("nvmet not initialized (status %ld)",
+		       uatomic_read(&stopped));
+		return NULL;
+	}
 	pthread_cleanup_push(nofuse_cleanup, arg);
 
 	ret = lookup_nodes(ctx);
@@ -1361,11 +1377,10 @@ static void *nofuse_main(void *arg)
 
 	pthread_cleanup_push(nofuse_stop, arg);
 
-	stopped = 0;
+	uatomic_inc(&stopped);
 	ret = start_port(port);
 	if (ret) {
 		sd_err("failed to start nvmet port");
-		stopped = 1;
 		goto out_stop;
 	}
 
@@ -1376,7 +1391,7 @@ static void *nofuse_main(void *arg)
 	 * cannot do this work itself since it involves blocking
 	 * cluster round-trips (sd_read_object()).
 	 */
-	while (!stopped) {
+	while (uatomic_read(&stopped) == 1) {
 		struct pollfd pfd = { .fd = ctx->event_evtfd, .events = POLLIN };
 		struct nofuse_event *ev, *next;
 		LIST_HEAD(pending);
@@ -1426,11 +1441,13 @@ int nofuse_init(void)
 	int err;
 
 	/* Indicate that we are starting up */
-	stopped = 1;
+	uatomic_set(&stopped, 0);
 
 	ctx = malloc(sizeof(struct nofuse_context));
-	if (!ctx)
+	if (!ctx) {
+		uatomic_set(&stopped, 2);
 		return -1;
+	}
 	memset(ctx, 0, sizeof(struct nofuse_context));
 
 	switch (nid->io_type) {
@@ -1443,6 +1460,7 @@ int nofuse_init(void)
 	default:
 		sd_err("Invalid transport type %u", nid->io_type);
 		free(ctx);
+		nofuse_stop(NULL);
 		return -1;
 	}
 	INIT_RB_ROOT(&ctx->nroot);
@@ -1457,6 +1475,7 @@ int nofuse_init(void)
 	ctx->event_evtfd = eventfd(0, EFD_NONBLOCK);
 	if (ctx->event_evtfd < 0) {
 		sd_err("failed to create nofuse event eventfd: %m");
+		nofuse_stop(NULL);
 		nofuse_cleanup(ctx);
 		return -1;
 	}
@@ -1467,6 +1486,7 @@ int nofuse_init(void)
 			       this_ctx);
 	if (err) {
 		sd_err("failed to create nofuse thread: %s", strerror(err));
+		nofuse_stop(NULL);
 		nofuse_cleanup(this_ctx);
 		this_ctx = NULL;
 		return -1;
@@ -1479,7 +1499,7 @@ int nofuse_init(void)
 
 void nofuse_exit(void)
 {
-	stopped = 1;
+	nofuse_stop(NULL);
 
 	/*
 	 * nofuse_main() tears down the port, in its
