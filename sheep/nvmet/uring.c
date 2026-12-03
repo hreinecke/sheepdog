@@ -472,10 +472,14 @@ static int uring_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 		size_t end = start + (uint64_t)nlb * qe->ns->blksize;
 		uint32_t idx = round_up(start, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
 		uint32_t idx_end = round_down(end, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
-		int nr_idx = idx_end - idx;
+		uint32_t nr_idx;
 		off_t inode_off;
 
-		if (!nr_idx)
+		/*
+		 * A range within a single object has idx > idx_end; a
+		 * negative count would write -4 bytes into the inode.
+		 */
+		if (idx >= idx_end)
 			continue;
 
 		/* Clean the entire range in the inode */
@@ -489,7 +493,9 @@ static int uring_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 			sd_mutex_unlock(&qe->ns->inode_lock);
 			continue;
 		}
-		ret = sd_inode_set_vid_range(qe->ns->inode, idx, idx_end, 0);
+		nr_idx = idx_end - idx;
+		/* idx_end is exclusive, sd_inode_set_vid_range()'s is not */
+		ret = sd_inode_set_vid_range(qe->ns->inode, idx, idx_end - 1, 0);
 		if (ret == SD_RES_SUCCESS) {
 			inode_off = offsetof(struct sd_inode, data_vdi_id[idx]);
 			ret = sd_write_object(vid_to_vdi_oid(qe->ns->nsid),

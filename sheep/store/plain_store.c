@@ -417,6 +417,13 @@ static int __default_write(struct store_cache_entry *entry,
 	sys->cache_stat.nr_open++;
 
 do_mmap:
+	/* A bogus length from a peer must not crash this sheep */
+	if (offset + len > entry->size) {
+		sd_err("write beyond object %016"PRIx64": offset %"PRIu64
+		       ", len %"PRIu32", size %zu", entry->oid, offset, len,
+		       entry->size);
+		return SD_RES_INVALID_PARMS;
+	}
 	/*
 	 * Sparse objects (VDI inodes, ledger objects) are created via
 	 * xftruncate(), which only sets the logical size without reserving
@@ -672,6 +679,13 @@ static int default_read_from_path(struct store_cache_entry *entry,
 		if (entry->fd < 0)
 			return err_to_sderr(entry->path, entry->oid, errno);
 		sys->cache_stat.nr_open++;
+	}
+	/* A bogus length from a peer must not crash this sheep */
+	if ((uint64_t)iocb->offset + iocb->length > entry->size) {
+		sd_err("read beyond object %016"PRIx64": offset %"PRIu32
+		       ", len %"PRIu32", size %zu", entry->oid,
+		       iocb->offset, iocb->length, entry->size);
+		return SD_RES_INVALID_PARMS;
 	}
 	if (entry->map == MAP_FAILED) {
 		entry->map = mmap(NULL, entry->size,
