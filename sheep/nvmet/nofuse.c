@@ -913,7 +913,7 @@ void nvmet_notify_recovery_change(bool recovery)
 
 bool nofuse_node_in_recovery(void)
 {
-	if (!this_ctx)
+	if (!this_ctx || uatomic_read(&stopped) > 1)
 		return true;
 	return uatomic_is_true(&this_ctx->in_recovery);
 }
@@ -1279,6 +1279,10 @@ static int register_subsystems(unsigned int agid)
 	return 0;
 }
 
+/*
+ * Free the context.  Must only be called once no other thread can reach it
+ * anymore, ie after nofuse_main() has been joined (or was never started).
+ */
 static void nofuse_cleanup(void *arg)
 {
 	struct nofuse_context *ctx = arg;
@@ -1288,8 +1292,6 @@ static void nofuse_cleanup(void *arg)
 		list_del(&ev->node);
 		free(ev);
 	}
-
-	this_ctx = NULL;
 
 	if (ctx->event_evtfd >= 0)
 		close(ctx->event_evtfd);
@@ -1323,7 +1325,13 @@ static void *nofuse_main(void *arg)
 		       uatomic_read(&stopped));
 		return NULL;
 	}
-	pthread_cleanup_push(nofuse_cleanup, arg);
+	/*
+	 * Don't free the context when we exit: other threads, nofuse_exit()
+	 * in particular, might still be using it.  Just mark nvmet as
+	 * stopped so that no new events are queued; nofuse_exit() frees
+	 * the context once it has joined us.
+	 */
+	pthread_cleanup_push(nofuse_stop, arg);
 
 	ret = lookup_nodes(ctx);
 	if (ret < 0) {
@@ -1487,8 +1495,8 @@ int nofuse_init(void)
 	if (err) {
 		sd_err("failed to create nofuse thread: %s", strerror(err));
 		nofuse_stop(NULL);
-		nofuse_cleanup(this_ctx);
 		this_ctx = NULL;
+		nofuse_cleanup(ctx);
 		return -1;
 	}
 	sd_info("start NVMe frontend (options%s%s)",
@@ -1499,16 +1507,23 @@ int nofuse_init(void)
 
 void nofuse_exit(void)
 {
+	struct nofuse_context *ctx = this_ctx;
+
 	nofuse_stop(NULL);
 
 	/*
 	 * nofuse_main() tears down the port, in its
 	 * own thread, once it notices 'stopped'. so just
-	 * wait for it to finish.
+	 * wait for it to finish.  nofuse_main() never frees
+	 * the context, so it stays valid until we free it
+	 * here, after the join.
 	 */
-	if (!this_ctx)
+	if (!ctx)
 		return;
 
-	eventfd_write(this_ctx->event_evtfd, 1);
-	sd_thread_join(this_ctx->thread, NULL);
+	eventfd_write(ctx->event_evtfd, 1);
+	sd_thread_join(ctx->thread, NULL);
+
+	this_ctx = NULL;
+	nofuse_cleanup(ctx);
 }
