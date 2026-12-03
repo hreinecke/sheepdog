@@ -2407,6 +2407,8 @@ static void free_vdi_check_info(struct vdi_check_info *info)
 	free(info);
 }
 
+#define MAX_REPAIR_RETRIES 5
+
 static void vdi_repair_work(struct work *work)
 {
 	struct vdi_check_work *vcw = container_of(work, struct vdi_check_work,
@@ -2415,16 +2417,33 @@ static void vdi_repair_work(struct work *work)
 	const struct sd_vnode *src = info->majority->vnode;
 	const struct sd_vnode *dst = vcw->vnode;
 	struct sd_req hdr;
-	int ret;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	int ret, retries = 0;
 	char n1[MAX_NODE_STR_LEN], n2[MAX_NODE_STR_LEN];
 
+again:
 	sd_init_req(&hdr, SD_OP_REPAIR_REPLICA);
 	hdr.epoch = sd_epoch;
 	memcpy(hdr.forw.addr, src->node->nid.addr, sizeof(hdr.forw.addr));
 	hdr.forw.port = src->node->nid.port;
 	hdr.forw.oid = info->oid;
 
-	ret = send_light_req(&dst->node->nid, &hdr);
+	ret = dog_exec_req(&dst->node->nid, &hdr, NULL);
+	if (ret == 0 && rsp->result == SD_RES_NETWORK_ERROR &&
+	    retries++ < MAX_REPAIR_RETRIES) {
+		/*
+		 * The target found a failed MD disk (md_handle_eio()) and asks
+		 * us to retry once it has been dropped from the disk array.
+		 */
+		sleep(1);
+		goto again;
+	}
+	if (ret == 0 && rsp->result != SD_RES_SUCCESS) {
+		sd_err("failed to repair object %016" PRIx64
+		       ", result %s (after %d retries)",
+		       info->oid, sd_strerror(rsp->result), retries);
+		ret = -1;
+	}
 	if (ret) {
 		strcpy(n1, addr_to_str(src->node->nid.addr,
 					   src->node->nid.port));
