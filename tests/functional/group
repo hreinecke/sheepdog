@@ -58,7 +58,7 @@
 046 auto quick vdi md
 047 auto quick vdi md
 048 auto quick dog
-050 auto quick cluster md
+#050 auto quick cluster md bad, ionic has been removed
 051 auto quick cluster md
 052 auto quick cluster md
 053 auto quick cluster md
