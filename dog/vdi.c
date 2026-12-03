@@ -866,7 +866,9 @@ static int vdi_create(int argc, char **argv)
 			    vdi_cmd_data.nr_copies, vdi_cmd_data.copy_policy,
 			    vdi_cmd_data.store_policy,
 			    vdi_cmd_data.block_size_shift);
-	if (ret != EXIT_SUCCESS || !vdi_cmd_data.prealloc)
+	if (ret != EXIT_SUCCESS)
+		goto out;
+	if (!vdi_cmd_data.prealloc && uuid_is_null(vdi_cmd_data.uuid))
 		goto out;
 
 	inode = xmalloc(sizeof(*inode));
@@ -885,7 +887,7 @@ static int vdi_create(int argc, char **argv)
 		memcpy(inode->header.uuid, vdi_cmd_data.uuid,
 		       sizeof(vdi_cmd_data.uuid));
 		ret = dog_write_object(vid_to_vdi_oid(vid), 0,
-				       &inode->header,
+				       inode->header.uuid,
 				       sizeof(vdi_cmd_data.uuid),
 				       offsetof(struct sd_inode_header,
 						uuid),
@@ -897,6 +899,8 @@ static int vdi_create(int argc, char **argv)
 			goto out;
 		}
 	}
+	if (!vdi_cmd_data.prealloc)
+		goto out;
 
 	for (idx = 0; idx < max_idx; idx++) {
 		vdi_show_progress(idx * object_size, inode->header.vdi_size);

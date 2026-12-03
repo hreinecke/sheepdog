@@ -33,7 +33,7 @@ static struct sd_option acl_options[] = {
 
 static struct acl_cmd_data {
 	bool force;
-} acl_cmd_data = { ~0, };
+} acl_cmd_data = { false };
 
 /*
  * An ACL is an ordinary VDI carrying the SD_VDI_FLAG_ACL marker; the VDIs it
