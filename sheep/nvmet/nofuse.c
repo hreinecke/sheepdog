@@ -1118,6 +1118,9 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 	} else
 		sd_debug("register subsystem '%s' (%06x)",
 			 subsys->nqn, subsys->id);
+	sd_mutex_unlock(&this_ctx->subsys_lock);
+
+	sd_mutex_lock(&this_ctx->root_lock);
 	this_ctx->nr_zones = get_zones_nr_from(&this_ctx->nroot);
 	sd_mutex_unlock(&this_ctx->root_lock);
 	if (this_ctx->nr_zones > 0)
