@@ -55,7 +55,7 @@ struct onode_extent {
 #define ONODE_INIT	1	/* created and allocated space, but no data */
 #define ONODE_COMPLETE	2	/* data upload complete */
 
-#define ONODE_HDR_SIZE  BLOCK_SIZE
+#define ONODE_HDR_SIZE  4096
 
 struct kv_onode {
 	union {
@@ -249,7 +249,7 @@ int kv_delete_account(struct http_request *req, const char *account)
 static int bnode_do_create(struct kv_bnode *bnode, struct sd_inode *inode,
 			   uint32_t idx, bool create)
 {
-	uint32_t vid = inode->vdi_id;
+	uint32_t vid = inode->header.vdi_id;
 	uint64_t oid = vid_to_data_oid(vid, idx);
 	int ret;
 
@@ -979,7 +979,7 @@ out:
 static int onode_do_create(struct kv_onode *onode, struct sd_inode *inode,
 			   uint32_t idx, bool create)
 {
-	uint32_t vid = inode->vdi_id;
+	uint32_t vid = inode->header.vdi_id;
 	uint64_t oid = vid_to_data_oid(vid, idx), len;
 	int ret;
 
