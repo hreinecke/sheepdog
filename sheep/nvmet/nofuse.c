@@ -88,6 +88,8 @@ enum nofuse_event_type {
 	NOFUSE_EVENT_NODE_CHANGE,
 	NOFUSE_EVENT_LOCK_CHANGE,
 	NOFUSE_EVENT_MEMBER_CHANGE,
+	NOFUSE_EVENT_SUBSYS_REMOVE,
+	NOFUSE_EVENT_VDI_DELETE,
 };
 
 /* Queued via nvmet_notify_acl_change(), drained by nofuse_main()'s loop. */
@@ -105,17 +107,36 @@ static int subsys_cmp(const struct nofuse_subsystem *a,
 	return intcmp(a->id, b->id);
 }
 
-struct nofuse_subsystem *lookup_subsystem_by_id(uint32_t subsys_id)
+/* Must be called with subsys_lock held, returns no reference */
+static struct nofuse_subsystem *__lookup_subsystem_by_id(uint32_t subsys_id)
 {
 	struct nofuse_subsystem key = { .id = subsys_id };
 
 	return rb_search(&this_ctx->subsys_root, &key, rb, subsys_cmp);
 }
 
-static int subsys_nqn_cmp(const struct nofuse_subsystem *a,
-		      const struct nofuse_subsystem *b)
+/* Returns a reference to the subsystem, drop it with put_subsystem() */
+struct nofuse_subsystem *lookup_subsystem_by_id(uint32_t subsys_id)
 {
-	return strcmp(a->nqn, b->nqn);
+	struct nofuse_subsystem *subsys;
+
+	sd_mutex_lock(&this_ctx->subsys_lock);
+	subsys = __lookup_subsystem_by_id(subsys_id);
+	if (subsys)
+		refcount_inc(&subsys->refcnt);
+	sd_mutex_unlock(&this_ctx->subsys_lock);
+	return subsys;
+}
+
+void put_subsystem(struct nofuse_subsystem *subsys)
+{
+	if (refcount_dec(&subsys->refcnt))
+		return;
+	sd_debug("free subsystem '%s' (%06x)", subsys->nqn, subsys->id);
+	free(subsys->inode);
+	sd_destroy_mutex(&subsys->inode_lock);
+	sd_destroy_mutex(&subsys->cntlid_mutex);
+	free(subsys);
 }
 
 int subsys_alloc_cntlid(struct nofuse_subsystem *subsys, uint16_t *cntlid)
@@ -146,12 +167,24 @@ void subsys_dealloc_cntlid(struct nofuse_subsystem *subsys,
 	atomic_clear_bit(cntlid, subsys->cntlid_map);
 }
 
+/*
+ * Returns a reference to the subsystem, drop it with put_subsystem().
+ * subsys_root is sorted by subsystem ID, so walk it.
+ */
 struct nofuse_subsystem *lookup_subsystem_by_nqn(const char *nqn)
 {
-	struct nofuse_subsystem key;
+	struct nofuse_subsystem *subsys, *found = NULL;
 
-	strcpy(key.nqn, nqn);
-	return rb_search(&this_ctx->subsys_root, &key, rb, subsys_nqn_cmp);
+	sd_mutex_lock(&this_ctx->subsys_lock);
+	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+		if (!strcmp(subsys->nqn, nqn)) {
+			refcount_inc(&subsys->refcnt);
+			found = subsys;
+			break;
+		}
+	}
+	sd_mutex_unlock(&this_ctx->subsys_lock);
+	return found;
 }
 
 static inline int ns_cmp(const struct nofuse_namespace *a,
@@ -226,9 +259,11 @@ static int lookup_nodes(struct nofuse_context *ctx)
 			free(n);
 			n = o;
 		} else {
-			rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+			sd_mutex_lock(&ctx->subsys_lock);
+			rb_for_each_entry(subsys, &ctx->subsys_root, rb) {
 				raise_ana_changed_aen(subsys);
 			}
+			sd_mutex_unlock(&ctx->subsys_lock);
 		}
 		rb_insert(&ctx->nroot, n, rb, node_cmp);
 		nr_nodes++;
@@ -391,6 +426,15 @@ int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid)
 	return ret;
 }
 
+static void free_namespace(struct nofuse_namespace *ns)
+{
+	put_subsystem(ns->subsys);
+	free(ns->inode);
+	sd_destroy_mutex(&ns->inode_lock);
+	free(ns);
+}
+
+/* Takes over inode */
 static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 			      struct sd_inode *inode)
 {
@@ -406,6 +450,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 		 nsid, inode->header.name);
 
 	ns = xzalloc(sizeof(*ns));
+	refcount_inc(&subsys->refcnt);
 	ns->subsys = subsys;
 	ns->subsys_id = subsys->id;
 	ns->nsid = nsid;
@@ -445,8 +490,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 			sd_debug("Namespace '%06x' already present", nsid);
 			new->ana_grpid = ns->ana_grpid;
 			new->size = ns->size;
-			free(ns->inode);
-			free(ns);
+			free_namespace(ns);
 			ns = NULL;
 		}
 	}
@@ -454,14 +498,14 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 
 	if (ret < 0) {
 		raise_ns_changed_aen(subsys, ns->nsid);
-		free(ns);
+		free_namespace(ns);
 	} else if (ns) {
 		ret = register_vdi(ns, false);
 		if (ret < 0) {
 			sd_mutex_lock(&this_ctx->ns_lock);
 			rb_erase(&ns->rb, &this_ctx->ns_root);
 			sd_mutex_unlock(&this_ctx->ns_lock);
-			free(ns);
+			free_namespace(ns);
 		} else {
 			ns->registered = true;
 			raise_ns_changed_aen(subsys, ns->nsid);
@@ -492,11 +536,9 @@ static int unregister_namespace(uint32_t subsys_id, uint32_t nsid)
 	if (ret < 0)
 		sd_warn("Failed to unregister namespace '%06x'", nsid);
 
-	sd_mutex_lock(&this_ctx->ns_lock);
 	ns->registered = false;
 	raise_ns_changed_aen(ns->subsys, nsid);
-	free(ns->inode);
-	free(ns);
+	free_namespace(ns);
 	return ret;
 }
 
@@ -628,6 +670,7 @@ size_t format_port_disc_log(struct nofuse_disc_port *port, const char *hostnqn,
 	struct nofuse_subsystem *subsys;
 	size_t cur = 0;
 
+	sd_mutex_lock(&this_ctx->subsys_lock);
 	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
 		int n;
 		bool found = false;
@@ -643,6 +686,7 @@ size_t format_port_disc_log(struct nofuse_disc_port *port, const char *hostnqn,
 		}
 		cur += sizeof(struct nvmf_disc_rsp_page_entry);
 	}
+	sd_mutex_unlock(&this_ctx->subsys_lock);
 	return cur;
 }
 
@@ -907,6 +951,21 @@ void nvmet_notify_member_change(uint32_t acl)
 		free(ev);
 }
 
+void nvmet_notify_vdi_delete(uint32_t vid)
+{
+	struct nofuse_event *ev;
+
+	if (!this_ctx)
+		return;
+
+	ev = xzalloc(sizeof(*ev));
+	ev->type = NOFUSE_EVENT_VDI_DELETE;
+	ev->vid = vid;
+
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
+}
+
 void nvmet_notify_recovery_change(bool recovery)
 {
 	if (!this_ctx)
@@ -952,11 +1011,10 @@ static void process_acl_event(struct nofuse_event *ev)
 			free(inode);
 			return;
 		}
-		if (register_namespace(subsys, ev->vid, inode) < 0) {
+		if (register_namespace(subsys, ev->vid, inode) < 0)
 			sd_err("failed to register namespace %"PRIx32
 			       " with nvmet", ev->vid);
-			free(inode);
-		}
+		put_subsystem(subsys);
 	} else if (unregister_namespace(ev->old_acl, ev->vid) < 0)
 		sd_err("failed to unregister namespace %"PRIx32
 		       " with nvmet", ev->vid);
@@ -999,10 +1057,12 @@ static void process_node_event(struct nofuse_event *ev)
 	this_ctx->nr_zones = get_zones_nr_from(&this_ctx->nroot);
 	sd_mutex_unlock(&this_ctx->root_lock);
 
+	sd_mutex_lock(&this_ctx->subsys_lock);
 	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
 		if (this_ctx->nr_zones > 0)
 			change_subsys_cntlid(subsys, this_ctx->nr_zones);
 	}
+	sd_mutex_unlock(&this_ctx->subsys_lock);
 }
 
 static void process_lock_event(struct nofuse_event *ev)
@@ -1013,7 +1073,11 @@ static void process_lock_event(struct nofuse_event *ev)
 	};
 	ns = rb_search(&this_ctx->ns_root, &key, rb, ns_cmp);
 	if (!ns) {
-		sd_err("failed to find VDI %"PRIx32" namespace", ev->vid);
+		/*
+		 * Expected when the namespace was removed: unregistering it
+		 * on the other nodes changes the lock state, too.
+		 */
+		sd_debug("no namespace for VDI %"PRIx32, ev->vid);
 		return;
 	}
 	update_vdi_lock_state(ns, ev->vid, ev->new_acl);
@@ -1023,11 +1087,12 @@ static void process_member_event(struct nofuse_event *ev)
 {
 	struct nofuse_subsystem *subsys =
 		lookup_subsystem_by_id(ev->new_acl);
-	struct sd_inode_header *inode = xmalloc(sizeof(*inode));
+	struct sd_inode_header *inode;
 	int ret;
 
-	if (!subsys || !inode)
+	if (!subsys)
 		return;
+	inode = xmalloc(sizeof(*inode));
 	sd_mutex_lock(&subsys->inode_lock);
 	ret = sd_read_object(vid_to_vdi_oid(subsys->id), (char *)inode,
 					    SD_INODE_HEADER_SIZE, 0);
@@ -1039,8 +1104,52 @@ static void process_member_event(struct nofuse_event *ev)
 		inode = NULL;
 	}
 	sd_mutex_unlock(&subsys->inode_lock);
-	if (inode)
-		free(inode);
+	free(inode);
+	put_subsystem(subsys);
+}
+
+/*
+ * The ACL of the subsystem was deleted: nvmet_unregister_subsystem() took it
+ * out of subsys_root, unregister its namespaces.  This needs cluster
+ * requests, so it can't run on the main thread.
+ */
+static void process_subsys_remove_event(struct nofuse_event *ev)
+{
+	struct nofuse_namespace *ns;
+	uint32_t *nsids = NULL;
+	int nr = 0;
+
+	sd_mutex_lock(&this_ctx->ns_lock);
+	rb_for_each_entry(ns, &this_ctx->ns_root, rb) {
+		if (ns->subsys_id != ev->old_acl)
+			continue;
+		nsids = xrealloc(nsids, sizeof(*nsids) * (nr + 1));
+		nsids[nr++] = ns->nsid;
+	}
+	sd_mutex_unlock(&this_ctx->ns_lock);
+
+	for (int i = 0; i < nr; i++)
+		unregister_namespace(ev->old_acl, nsids[i]);
+	free(nsids);
+}
+
+/* A VDI was deleted, unregister the namespace it backs, if any */
+static void process_vdi_delete_event(struct nofuse_event *ev)
+{
+	struct nofuse_namespace *ns;
+	uint32_t subsys_id = 0;
+
+	sd_mutex_lock(&this_ctx->ns_lock);
+	rb_for_each_entry(ns, &this_ctx->ns_root, rb) {
+		if (ns->nsid == ev->vid) {
+			subsys_id = ns->subsys_id;
+			break;
+		}
+	}
+	sd_mutex_unlock(&this_ctx->ns_lock);
+
+	if (subsys_id)
+		unregister_namespace(subsys_id, ev->vid);
 }
 
 static void process_nofuse_event(struct nofuse_event *ev)
@@ -1078,6 +1187,14 @@ static void process_nofuse_event(struct nofuse_event *ev)
 		sd_debug("process 'MEMBER CHANGE' event");
 		process_member_event(ev);
 		break;
+	case NOFUSE_EVENT_SUBSYS_REMOVE:
+		sd_debug("process 'SUBSYS REMOVE' event");
+		process_subsys_remove_event(ev);
+		break;
+	case NOFUSE_EVENT_VDI_DELETE:
+		sd_debug("process 'VDI DELETE' event");
+		process_vdi_delete_event(ev);
+		break;
 	default:
 		sd_warn("Unhandled event %d", ev->type);
 		break;
@@ -1086,7 +1203,7 @@ static void process_nofuse_event(struct nofuse_event *ev)
 
 int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 {
-	struct nofuse_subsystem *new, *subsys = xzalloc(sizeof(*subsys));
+	struct nofuse_subsystem *new, *subsys;
 
 	if (!this_ctx) {
 		sd_warn("%s: ignoring for subsystem '%s', nvmet not running",
@@ -1098,10 +1215,8 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 			__func__, subsysnqn);
 		return -ESHUTDOWN;
 	}
-	if (!subsys)
-		return -ENOMEM;
+	subsys = xzalloc(sizeof(*subsys));
 	strcpy(subsys->nqn, subsysnqn);
-	sd_mutex_lock(&this_ctx->subsys_lock);
 	subsys->id = subsys_id;
 	subsys->type = NVME_NQN_NVM;
 	subsys->recycle_vid = sys->cinfo.flags & SD_CLUSTER_FLAG_RECYCLE_VID;
@@ -1110,14 +1225,20 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 	sd_init_mutex(&subsys->inode_lock);
 	sd_init_mutex(&subsys->cntlid_mutex);
 	INIT_LIST_HEAD(&subsys->ctrl_list);
+	/* the reference of subsys_root */
+	refcount_set(&subsys->refcnt, 1);
+
+	sd_mutex_lock(&this_ctx->subsys_lock);
 	new = rb_insert(&this_ctx->subsys_root, subsys, rb, subsys_cmp);
 	if (new) {
 		sd_debug("update subsystem '%s' (%06x)", new->nqn, new->id);
-		free(subsys);
+		put_subsystem(subsys);
 		subsys = new;
 	} else
 		sd_debug("register subsystem '%s' (%06x)",
 			 subsys->nqn, subsys->id);
+	/* keep it while changing the cntlid range below */
+	refcount_inc(&subsys->refcnt);
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 
 	sd_mutex_lock(&this_ctx->root_lock);
@@ -1125,14 +1246,23 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 	sd_mutex_unlock(&this_ctx->root_lock);
 	if (this_ctx->nr_zones > 0)
 		change_subsys_cntlid(subsys, this_ctx->nr_zones);
+	put_subsystem(subsys);
 
 	uatomic_inc(&genctr);
 	return 0;
 }
 
+/*
+ * Called on the main thread of every node when the ACL of the subsystem is
+ * deleted.  New connections and lookups no longer find the subsystem, its
+ * controllers are disconnected and the nofuse thread unregisters its
+ * namespaces.  The subsystem is freed once the last controller and
+ * namespace dropped their references.
+ */
 int nvmet_unregister_subsystem(uint32_t subsys_id)
 {
 	struct nofuse_subsystem *subsys;
+	struct nofuse_event *ev;
 
 	if (!this_ctx) {
 		sd_warn("%s: ignoring for subsystem '%06x', nvmet not running",
@@ -1146,7 +1276,7 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 	}
 	sd_debug("unregister subsystem %06x", subsys_id);
 	sd_mutex_lock(&this_ctx->subsys_lock);
-	subsys = lookup_subsystem_by_id(subsys_id);
+	subsys = __lookup_subsystem_by_id(subsys_id);
 	if (!subsys) {
 		sd_mutex_unlock(&this_ctx->subsys_lock);
 		sd_warn("Subsystem '%06x' not found", subsys_id);
@@ -1155,9 +1285,17 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 	rb_erase(&subsys->rb, &this_ctx->subsys_root);
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 	uatomic_inc(&genctr);
-	if (subsys->inode)
-		free(subsys->inode);
-	free(subsys);
+
+	disconnect_subsys_ctrls(subsys);
+
+	ev = xzalloc(sizeof(*ev));
+	ev->type = NOFUSE_EVENT_SUBSYS_REMOVE;
+	ev->old_acl = subsys_id;
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
+
+	/* drop the reference of subsys_root */
+	put_subsystem(subsys);
 	return 0;
 }
 
@@ -1269,7 +1407,7 @@ static int register_subsystems(unsigned int agid)
 			sd_warn("Failed add subsystem '%s'", inode->name);
 			continue;
 		}
-		subsys = lookup_subsystem_by_nqn(inode->name);
+		subsys = lookup_subsystem_by_id(vid);
 		if (!subsys) {
 			sd_warn("subsystem %s not registered",
 				inode->name);
@@ -1282,6 +1420,7 @@ static int register_subsystems(unsigned int agid)
 		sd_mutex_unlock(&subsys->inode_lock);
 
 		register_ns_root(subsys, vdi_inuse, vdi_deleted);
+		put_subsystem(subsys);
 		inode = NULL;
 	}
 
@@ -1397,9 +1536,12 @@ static void *nofuse_main(void *arg)
 	sd_init_mutex(&disc_subsys->inode_lock);
 	sd_init_mutex(&disc_subsys->cntlid_mutex);
 	INIT_LIST_HEAD(&disc_subsys->ctrl_list);
+	/* the reference of subsys_root */
+	refcount_set(&disc_subsys->refcnt, 1);
+	/* ACL VDI IDs are never 0, so the discovery subsystem uses ID 0 */
 	sd_mutex_lock(&ctx->subsys_lock);
 	new = rb_insert(&ctx->subsys_root, disc_subsys,
-			rb, subsys_nqn_cmp);
+			rb, subsys_cmp);
 	sd_mutex_unlock(&ctx->subsys_lock);
 	if (new) {
 		sd_warn("discovery subsystem already present");

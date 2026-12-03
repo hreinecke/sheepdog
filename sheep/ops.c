@@ -224,8 +224,9 @@ static int post_cluster_del_vdi(const struct sd_req *req, struct sd_rsp *rsp,
 		ret = nvmet_unregister_subsystem(vid);
 		if (ret < 0)
 			ret = SD_RES_SYSTEM_ERROR;
-	}
-#endif	
+	} else if (ret == SD_RES_SUCCESS)
+		nvmet_notify_vdi_delete(vid);
+#endif
 	return ret;
 }
 

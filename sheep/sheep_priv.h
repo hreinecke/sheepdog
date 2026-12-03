@@ -766,6 +766,8 @@ void nvmet_notify_node_change(void);
 void nvmet_notify_lock_change(uint32_t vid, uint32_t acl);
 void nvmet_notify_recovery_change(bool in_recovery);
 void nvmet_notify_member_change(uint32_t acl);
+/* Unregister the namespace backed by a deleted VDI */
+void nvmet_notify_vdi_delete(uint32_t vid);
 #endif
 
 #endif

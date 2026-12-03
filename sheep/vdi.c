@@ -2253,7 +2253,14 @@ static void delete_vdi_work(struct work *work)
 	if (inode->header.vdi_size == 0 && vdi_is_deleted(inode))
 		goto out;
 
-	if (!sd_store_policy_is_hyper(&inode->header)) {
+	nr_deleted = 0;
+	if (vdi_is_acl(&inode->header) || vdi_is_member(&inode->header)) {
+		/*
+		 * data_vdi_id[] of an ACL lists the VDIs it guards, and the
+		 * one of a member VDI holds its keys; neither has data
+		 * objects to delete.
+		 */
+	} else if (!sd_store_policy_is_hyper(&inode->header)) {
 		nr_objs = count_data_objs(&inode->header);
 		for (nr_deleted = 0, i = 0; i < nr_objs; i++) {
 			uint32_t vid = sd_inode_get_vid(inode, i);

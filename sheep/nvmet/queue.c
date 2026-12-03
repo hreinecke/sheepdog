@@ -27,7 +27,7 @@ int connect_queue(struct nofuse_queue *ep, uint16_t cntlid,
 	struct sd_inode *host_inode = NULL;
 	struct nofuse_subsystem *subsys = NULL;
 	char nqn[MAX_NQN_SIZE + 1];
-	bool is_discovery = false;
+	bool is_discovery = false, keep_ref = false;
 	int ret = 0;
 
 	if (!strcmp(subsysnqn, NVME_DISC_SUBSYS_NAME)) {
@@ -129,8 +129,12 @@ int connect_queue(struct nofuse_queue *ep, uint16_t cntlid,
 	pthread_mutex_init(&ctrl->ctrl_mutex, NULL);
 	INIT_LIST_NODE(&ctrl->node);
 	list_add(&ctrl->node, &subsys->ctrl_list);
+	/* The controller keeps the reference of the lookup */
+	keep_ref = true;
 out_unlock:
 	sd_mutex_unlock(&subsys->cntlid_mutex);
+	if (!keep_ref)
+		put_subsystem(subsys);
 	return ret;
 }
 
@@ -202,6 +206,7 @@ static void disconnect_queue(struct nofuse_queue *ep)
 		free(ctrl);
 		subsys_dealloc_cntlid(subsys, cntlid);
 		sd_mutex_unlock(&subsys->cntlid_mutex);
+		put_subsystem(subsys);
 	}
 }
 
@@ -792,6 +797,17 @@ static void disconnect_ctrl(struct nofuse_ctrl *ctrl)
 	}
 }
 
+/* Disconnect all controllers of a subsystem which is being removed */
+void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys)
+{
+	struct nofuse_ctrl *ctrl;
+
+	sd_mutex_lock(&subsys->cntlid_mutex);
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node)
+		disconnect_ctrl(ctrl);
+	sd_mutex_unlock(&subsys->cntlid_mutex);
+}
+
 void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			   uint16_t cntlid_min, uint16_t cntlid_max)
 {
@@ -888,6 +904,7 @@ void raise_aen(const char *subsysnqn, uint16_t cntlid, int level)
 		break;
 	}
 	sd_mutex_unlock(&subsys->cntlid_mutex);
+	put_subsystem(subsys);
 	if (!ep)
 		return;
 	_raise_aen(ep, level);

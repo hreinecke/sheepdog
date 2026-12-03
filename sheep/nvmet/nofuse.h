@@ -247,6 +247,11 @@ struct nofuse_subsystem {
 	unsigned int cntlid_max;
 	bool recycle_vid;
 	bool wce;
+	/*
+	 * Held by subsys_root, by each controller and by each namespace
+	 * of the subsystem, and by the lookup functions' callers.
+	 */
+	refcnt_t refcnt;
 };
 
 struct nofuse_namespace {
@@ -435,6 +440,7 @@ void *epoll_queue_thread(void *arg);
 #ifdef HAVE_IO_URING
 void *uring_queue_thread(void *arg);
 #endif
+void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys);
 void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			   uint16_t cntlid_min, uint16_t cntlid_max);
 
@@ -475,6 +481,7 @@ int disable_namespace(const char *subsysnqn, uint32_t nsid);
 
 struct nofuse_subsystem *lookup_subsystem_by_id(uint32_t subsys_id);
 struct nofuse_subsystem *lookup_subsystem_by_nqn(const char *nqn);
+void put_subsystem(struct nofuse_subsystem *subsys);
 
 int subsys_alloc_cntlid(struct nofuse_subsystem *subsys,
 			uint16_t *cntlid);
