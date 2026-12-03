@@ -4,6 +4,10 @@ ENV="etcd-cluster.env"
 SHEEP="sheep-cluster.yaml"
 DOG=../dog/dog
 
+if [ "$1" == "empty" ]; then
+    format_only=1
+fi
+
 eval $(grep -E '^(SHEEP_STORE|STORE)=' $ENV)
 
 # The sheepN-data volume bind-mounts ${STORE}/<node> from the host, but
@@ -21,6 +25,7 @@ for node in $(seq 0 4); do
 done
 
 $DOG cluster format -l
+[ "${format_only}" ] && exit 0
 $DOG acl create nqn.subsys-1
 $DOG vdi create nqn.ns-1 512M
 $DOG vdi create nqn.ns-2 64M
