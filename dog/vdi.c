@@ -1338,7 +1338,7 @@ static int do_vdi_delete(const char *vdiname, int snap_id, const char *snap_tag,
 	if (ret != SD_RES_SUCCESS) {
 		sd_err("Failed to open VDI %s (snapshot id: %d snapshot tag: %s)"
 				": %s", vdiname, snap_id, snap_tag, sd_strerror(ret));
-		ret = EXIT_FAILURE;
+		ret = ret == SD_RES_NO_VDI ? EXIT_MISSING : EXIT_FAILURE;
 		goto out;
 	}
 
@@ -1351,7 +1351,14 @@ static int do_vdi_delete(const char *vdiname, int snap_id, const char *snap_tag,
 		goto out;
 	}
 
-	nr_objs = count_data_objs(&inode->header);
+	/*
+	 * data_vdi_id[] of an ACL lists the VDIs it guards, and the one of
+	 * a member VDI holds its keys; there are no data objects to reclaim.
+	 */
+	if (vdi_is_acl(&inode->header) || vdi_is_member(&inode->header))
+		nr_objs = 0;
+	else
+		nr_objs = count_data_objs(&inode->header);
 	nr_reclaimed = 0;
 	while (i < nr_objs) {
 		int start_idx, nr_filled_idx;
