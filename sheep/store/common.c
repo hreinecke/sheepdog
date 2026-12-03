@@ -170,6 +170,27 @@ int update_epoch_log(uint32_t epoch, struct sd_node *nodes, size_t nr_nodes)
 	return ret;
 }
 
+/* Remove the local epoch log 'epoch', in either file format */
+int remove_epoch_log(uint32_t epoch)
+{
+	char path[PATH_MAX];
+	int ret = 0;
+
+	sd_debug("remove epoch: %d", epoch);
+
+	snprintf(path, sizeof(path), "%s%08u.json", epoch_path, epoch);
+	if (unlink(path) < 0 && errno != ENOENT) {
+		sd_err("failed to remove %s, %m", path);
+		ret = -1;
+	}
+	snprintf(path, sizeof(path), "%s%08u", epoch_path, epoch);
+	if (unlink(path) < 0 && errno != ENOENT) {
+		sd_err("failed to remove %s, %m", path);
+		ret = -1;
+	}
+	return ret;
+}
+
 static int do_epoch_log_read_json(int fd, uint32_t epoch, struct sd_node *nodes,
 		int len, int *nr_nodes, time_t *timestamp)
 {

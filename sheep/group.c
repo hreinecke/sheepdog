@@ -486,15 +486,18 @@ error:
  */
 static struct sd_mutex epoch_log_remote_lock = SD_MUTEX_INITIALIZER;
 
-int epoch_log_read_remote(uint32_t epoch, struct sd_node *nodes, int len,
-					  int *nr_nodes, time_t *timestamp,
-					  struct vnode_info *vinfo)
+/*
+ * Fetch the epoch log 'epoch' from the first member of 'vinfo' which has
+ * it.  Must be called with epoch_log_remote_lock held.
+ */
+static int do_epoch_log_read_remote(uint32_t epoch, struct sd_node *nodes,
+				    int len, int *nr_nodes, time_t *timestamp,
+				    struct vnode_info *vinfo)
 {
 	char *buf = xzalloc(len + sizeof(time_t));
 	const struct sd_node *node;
 	int ret;
 
-	sd_mutex_lock(&epoch_log_remote_lock);
 	rb_for_each_entry(node, &vinfo->nroot, rb) {
 		struct sd_req hdr;
 		struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
@@ -510,12 +513,10 @@ int epoch_log_read_remote(uint32_t epoch, struct sd_node *nodes, int len,
 		ret = sheep_exec_req(&node->nid, &hdr, buf);
 		if (ret < 0) {
 			free(buf);
-			sd_mutex_unlock(&epoch_log_remote_lock);
 			return SD_RES_NETWORK_ERROR;
 		}
 		if (ret == SD_RES_BUFFER_SMALL) {
 			free(buf);
-			sd_mutex_unlock(&epoch_log_remote_lock);
 			return ret;
 		}
 		if (ret != SD_RES_SUCCESS)
@@ -528,15 +529,27 @@ int epoch_log_read_remote(uint32_t epoch, struct sd_node *nodes, int len,
 		free(buf);
 
 		*nr_nodes = nodes_len / sizeof(struct sd_node);
-		/* epoch file is missing in local node, try to create one */
-		update_epoch_log(epoch, nodes, *nr_nodes);
-		sd_mutex_unlock(&epoch_log_remote_lock);
 		return SD_RES_SUCCESS;
 	}
 
 	free(buf);
-	sd_mutex_unlock(&epoch_log_remote_lock);
 	return SD_RES_NO_TAG;
+}
+
+int epoch_log_read_remote(uint32_t epoch, struct sd_node *nodes, int len,
+					  int *nr_nodes, time_t *timestamp,
+					  struct vnode_info *vinfo)
+{
+	int ret;
+
+	sd_mutex_lock(&epoch_log_remote_lock);
+	ret = do_epoch_log_read_remote(epoch, nodes, len, nr_nodes,
+				       timestamp, vinfo);
+	if (ret == SD_RES_SUCCESS)
+		/* epoch file is missing in local node, try to create one */
+		update_epoch_log(epoch, nodes, *nr_nodes);
+	sd_mutex_unlock(&epoch_log_remote_lock);
+	return ret;
 }
 
 static bool cluster_ctime_check(const struct cluster_info *cinfo)
@@ -1464,11 +1477,169 @@ static bool cluster_join_check(const struct cluster_info *cinfo)
 	return true;
 }
 
+static bool epoch_nodes_equal(const struct sd_node *a, int nr_a,
+			      const struct sd_node *b, int nr_b)
+{
+	if (nr_a != nr_b)
+		return false;
+	for (int i = 0; i < nr_a; i++)
+		if (node_cmp(&a[i], &b[i]))
+			return false;
+	return true;
+}
+
+struct epoch_verify_work {
+	struct work work;
+	uint32_t epoch;
+	struct vnode_info *members;
+};
+
+/*
+ * Walk the local epoch log backwards from w->epoch, replacing every epoch
+ * which differs from the one of the other cluster members, until we find
+ * one which matches; the epoch logs of all nodes share a common history,
+ * so everything before that is consistent.
+ */
+static void epoch_verify_work(struct work *work)
+{
+	struct epoch_verify_work *w =
+		container_of(work, struct epoch_verify_work, work);
+	int len = sizeof(struct sd_node) * SD_MAX_NODES;
+	struct sd_node *local = xmalloc(len), *remote = xmalloc(len);
+	uint32_t epoch;
+
+	for (epoch = w->epoch; epoch > 0; epoch--) {
+		int nr_local = 0, nr_remote = 0, ret;
+		bool equal;
+
+		/* Missing epochs are fetched from the other nodes on demand */
+		if (epoch_log_read(epoch, local, len, &nr_local) !=
+		    SD_RES_SUCCESS)
+			continue;
+
+		sd_mutex_lock(&epoch_log_remote_lock);
+		ret = do_epoch_log_read_remote(epoch, remote, len, &nr_remote,
+					       NULL, w->members);
+		equal = (ret == SD_RES_SUCCESS) &&
+			epoch_nodes_equal(local, nr_local, remote, nr_remote);
+		if (ret == SD_RES_SUCCESS && !equal) {
+			sd_warn("epoch %" PRIu32 " differs from the cluster's,"
+				" replacing it", epoch);
+			update_epoch_log(epoch, remote, nr_remote);
+		}
+		sd_mutex_unlock(&epoch_log_remote_lock);
+
+		if (ret != SD_RES_SUCCESS) {
+			sd_warn("cannot verify epoch %" PRIu32 ", %s", epoch,
+				sd_strerror(ret));
+			break;
+		}
+		if (equal) {
+			sd_debug("epoch log consistent up to epoch %" PRIu32,
+				 epoch);
+			break;
+		}
+	}
+	free(local);
+	free(remote);
+}
+
+static void epoch_verify_done(struct work *work)
+{
+	struct epoch_verify_work *w =
+		container_of(work, struct epoch_verify_work, work);
+
+	put_vnode_info(w->members);
+	free(w);
+}
+
+/*
+ * Sheepdog assumes that all nodes share the same epoch history, but a node
+ * might have logged epochs which the rest of the cluster never saw; eg when
+ * all nodes are stopped, each node logs the departure of the nodes stopped
+ * before it, and the cluster might be restarted from a lower epoch than
+ * this node's latest one.  If this node then joins the running cluster
+ * those epochs (or epochs with the same number, but different members)
+ * would remain in its epoch log.
+ *
+ * So when joining a running cluster drop all local epochs past the
+ * cluster's one, and make sure that our copy of the cluster's epoch is
+ * correct.  Earlier epochs cannot be checked without asking the other
+ * nodes, which we can't do from the main thread; return the epoch from
+ * which epoch_verify_work() needs to check them, or 0 if there is nothing
+ * to check.
+ */
+static uint32_t reconcile_epoch_log(const struct cluster_info *cinfo)
+{
+	uint32_t epoch = cinfo->epoch, latest, e;
+	int len = sizeof(struct sd_node) * SD_MAX_NODES;
+	struct sd_node *nodes;
+	bool diverged = false;
+	int nr_nodes = 0;
+
+	if (cinfo->status != SD_STATUS_OK || epoch == 0)
+		return 0;
+
+	latest = get_latest_epoch();
+	for (e = epoch + 1; e <= latest; e++) {
+		sd_warn("removing epoch %" PRIu32 ", the cluster is at epoch %"
+			PRIu32, e, epoch);
+		remove_epoch_log(e);
+		diverged = true;
+	}
+
+	nodes = xmalloc(len);
+	if (epoch_log_read(epoch, nodes, len, &nr_nodes) != SD_RES_SUCCESS) {
+		update_epoch_log(epoch, (struct sd_node *)cinfo->nodes,
+				 cinfo->nr_nodes);
+	} else if (!epoch_nodes_equal(nodes, nr_nodes, cinfo->nodes,
+				      cinfo->nr_nodes)) {
+		sd_warn("epoch %" PRIu32 " differs from the cluster's,"
+			" replacing it", epoch);
+		update_epoch_log(epoch, (struct sd_node *)cinfo->nodes,
+				 cinfo->nr_nodes);
+		diverged = true;
+	}
+	free(nodes);
+
+	/*
+	 * If our epoch log matched the cluster's latest epoch, the earlier
+	 * ones match, too.  Otherwise our last epochs might have diverged
+	 * from the cluster's before.
+	 */
+	if (!diverged && latest >= epoch)
+		return 0;
+	return min(latest, epoch - 1);
+}
+
+static void queue_epoch_verify_work(uint32_t epoch)
+{
+	struct epoch_verify_work *w;
+	struct vnode_info *members;
+
+	if (epoch == 0)
+		return;
+	members = grab_vnode_info(main_thread_get(current_vnode_info));
+	if (!members)
+		return;
+	if (members->nr_nodes <= 1) {
+		put_vnode_info(members);
+		return;
+	}
+	w = xzalloc(sizeof(*w));
+	w->epoch = epoch;
+	w->members = members;
+	w->work.fn = epoch_verify_work;
+	w->work.done = epoch_verify_done;
+	queue_work(sys->block_wqueue, &w->work);
+}
+
 main_fn void sd_accept_handler(const struct sd_node *joined,
 			       const struct rb_root *nroot, size_t nr_nodes,
 			       const void *opaque)
 {
 	const struct cluster_info *cinfo = opaque;
+	uint32_t verify_epoch = 0;
 	struct sd_node *n;
 	uint16_t flags;
 
@@ -1498,9 +1669,14 @@ main_fn void sd_accept_handler(const struct sd_node *joined,
 	if (sys_get_status() == SD_STATUS_SHUTDOWN)
 		return;
 
+	if (node_is_local(joined) && !sys->gateway_only)
+		verify_epoch = reconcile_epoch_log(cinfo);
+
 	update_cluster_info(cinfo, joined, nroot, nr_nodes);
 
 	if (node_is_local(joined)) {
+		queue_epoch_verify_work(verify_epoch);
+
  		/* this output is used for testing */
  		sd_debug("join Sheepdog cluster");
 
