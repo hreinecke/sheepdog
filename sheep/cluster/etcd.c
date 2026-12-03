@@ -75,7 +75,13 @@ struct etcd_node {
 	struct list_node list;
 	struct rb_node rb;
 	struct etcd_ctx *ctx;
-	unsigned int idx;
+	/*
+	 * etcd create revision of the node's 'addr' key, used to order the
+	 * nodes for master election; 0 if the node is not registered.  The
+	 * key is attached to the node's lease, so a restarted node gets a new,
+	 * higher revision, and all sheep agree on the order.
+	 */
+	int64_t order;
 	char node_id[MAX_NODE_STR_LEN];
 	struct sd_node node;
 	enum etcd_status_type status;
@@ -514,6 +520,7 @@ static int etcd_node_status(struct etcd_ctx *ctx, enum etcd_status_type status)
 		return -ENOMEM;
 	if (status == STATUS_LEAVE) {
 		rc = etcd_kv_delete(ctx, key);
+		this_node.status = status;
 		goto out;
 	}
 retry:
@@ -529,9 +536,19 @@ retry:
 	} else if (strlen(cur_val)) {
 		enum etcd_status_type cur_status;
 
+		/*
+		 * etcd_kv_txn_update() returns the new value on success,
+		 * and the current value if the comparison failed.  Either
+		 * way, if the key now holds the requested status we are
+		 * done; the master might have set it for us already.
+		 */
 		cur_status = etcd_status_from_string(cur_val);
-		if (cur_status == status)
-			return 0;
+		if (cur_status == status) {
+			sd_debug("update status from '%s' to '%s'",
+				 old_val, new_val);
+			this_node.status = status;
+			goto out;
+		}
 		sd_debug("node status from '%s' to '%s' rejected, is '%s'",
 			 old_val, new_val, cur_val);
 		this_node.status = cur_status;
@@ -544,6 +561,47 @@ retry:
 out:
 	free(key);
 	return rc;
+}
+
+/*
+ * Atomically move a joining node from 'join' to 'accept' on behalf of the
+ * master.  A join request may be re-sent (see etcd_join_retry()), and the
+ * master may change in between, so this is what guarantees that a node is
+ * accepted exactly once.  Returns 0 if we accepted the node, -EALREADY if
+ * the node is not in 'join' state (anymore), or a negative error.
+ */
+static int etcd_node_accept(struct etcd_ctx *ctx, const char *node_id)
+{
+	char *key;
+	int rc;
+
+	rc = asprintf(&key, DEFAULT_BASE MEMBER_ZNODE "%s/status", node_id);
+	if (rc < 0)
+		return -ENOMEM;
+	/*
+	 * Don't ask for the current value: it would be returned both on
+	 * success and when the node had already been accepted, and we
+	 * need to tell these apart.  Without it a failed comparison is
+	 * reported as -EKEYREJECTED, and a missing key as -EPERM.
+	 */
+	rc = etcd_kv_txn_update(ctx, key, etcd_status_names[STATUS_JOIN],
+				etcd_status_names[STATUS_ACCEPT], NULL, 0);
+	free(key);
+	switch (rc) {
+	case 0:
+		return 0;
+	case -EKEYREJECTED:
+		sd_debug("node '%s' not in status 'join', not accepting",
+			 node_id);
+		return -EALREADY;
+	case -EPERM:
+		/* The status key is gone, and so is the node */
+		sd_debug("node '%s' not registered, not accepting", node_id);
+		return -EALREADY;
+	default:
+		sd_err("failed to accept node '%s', error %d", node_id, rc);
+		return rc;
+	}
 }
 
 static int etcd_update_status(struct etcd_ctx *ctx, enum sd_status status)
@@ -883,9 +941,21 @@ static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
 	struct etcd_node *node = NULL;
 	char base[MAX_NODE_STR_LEN];
 	struct etcd_kv *kvs;
+	struct etcd_node *master = NULL, *fallback = NULL;
 	int node_size = sizeof(*node);
-	unsigned int node_idx = 0, master_idx = (unsigned int)-1;
 	int i, rc;
+
+	/*
+	 * The order is recalculated from etcd on every call; nodes which
+	 * are no longer registered in etcd keep order 0 and are not
+	 * eligible for master or fallback.  Using an order which is local
+	 * to this sheep (eg the order in which we first saw the nodes) is
+	 * not an option: sheep which saw a different history would elect
+	 * different masters, and each would wait for the other one to
+	 * accept the joining nodes.
+	 */
+	rb_for_each_entry(node, root, rb)
+		node->order = 0;
 
 	strcpy(base, DEFAULT_BASE MEMBER_ZNODE);
 	num_kvs = etcd_kv_range(ctx, base, &kvs);
@@ -902,17 +972,14 @@ static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
 		if (!node) {
 			node = xzalloc(node_size);
 			node->ctx = ctx;
-			node->idx = node_idx++;
 			strcpy(node->node_id, node_key.node_id);
 			if (rb_insert(root, node, rb, etcd_node_cmp)) {
-				sd_err("etcd node %u '%s' hash collision",
-				       node->idx, node->node_id);
+				sd_err("etcd node '%s' hash collision",
+				       node->node_id);
 			}
-		} else if (node->idx >= node_idx) {
-			sd_debug("etcd node %u '%s' updating index",
-				node->idx, node->node_id);
-			node_idx = node->idx + 1;
 		}
+		if (!strcmp(a + 1, "addr"))
+			node->order = kv->create_revision;
 		rc = etcd_kv_to_node(kv, node);
 		if (rc < 0) {
 			sd_err("failed to load node attr '%s'", key);
@@ -939,22 +1006,19 @@ static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
 			free(node);
 			continue;
 		}
-		if (node->idx < master_idx)
-			master_idx = node->idx;
+		if (!node->order)
+			continue;
+		if (!master || node->order < master->order) {
+			fallback = master;
+			master = node;
+		} else if (!fallback || node->order < fallback->order)
+			fallback = node;
 	}
 	rb_for_each_entry(node, root, rb) {
-		if (node->idx == master_idx) {
-			node->is_master = true;
-			node->is_fallback = false;
-		} else if (node->idx == master_idx + 1) {
-			node->is_master = false;
-			node->is_fallback = true;
-		} else {
-			node->is_master = false;
-			node->is_fallback = false;
-		}
-		sd_debug("etcd node idx %u '%s', status '%s'%s%s",
-			 node->idx, node->node_id,
+		node->is_master = (node == master);
+		node->is_fallback = (node == fallback);
+		sd_debug("etcd node rev %" PRId64 " '%s', status '%s'%s%s",
+			 node->order, node->node_id,
 			 etcd_status_names[node->status],
 			 node->is_master ? " master" : "",
 			 node->is_fallback ? " fallback" : "");
@@ -991,22 +1055,25 @@ static inline int etcd_node_is_master(struct etcd_ctx *ctx,
 			master = tmp;
 		else if (tmp->is_fallback)
 			fallback = tmp;
-		sd_debug("id %u '%s' status %s master %u '%s' fallback %u '%s'",
-			 tmp->idx, tmp->node_id, etcd_status_names[tmp->status],
-			 master ? master->idx : 0,
+		sd_debug("rev %" PRId64 " '%s' status %s master '%s' fallback '%s'",
+			 tmp->order, tmp->node_id,
+			 etcd_status_names[tmp->status],
 			 master ? master->node_id : "<none>",
-			 fallback ? fallback->idx : 0,
 			 fallback ? fallback->node_id : "<none>");
 		num_nodes++;
 	}
 	if (!num_nodes)
 		is_master = true;
 	else if (master) {
-		/* Check if the local node is the master */
-		is_master = !etcd_node_cmp(master, &this_node);
-		/* Delegate requests for the local node to the fallback */
-		if (is_master && !etcd_node_cmp(master, node) && fallback)
+		/*
+		 * The master cannot accept itself if there are other nodes
+		 * (see sd_join_handler()), so requests for the master are
+		 * handled by the fallback.
+		 */
+		if (!etcd_node_cmp(master, node) && fallback)
 			is_master = !etcd_node_cmp(fallback, &this_node);
+		else
+			is_master = !etcd_node_cmp(master, &this_node);
 	}
 	return is_master;
 }
@@ -1957,6 +2024,7 @@ static void etcd_handle_join(struct etcd_ctx *ctx,
 	struct etcd_node joining, *node;
 	int nr_nodes = 0, ret;
 	bool is_master = false;
+	enum etcd_status_type joining_status = STATUS_INVALID;
 
 	memset(&cinfo, 0, sizeof(cinfo));
 	memset(&joining, 0, sizeof(joining));
@@ -1981,8 +2049,11 @@ static void etcd_handle_join(struct etcd_ctx *ctx,
 	sd_mutex_lock(&etcd_node_mutex);
 	rb_for_each_entry(node, &etcd_node_root, rb) {
 		if (!etcd_node_cmp(node, &joining)) {
-			sd_warn("etcd node '%s' already present, status '%s'",
-				node->node_id, etcd_status_names[node->status]);
+			sd_debug("etcd node '%s' registered, status '%s'",
+				 node->node_id,
+				 etcd_status_names[node->status]);
+			if (node->order)
+				joining_status = node->status;
 			continue;
 		}
 		if (rb_insert(&sd_root, &node->node, rb, node_cmp)) {
@@ -1993,11 +2064,26 @@ static void etcd_handle_join(struct etcd_ctx *ctx,
 		nr_nodes++;
 	}
 	sd_mutex_unlock(&etcd_node_mutex);
+
+	/*
+	 * Join requests are re-sent until the node is accepted, so we might
+	 * see several of them for the same node; only a node which is still
+	 * registered and in 'join' state needs to be accepted.
+	 */
+	if (joining_status != STATUS_JOIN) {
+		sd_debug("JOIN %s ignored, status '%s'", joining.node_id,
+			 joining_status == STATUS_INVALID ? "unregistered" :
+			 etcd_status_names[joining_status]);
+		return;
+	}
 	sd_debug("JOIN %s, %d nodes", joining.node_id, nr_nodes);
 
 	if (sd_join_handler(&joining.node, &sd_root, nr_nodes, &cinfo)) {
 		struct json_object *cinfo_obj;
 
+		/* Claim the node, in case another master raced with us */
+		if (etcd_node_accept(ctx, joining.node_id) < 0)
+			return;
 		sd_debug("node '%s' is master now, %d nodes, status %d",
 			 this_node.node_id, nr_nodes, cinfo.status);
 		cinfo_obj = json_object_new_object();
@@ -2635,6 +2721,39 @@ static void etcd_lease_refresh(void *arg)
 	add_timer(arg, this_ctx->ttl * 500);
 }
 
+/*
+ * A join request is evaluated exactly once, by whichever node is the master
+ * at that time.  If that master is dead but its lease hasn't expired yet (eg
+ * after a SIGKILL) nobody will ever accept the request, so re-send it until
+ * we are accepted.  Duplicates are filtered out by etcd_handle_join().
+ */
+static struct json_object *etcd_join_obj;
+static struct timer etcd_join_timer;
+static bool etcd_join_timer_armed;
+
+#define ETCD_JOIN_RETRY_MS (this_ctx->ttl * 250)
+
+static void etcd_join_retry(void *arg)
+{
+	etcd_join_timer_armed = false;
+	if (!etcd_join_obj)
+		return;
+	if (this_node.status != STATUS_JOIN ||
+	    etcd_cinfo.status == SD_STATUS_SHUTDOWN ||
+	    etcd_cinfo.status == SD_STATUS_KILLED) {
+		json_object_put(etcd_join_obj);
+		etcd_join_obj = NULL;
+		return;
+	}
+	sd_info("node '%s' not accepted yet, re-sending join request",
+		this_node.node_id);
+	if (etcd_update_event(this_ctx, EVENT_JOIN, etcd_join_obj) < 0)
+		sd_err("node '%s' failed to re-send 'JOIN' event",
+		       this_node.node_id);
+	etcd_join_timer_armed = true;
+	add_timer(arg, ETCD_JOIN_RETRY_MS);
+}
+
 static int etcd_join(const struct sd_node *myself,
 		     void *opaque, size_t opaque_len)
 {
@@ -2680,8 +2799,20 @@ static int etcd_join(const struct sd_node *myself,
 		       this_node.node_id);
 		etcd_node_delete(&this_node);
 		memset(&this_node.node, 0, sizeof(this_node.node));
+		json_object_put(cinfo_obj);
+		return ret;
 	}
-	json_object_put(cinfo_obj);
+
+	/* Keep the request around for etcd_join_retry() */
+	if (etcd_join_obj)
+		json_object_put(etcd_join_obj);
+	etcd_join_obj = cinfo_obj;
+	if (!etcd_join_timer_armed) {
+		etcd_join_timer.callback = etcd_join_retry;
+		etcd_join_timer.data = &etcd_join_timer;
+		etcd_join_timer_armed = true;
+		add_timer(&etcd_join_timer, ETCD_JOIN_RETRY_MS);
+	}
 	return ret;
 }
 
