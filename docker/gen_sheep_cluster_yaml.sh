@@ -25,7 +25,7 @@ EOF
 for i in $(seq ${NUM_NODES}); do
     node=$(( $i - 1 ))
     port=$(( $node + 7000 ))
-    disc_port=$(( $node + 8000 ))
+    disc_port=$(( $node + 9000 ))
     echo "  sheep${node}:"
     echo "    image: sheepdog"
     echo "    hostname: \${SHEEP${node}_NAME}"
