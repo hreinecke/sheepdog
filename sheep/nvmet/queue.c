@@ -506,6 +506,10 @@ void *epoll_queue_thread(void *arg)
 			eventfd_t val;
 
 			eventfd_read(ep->io_evtfd, &val);
+			if (uatomic_is_true(&ep->terminate)) {
+				ctrl_info(ep, "terminating queue");
+				break;
+			}
 			ret = queue_drain_io_done(ep);
 			if (ep->ctrl && aen_pending(ep->ctrl))
 				ret = queue_submit_aen(ep);
@@ -641,6 +645,10 @@ void *uring_queue_thread(void *arg)
 
 			io_evtfd_sqe = NULL;
 			eventfd_read(ep->io_evtfd, &val);
+			if (uatomic_is_true(&ep->terminate)) {
+				ctrl_info(ep, "terminating queue");
+				break;
+			}
 
 			ret = queue_drain_io_done(ep);
 			if (ep->ctrl && aen_pending(ep->ctrl))
@@ -786,25 +794,49 @@ void destroy_queue(struct nofuse_queue *ep)
 	}
 }
 
-static void disconnect_ctrl(struct nofuse_ctrl *ctrl)
+/*
+ * Ask the thread of a queue of another connection to stop.  Its state may
+ * only be touched from its own thread (its io_uring might be gone already),
+ * so set the flag and wake it up.  Must be called with ctrl->ctrl_mutex
+ * held: disconnect_queue() removes the queue from ctrl->ep[] under it
+ * before the queue and its io_evtfd are freed.
+ */
+static void terminate_queue(struct nofuse_queue *ep)
+{
+	uatomic_set_true(&ep->terminate);
+	if (eventfd_write(ep->io_evtfd, 1) < 0)
+		ctrl_err(ep, "eventfd_write error %d", errno);
+}
+
+/* Disconnect the I/O queues of the controller, keep the admin queue */
+void disconnect_ctrl_io_queues(struct nofuse_ctrl *ctrl)
 {
 	int p;
 
+	pthread_mutex_lock(&ctrl->ctrl_mutex);
 	for (p = NVMF_NUM_QUEUES; p > 1; p--) {
-		if (!ctrl->ep[p - 1])
-			continue;
-		destroy_queue(ctrl->ep[p - 1]);
+		if (ctrl->ep[p - 1])
+			terminate_queue(ctrl->ep[p - 1]);
 	}
+	pthread_mutex_unlock(&ctrl->ctrl_mutex);
 }
 
 /* Disconnect all controllers of a subsystem which is being removed */
 void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys)
 {
 	struct nofuse_ctrl *ctrl;
+	int p;
 
 	sd_mutex_lock(&subsys->cntlid_mutex);
-	list_for_each_entry(ctrl, &subsys->ctrl_list, node)
-		disconnect_ctrl(ctrl);
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
+		/* All queues: the controller goes away with the subsystem */
+		pthread_mutex_lock(&ctrl->ctrl_mutex);
+		for (p = 0; p < NVMF_NUM_QUEUES; p++) {
+			if (ctrl->ep[p])
+				terminate_queue(ctrl->ep[p]);
+		}
+		pthread_mutex_unlock(&ctrl->ctrl_mutex);
+	}
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
 
@@ -828,7 +860,7 @@ void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			if (subsys != ctrl->subsys)
 				continue;
 			if (ctrl->cntlid < cntlid_min)
-				disconnect_ctrl(ctrl);
+				disconnect_ctrl_io_queues(ctrl);
 		}
 	}
 	subsys->cntlid_min = cntlid_min;
@@ -837,43 +869,53 @@ void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			if (subsys != ctrl->subsys)
 				continue;
 			if (ctrl->cntlid > cntlid_max)
-				disconnect_ctrl(ctrl);
+				disconnect_ctrl_io_queues(ctrl);
 		}
 	}
 	subsys->cntlid_max = cntlid_max;
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
 
-static void _raise_aen(struct nofuse_queue *ep, int level)
+/*
+ * Must be called with ctrl->ctrl_mutex held: disconnect_queue() clears
+ * ctrl->ep[] under it, and a controller stays on the ctrl_list of its
+ * subsystem until its last queue is gone, so its admin queue might be
+ * gone already.
+ */
+static void _raise_aen(struct nofuse_ctrl *ctrl, int level)
 {
+	struct nofuse_queue *ep = ctrl->ep[0];
 	const char *aen_type = NULL;
+
+	if (!ep)
+		return;
 
 	switch (level) {
 	case NVME_AER_NOTICE_NS_CHANGED:
-		if (!(ep->ctrl->aen_masked & NVME_AEN_CFG_NS_ATTR)) {
-			ep->ctrl->aen_pending |= NVME_AEN_CFG_NS_ATTR;
+		if (!(ctrl->aen_masked & NVME_AEN_CFG_NS_ATTR)) {
+			ctrl->aen_pending |= NVME_AEN_CFG_NS_ATTR;
 		}
 		aen_type = "ns_changed";
 		break;
 	case NVME_AER_NOTICE_ANA:
-		if (!(ep->ctrl->aen_masked & NVME_AEN_CFG_NS_ATTR)) {
-			ep->ctrl->aen_pending |= NVME_AEN_CFG_ANA_CHANGE;
+		if (!(ctrl->aen_masked & NVME_AEN_CFG_NS_ATTR)) {
+			ctrl->aen_pending |= NVME_AEN_CFG_ANA_CHANGE;
 		}
 		aen_type = "ana";
 		break;
 	case NVME_AER_NOTICE_DISC_CHANGED:
-		if (!(ep->ctrl->aen_masked & NVME_AEN_CFG_DISC_CHANGE)) {
-			ep->ctrl->aen_pending |= NVME_AEN_CFG_DISC_CHANGE;
+		if (!(ctrl->aen_masked & NVME_AEN_CFG_DISC_CHANGE)) {
+			ctrl->aen_pending |= NVME_AEN_CFG_DISC_CHANGE;
 		}
 		aen_type = "discovery changed";
 		break;
 	default:
 		return;
 	}
-	if (aen_pending(ep->ctrl)) {
+	if (aen_pending(ctrl)) {
 		sd_debug("subsys %s ctrl %d type %s pending %#x masked %#x",
-			 ep->ctrl->subsys->nqn, ep->ctrl->cntlid,
-			 aen_type, ep->ctrl->aen_pending, ep->ctrl->aen_masked);
+			 ctrl->subsys->nqn, ctrl->cntlid,
+			 aen_type, ctrl->aen_pending, ctrl->aen_masked);
 		/*
 		 * ep belongs to a different connection than the one
 		 * running this thread; its state (send_pdu, fd, ...)
@@ -890,7 +932,6 @@ void raise_aen(const char *subsysnqn, uint16_t cntlid, int level)
 	struct nofuse_subsystem *subsys =
 		lookup_subsystem_by_nqn(subsysnqn);
 	struct nofuse_ctrl *ctrl;
-	struct nofuse_queue *ep = NULL;
 
 	if (!subsys)
 		return;
@@ -900,14 +941,13 @@ void raise_aen(const char *subsysnqn, uint16_t cntlid, int level)
 			continue;
 		if (ctrl->cntlid != cntlid)
 			continue;
-		ep = ctrl->ep[0];
+		pthread_mutex_lock(&ctrl->ctrl_mutex);
+		_raise_aen(ctrl, level);
+		pthread_mutex_unlock(&ctrl->ctrl_mutex);
 		break;
 	}
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 	put_subsystem(subsys);
-	if (!ep)
-		return;
-	_raise_aen(ep, level);
 }
 
 void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid)
@@ -919,8 +959,7 @@ void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid)
 		int i = 0;
 
 		pthread_mutex_lock(&ctrl->ctrl_mutex);
-		while (ctrl->ns_changed_log[i] != 0 &&
-			i < 1024)
+		while (i < 1024 && ctrl->ns_changed_log[i] != 0)
 			i++;
 		if (i < 1024) {
 			ctrl->ns_changed_log[i] = nsid;
@@ -930,8 +969,8 @@ void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid)
 			memset(ctrl->ns_changed_log, 0xff,
 			       sizeof(uint32_t));
 		}
+		_raise_aen(ctrl, NVME_AER_NOTICE_NS_CHANGED);
 		pthread_mutex_unlock(&ctrl->ctrl_mutex);
-		_raise_aen(ctrl->ep[0], NVME_AER_NOTICE_NS_CHANGED);
 	}
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
@@ -942,7 +981,9 @@ void raise_ana_changed_aen(struct nofuse_subsystem *subsys)
 
 	sd_mutex_lock(&subsys->cntlid_mutex);
 	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
-		_raise_aen(ctrl->ep[0], NVME_AER_NOTICE_ANA);
+		pthread_mutex_lock(&ctrl->ctrl_mutex);
+		_raise_aen(ctrl, NVME_AER_NOTICE_ANA);
+		pthread_mutex_unlock(&ctrl->ctrl_mutex);
 	}
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }

@@ -30,13 +30,7 @@ static int handle_property_set(struct nofuse_queue *ep, struct ep_qe *qe,
 		ep->ctrl->cc = le64toh(cmd->prop_set.value);
 		if (ep->ctrl->cc & NVME_CC_SHN_MASK) {
 			/* Initiate controller shutdown */
-			int p;
-
-			for (p = NVMF_NUM_QUEUES; p > 1; p--) {
-				if (!ep->ctrl->ep[p - 1])
-					continue;
-				destroy_queue(ep->ctrl->ep[p - 1]);
-			}
+			disconnect_ctrl_io_queues(ep->ctrl);
 			ep->ctrl->csts = NVME_CSTS_SHST_CMPLT;
 		} else {
 			if (ep->ctrl->cc & NVME_CC_ENABLE) {
@@ -44,13 +38,7 @@ static int handle_property_set(struct nofuse_queue *ep, struct ep_qe *qe,
 				ep->ctrl->csts = NVME_CSTS_RDY;
 			} else {
 				/* Initiate a controller reset */
-				int p;
-
-				for (p = NVMF_NUM_QUEUES; p > 1; p--) {
-					if (!ep->ctrl->ep[p - 1])
-						continue;
-					destroy_queue(ep->ctrl->ep[p - 1]);
-				}
+				disconnect_ctrl_io_queues(ep->ctrl);
 				ep->ctrl->csts = NVME_CSTS_SHST_CMPLT;
 			}
 		}

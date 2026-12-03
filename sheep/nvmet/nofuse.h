@@ -162,6 +162,11 @@ struct nofuse_queue_auth {
 struct nofuse_queue {
 	struct list_node node;
 	pthread_t pthread;
+	/*
+	 * Set by terminate_queue() from other threads: the queue's own
+	 * thread leaves its loop when io_evtfd wakes it up.
+	 */
+	uatomic_bool terminate;
 	unsigned int trtype;
 #ifdef HAVE_IO_URING
 	struct io_uring uring;
@@ -441,6 +446,7 @@ void *epoll_queue_thread(void *arg);
 void *uring_queue_thread(void *arg);
 #endif
 void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys);
+void disconnect_ctrl_io_queues(struct nofuse_ctrl *ctrl);
 void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			   uint16_t cntlid_min, uint16_t cntlid_max);
 
