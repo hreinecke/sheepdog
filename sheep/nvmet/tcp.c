@@ -499,14 +499,12 @@ static int tcp_wait_for_connection(struct nofuse_port *port, void **id)
 
 	sockfd = xzalloc(sizeof(int));
 	while (port->transport.tcp.listenfd > 0) {
-		fd_set rfd;
-		struct timeval tmo;
+		struct pollfd pfd = {
+			.fd = port->transport.tcp.listenfd,
+			.events = POLLIN,
+		};
 
-		FD_ZERO(&rfd);
-		FD_SET(port->transport.tcp.listenfd, &rfd);
-		tmo.tv_sec = (KATO_INTERVAL / 1000);
-		tmo.tv_usec = (KATO_INTERVAL % 1000) * 1000;
-		ret = select(port->transport.tcp.listenfd + 1, &rfd, NULL, NULL, &tmo);
+		ret = poll(&pfd, 1, KATO_INTERVAL);
 		if (ret < 0) {
 			port_err(port, "select error %d", errno);
 			ret = -errno;

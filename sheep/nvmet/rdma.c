@@ -23,7 +23,7 @@
 
 #define BACKLOG			16
 #define RESOLVE_TIMEOUT		5000
-#define EVENT_TIMEOUT		200
+#define EVENT_TIMEOUT		10
 #define ABSURD_MAX_WRS		8192
 
 struct rdma_pep {
@@ -490,18 +490,15 @@ static int rdma_accept_connection(struct nofuse_queue *ep)
 static int rdma_wait_for_event(struct rdma_event_channel *ec,
 			       struct rdma_cm_event **event)
 {
-	struct timeval tv;
-	fd_set fds, rfds;
 	int ret = 0;
 
-	FD_ZERO(&fds);
-	FD_SET(ec->fd, &fds);
-	tv.tv_sec = 0;
-
 	while (!ret) {
-		tv.tv_usec = EVENT_TIMEOUT;
-		rfds = fds;
-		ret = select(FD_SETSIZE, &rfds, NULL, NULL, &tv);
+		struct pollfd pfd = {
+			.fd = ec->fd,
+			.events = POLLIN,
+		};
+
+		ret = poll(&pfd, 1, EVENT_TIMEOUT);
 		if (ret < 0)
 			return ret;
 		if (uatomic_read(&stopped) > 1)
