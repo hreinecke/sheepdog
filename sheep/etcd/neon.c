@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: DUAL GPL-2.0/BSD */
 /*
- * etcd_socket.c
- * socket interface for etcd v3 REST API implementation
+ * neon.c
+ * neon library interface for etcd v3 REST API implementation
  *
  * Copyright (c) 2025 Hannes Reinecke, SUSE
  */
@@ -24,8 +24,6 @@
 #include "util.h"
 #include "net.h"
 #include "logger.h"
-
-static bool http_debug = false;
 
 static int ne_status_to_errno(int ne_status)
 {
@@ -107,11 +105,9 @@ static int parse_json(struct etcd_parse_data *data,
 	json_object *obj;
 	size_t parsed;
 
-	if (!len) {
-		if (http_debug)
-			sd_debug("no data to parse");
+	if (!len)
 		return 0;
-	}
+
 	obj = json_tokener_parse_ex(data->tokener,
 				    body, len);
 	jerr = json_tokener_get_error(data->tokener);
@@ -125,8 +121,6 @@ static int parse_json(struct etcd_parse_data *data,
 	} else {
 		parsed = json_tokener_get_parse_end(data->tokener);
 		data->len += parsed;
-		if (http_debug)
-			sd_debug("http data (%ld bytes parsed)", data->len);
 	}
 	if (data->parse_cb)
 		data->parse_cb(obj, data->parse_arg);
@@ -164,8 +158,6 @@ static int recv_http(ne_request *ne_req, struct etcd_parse_data *data)
 			break;
 		}
 		result_size = ret;
-		if (http_debug)
-			sd_debug("%ld bytes read", result_size);
 
 		ret = parse_json(data, result, result_size);
 		if (ret > 0)
@@ -173,8 +165,6 @@ static int recv_http(ne_request *ne_req, struct etcd_parse_data *data)
 		if (!data->persistent)
 			break;
 		memset(result, 0, alloc_size);
-		if (http_debug)
-			sd_debug("restarting, %d bytes parsed", ret);
 	}
 	free(result);
 	return ret;
@@ -195,8 +185,6 @@ int etcd_kv_exec(struct etcd_conn_ctx *conn, const char *uri,
 	post = strdup(json_object_to_json_string(post_obj));
 	postlen = strlen(post);
 
-	if (http_debug)
-		sd_debug("%s", post);
 retry:
 	ne_req = format_hdr(conn, uri);
 	if (!ne_req)

@@ -79,7 +79,7 @@ if BUILD_SHEPHERD
 sheep_SOURCES		+= cluster/shepherd.c
 endif
 if BUILD_ETCD
-sheep_SOURCES		+= cluster/etcd.c etcd/client.c etcd/socket.c
+sheep_SOURCES		+= cluster/etcd.c etcd/client.c etcd/neon.c
 endif
 
 if BUILD_TRACE
