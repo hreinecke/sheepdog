@@ -910,14 +910,20 @@ static int tcp_get_qe(struct nofuse_queue *ep, struct nvme_command *cmd,
 	ccid = cmd->common.command_id;
 	qe = tcp_acquire_tag(ep, ep->transport.tcp.recv_pdu, ccid, 0, len);
 	if (!qe) {
-		struct nvme_completion resp = {
-			.status = NVME_SC_NS_NOT_READY,
-			.command_id = ccid,
-		};
+		union nvme_tcp_pdu *pdu = ep->transport.tcp.recv_pdu;
 
-		ctrl_err(ep, "ccid %#x queue busy", ccid);
+		/*
+		 * The host exceeded the queue size.  That is a protocol
+		 * error; and the in-capsule data of the command is still
+		 * in the stream, with no buffer to read it into.  Drop
+		 * the connection.
+		 */
+		ctrl_err(ep, "ccid %#x queue full, dropping connection", ccid);
 		*_qe = NULL;
-		return tcp_send_rsp(ep, NULL, &resp);
+		return tcp_send_c2h_term(ep, NVME_TCP_FES_PDU_SEQ_ERR,
+				offsetof(struct nvme_tcp_cmd_pdu,
+					 cmd.common.command_id),
+				0, false, pdu, pdu->common.hlen);
 	}
 	memset(&qe->resp, 0, sizeof(qe->resp));
 	*_qe = qe;
