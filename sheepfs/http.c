@@ -70,11 +70,11 @@ size_t http_address_get_size(const char *path)
 	return 0;
 }
 
-static uint64_t curl_get_object_size(const char *url)
+static size_t curl_get_object_size(const char *url)
 {
 	CURL *curl;
 	CURLcode res;
-	double content_length = 0;
+	curl_off_t content_length = 0;
 
 	curl = curl_easy_init();
 	if (!curl) {
@@ -82,13 +82,14 @@ static uint64_t curl_get_object_size(const char *url)
 		goto out;
 	}
 
-	curl_easy_setopt(curl, CURLOPT_FAILONERROR, true);
-	curl_easy_setopt(curl, CURLOPT_NOBODY, true);
+	curl_easy_setopt(curl, CURLOPT_FAILONERROR, (long)true);
+	curl_easy_setopt(curl, CURLOPT_NOBODY, (long)true);
 	curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "HEAD");
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	res = curl_easy_perform(curl);
 	if (res == CURLE_OK) {
-		res = curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD,
+		res = curl_easy_getinfo(curl,
+					CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,
 					&content_length);
 		if (res != CURLE_OK) {
 			sheepfs_pr("Failed to get size of object %s",
@@ -98,7 +99,7 @@ static uint64_t curl_get_object_size(const char *url)
 	}
 out:
 	curl_easy_cleanup(curl);
-	return (uint64_t)content_length;
+	return (size_t)content_length;
 }
 
 struct buffer_s {
@@ -125,7 +126,7 @@ static size_t curl_read_object(const char *url, char *buf, size_t size,
 	CURL *curl;
 	CURLcode res;
 	char header[PATH_MAX];
-	double content_length;
+	curl_off_t content_length;
 	struct buffer_s buffer = { 0 };
 	struct curl_slist *headers = NULL;
 
@@ -138,7 +139,7 @@ static size_t curl_read_object(const char *url, char *buf, size_t size,
 	snprintf(header, sizeof(header), "Range: bytes=%"PRIu64"-%"PRIu64,
 		 offset, offset + size - 1);
 	headers = curl_slist_append(headers, header);
-	curl_easy_setopt(curl, CURLOPT_FAILONERROR, true);
+	curl_easy_setopt(curl, CURLOPT_FAILONERROR, (long)true);
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "GET");
@@ -148,7 +149,8 @@ static size_t curl_read_object(const char *url, char *buf, size_t size,
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
 	res = curl_easy_perform(curl);
 	if (res == CURLE_OK) {
-		res = curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD,
+		res = curl_easy_getinfo(curl,
+					CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,
 					&content_length);
 		if (res != CURLE_OK) {
 			sheepfs_pr("Failed to getinfo res: %s",
@@ -189,8 +191,8 @@ static bool curl_object_exists(const char *url)
 		goto out;
 	}
 
-	curl_easy_setopt(curl, CURLOPT_FAILONERROR, true);
-	curl_easy_setopt(curl, CURLOPT_NOBODY, true);
+	curl_easy_setopt(curl, CURLOPT_FAILONERROR, (long)true);
+	curl_easy_setopt(curl, CURLOPT_NOBODY, (long)true);
 	curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "HEAD");
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	res = curl_easy_perform(curl);
@@ -211,7 +213,7 @@ struct object_cache {
 	unsigned char *buffer;
 };
 
-static int generate_url(const char *buff, int size, char *url, int url_len)
+static int generate_url(const char *buff, int size, char **url)
 {
 	char address[PATH_MAX], *ch;
 	int len, ret = 0;
@@ -219,6 +221,7 @@ static int generate_url(const char *buff, int size, char *url, int url_len)
 	len = shadow_file_read(PATH_HTTP_ADDRESS, address, sizeof(address), 0);
 	if (len <= 0) {
 		sheepfs_pr("Can't get address of http");
+		*url = NULL;
 		ret = -EINVAL;
 		goto out;
 	}
@@ -228,7 +231,7 @@ static int generate_url(const char *buff, int size, char *url, int url_len)
 	if (ch != NULL)
 		*ch = '\0';
 
-	snprintf(url, url_len, "http://%s/v1%.*s", address, size, buff);
+	ret = asprintf(url, "http://%s/v1%.*s", address, size, buff);
 out:
 	return ret;
 }
@@ -300,7 +303,7 @@ static void swap_cache(struct cache_handle *ch)
 static void *fetch_thread_run(void *arg)
 {
 	struct cache_handle *ch = (struct cache_handle *)arg;
-	char url[PATH_MAX];
+	char *url;
 	char *pos = strstr(ch->path, PATH_HTTP) + strlen(PATH_HTTP);
 	int ret;
 
@@ -310,14 +313,15 @@ static void *fetch_thread_run(void *arg)
 			break;
 		/* update cache */
 		ret = generate_url(pos, strlen(ch->path) - strlen(PATH_HTTP),
-				   url, PATH_MAX);
-		if (ret)
+				   &url);
+		if (ret < 0)
 			sheepfs_pr("failed to generate url for %s", ch->path);
 		else {
 			ret = curl_read_object(url, ch->prepare->mem,
 					       CACHE_SIZE, ch->fetch_offset);
 			ch->prepare->offset = ch->fetch_offset;
 			ch->prepare->size = ret;
+			free(url);
 		}
 		sem_post(&ch->ready_sem);
 	}
@@ -530,11 +534,11 @@ out:
 int http_object_write(const char *path, const char *buf, size_t size,
 		      off_t ignore)
 {
-	char entry[PATH_MAX], url[PATH_MAX];
+	char entry[PATH_MAX], *url;
 	int ret;
 
 	/* don't need '\n' at the end of 'buf' */
-	ret = generate_url(buf, size - 1, url, PATH_MAX);
+	ret = generate_url(buf, size - 1, &url);
 	if (ret)
 		goto out;
 
@@ -544,6 +548,7 @@ int http_object_write(const char *path, const char *buf, size_t size,
 		if (ret >= 0)
 			ret = size;
 	}
+	free(url);
 out:
 	return ret;
 }
