@@ -382,6 +382,12 @@ struct recovery_throttling {
 #define SD_VDI_FLAG_MEMBER 0x00000002 /* VDI holds a member record */
 #define SD_VDI_FLAG_DENY 0x00000004 /* ACL denies every host */
 
+/*
+ * The VDIs of an ACL are the namespaces of an NVMe subsystem, the slot in
+ * the data_vdi_id[] of the ACL is the NSID minus one, up to this NSID.
+ */
+#define SD_MAX_NSID 256
+
 #define SD_INODE_META_INDEX (OLD_MAX_CHILDREN - 8)
 
 struct sd_inode_header {

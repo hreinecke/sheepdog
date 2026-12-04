@@ -71,7 +71,7 @@ extern struct list_head port_linked_list;
 #define MAX_NQN_SIZE		256
 #define MAX_ALIAS_SIZE		64
 
-#define MAX_NSID		256
+#define MAX_NSID		SD_MAX_NSID
 #define MAX_ANAGRPID		64
 
 #define PAGE_SIZE		4096
@@ -247,8 +247,6 @@ struct nofuse_subsystem {
 	char nqn[MAX_NQN_SIZE];
 	uint32_t id;
 	enum nvme_subsys_type type;
-	unsigned int mnan;
-	unsigned int nn;
 	unsigned int qid_max;
 	DECLARE_BITMAP(cntlid_map, 0xffff);
 	struct sd_mutex cntlid_mutex;

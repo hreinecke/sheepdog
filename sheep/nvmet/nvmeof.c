@@ -326,14 +326,14 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 	id.oncs = htole16(NVME_CTRL_ONCS_DSM);
 	id.acl = 3;
 	id.aerl = NVME_NR_AEN_COMMANDS - 1;
-	if (!ep->ctrl->subsys->nn)
-		id.nn = htole32(0xffffff);
-	else
-		id.nn = htole32(ep->ctrl->subsys->nn);
-	if (!ep->ctrl->subsys->mnan)
-		id.mnan = htole32(MAX_NSID);
-	else
-		id.mnan = htole32(ep->ctrl->subsys->mnan);
+	/*
+	 * NN is the highest valid NSID, not the number of namespaces, and
+	 * hosts size their ANA log buffer for MNAN namespaces when they set
+	 * up the controller, so neither may change with the namespaces;
+	 * register_namespace() refuses NSIDs above MAX_NSID.
+	 */
+	id.nn = htole32(MAX_NSID);
+	id.mnan = htole32(MAX_NSID);
 	id.sqes = (0x6 << 4) | 0x6;
 	id.cqes = (0x4 << 4) | 0x4;
 	oui = htole32(NOFUSE_OUI);
@@ -775,7 +775,7 @@ static int format_ana_log(struct nofuse_queue *ep,
 
 	log_len = sizeof(*log_hdr) +
 		MAX_ANAGRPID * sizeof(struct nvme_ana_group_desc) +
-		ep->ctrl->subsys->mnan * sizeof(uint32_t);
+		MAX_NSID * sizeof(uint32_t);
 	log_buf = malloc(log_len);
 	if (!log_buf) {
 		ctrl_err(ep, "error allocating ana log");

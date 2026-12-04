@@ -816,8 +816,9 @@ static int acl_add_vdi(int argc, char **argv)
 		for (idx = 0; idx < inode->header.max_data_id_nr; idx++)
 			if (!acl_slot_in_use(inode, acl_vid, idx))
 				break;
-		if (idx >= SD_INODE_DATA_INDEX) {
-			sd_err("ACL %"PRIx32" is full", acl_vid);
+		if (idx >= SD_MAX_NSID) {
+			sd_err("ACL %"PRIx32" is full, all %d NSIDs are in use",
+			       acl_vid, SD_MAX_NSID);
 			ret = EXIT_FAILURE;
 			goto out;
 		}
@@ -1211,9 +1212,9 @@ static int acl_parser(int ch, const char *opt)
 		char *end;
 		unsigned long nsid = strtoul(opt, &end, 0);
 
-		if (*end || !nsid || nsid > SD_INODE_DATA_INDEX) {
-			sd_err("Invalid NSID '%s', must be 1 to %lu", opt,
-			       (unsigned long)SD_INODE_DATA_INDEX);
+		if (*end || !nsid || nsid > SD_MAX_NSID) {
+			sd_err("Invalid NSID '%s', must be 1 to %d", opt,
+			       SD_MAX_NSID);
 			exit(EXIT_USAGE);
 		}
 		acl_cmd_data.nsid = nsid;

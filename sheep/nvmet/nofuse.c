@@ -344,16 +344,8 @@ static int register_vdi(struct nofuse_namespace *ns, bool unregister)
 		       unregister ? "un" : "",
 		       ns->vid, sd_strerror(ret));
 		ret = -ECOMM;
-	} else {
-		if (unregister) {
-			ns->subsys->mnan--;
-			ns->subsys->nn--;
-		} else {
-			ns->subsys->mnan++;
-			ns->subsys->nn++;
-		}
+	} else
 		ret = 0;
-	}
 	free(buf);
 	return ret;
 }
@@ -528,6 +520,12 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 		       vid, inode->header.name, subsys->id);
 		free(inode);
 		return -ENOENT;
+	}
+	if (nsid > MAX_NSID) {
+		sd_err("VDI %"PRIx32" ('%s') has NSID %u, the maximum is %u",
+		       vid, inode->header.name, nsid, MAX_NSID);
+		free(inode);
+		return -ERANGE;
 	}
 
 	oid = vid_to_vdi_oid(vid);
