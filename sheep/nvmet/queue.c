@@ -840,21 +840,27 @@ void disconnect_ctrl_io_queues(struct nofuse_ctrl *ctrl)
 }
 
 /* Disconnect all controllers of a subsystem which is being removed */
+/* Disconnect all queues of the controller; it goes away with the last one */
+void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl)
+{
+	int p;
+
+	pthread_mutex_lock(&ctrl->ctrl_mutex);
+	for (p = 0; p < NVMF_NUM_QUEUES; p++) {
+		if (ctrl->ep[p])
+			terminate_queue(ctrl->ep[p]);
+	}
+	pthread_mutex_unlock(&ctrl->ctrl_mutex);
+}
+
 void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys)
 {
 	struct nofuse_ctrl *ctrl;
-	int p;
 
 	sd_mutex_lock(&subsys->cntlid_mutex);
-	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
-		/* All queues: the controller goes away with the subsystem */
-		pthread_mutex_lock(&ctrl->ctrl_mutex);
-		for (p = 0; p < NVMF_NUM_QUEUES; p++) {
-			if (ctrl->ep[p])
-				terminate_queue(ctrl->ep[p]);
-		}
-		pthread_mutex_unlock(&ctrl->ctrl_mutex);
-	}
+	/* The controllers go away with the subsystem */
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node)
+		disconnect_ctrl_queues(ctrl);
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
 

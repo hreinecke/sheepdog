@@ -671,10 +671,15 @@ static inline bool is_data_vid_update(const struct sd_req *hdr)
 			data_vid_offset(SD_INODE_DATA_INDEX);
 }
 
+/*
+ * A write to the ACL members in metadata[] or to vdi_flags, which holds
+ * SD_VDI_FLAG_DENY; vdi_flags directly precedes metadata[].
+ */
 static inline bool is_metadata_vid_update(const struct sd_req *hdr)
 {
 	return is_vdi_obj(hdr->obj.oid) &&
-		metadata_vid_offset(0) <= hdr->obj.offset &&
+		offsetof(struct sd_inode_header, vdi_flags) <=
+			hdr->obj.offset &&
 		hdr->obj.offset + hdr->data_length <=
 		metadata_vid_offset(SD_INODE_META_INDEX * 4);
 }

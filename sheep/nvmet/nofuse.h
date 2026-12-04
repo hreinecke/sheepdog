@@ -462,6 +462,7 @@ void *epoll_queue_thread(void *arg);
 void *uring_queue_thread(void *arg);
 #endif
 void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys);
+void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl);
 void disconnect_ctrl_io_queues(struct nofuse_ctrl *ctrl);
 void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			   uint16_t cntlid_min, uint16_t cntlid_max);

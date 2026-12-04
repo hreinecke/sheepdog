@@ -661,27 +661,37 @@ int identify_active_ns(struct nofuse_subsystem *subsys, uint32_t start_nsid,
 	return id_len;
 }
 
-static int __check_allowed_hosts(struct nofuse_subsystem *subsys,
-				 const char *hostnqn, bool *found)
+/*
+ * Count the hosts in the ACL metadata 'inode', and set *found if
+ * 'hostnqn' is one of them.  Count all hosts, not only 'hostnqn': no
+ * hosts means any host is allowed.  An ACL with SD_VDI_FLAG_DENY set
+ * allows no host at all, so it counts as one host which nobody is.
+ */
+static int count_allowed_hosts(const struct sd_inode_header *inode,
+			       const char *hostnqn, bool *found)
 {
 	int num_allowed_hosts = 0;
 
-	if (subsys->inode) {
-		for (int i = 0; i < sizeof(subsys->inode->metadata);
-		     i += SD_MAX_VDI_LEN) {
-			char *h = (char *)&subsys->inode->metadata[i];
-			if (!strlen(h))
-				continue;
-			if (hostnqn) {
-				if (strcmp(hostnqn, h))
-					continue;
-				if (found)
-					*found = true;
-			}
-			num_allowed_hosts++;
-		}
+	if (!inode)
+		return 0;
+	if (acl_denies_all(inode))
+		return 1;
+	for (int i = 0; i < sizeof(inode->metadata); i += SD_MAX_VDI_LEN) {
+		const char *h = (const char *)&inode->metadata[i];
+
+		if (!strlen(h))
+			continue;
+		if (hostnqn && !strcmp(hostnqn, h) && found)
+			*found = true;
+		num_allowed_hosts++;
 	}
 	return num_allowed_hosts;
+}
+
+static int __check_allowed_hosts(struct nofuse_subsystem *subsys,
+				 const char *hostnqn, bool *found)
+{
+	return count_allowed_hosts(subsys->inode, hostnqn, found);
 }
 
 int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
@@ -1073,11 +1083,42 @@ static void process_node_event(struct nofuse_event *ev)
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 }
 
+/*
+ * Disconnect the controllers of the hosts the ACL of the subsystem
+ * doesn't allow, like check_allowed_hosts() refuses new connections.
+ * An ACL without hosts allows any host, but a host just removed from the
+ * ACL, which was 'old', is disconnected nevertheless; an ACL with
+ * SD_VDI_FLAG_DENY set disconnects every host.  The I/O of these
+ * controllers fails with a transport error, so the hosts retry it once
+ * they may connect again.
+ */
+static void disconnect_disallowed_ctrls(struct nofuse_subsystem *subsys,
+					const struct sd_inode_header *old)
+{
+	struct nofuse_ctrl *ctrl;
+
+	sd_mutex_lock(&subsys->cntlid_mutex);
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
+		bool allowed = false, removed = false;
+		int n;
+
+		n = nofuse_check_allowed_hosts(subsys, ctrl->hostnqn, &allowed);
+		count_allowed_hosts(old, ctrl->hostnqn, &removed);
+		if (allowed || (!n && !removed))
+			continue;
+		sd_info("host '%s' no longer allowed for subsys '%s', "
+			"disconnecting ctrl %u", ctrl->hostnqn,
+			subsys->nqn, ctrl->cntlid);
+		disconnect_ctrl_queues(ctrl);
+	}
+	sd_mutex_unlock(&subsys->cntlid_mutex);
+}
+
 static void process_member_event(struct nofuse_event *ev)
 {
 	struct nofuse_subsystem *subsys =
 		lookup_subsystem_by_id(ev->new_acl);
-	struct sd_inode_header *inode;
+	struct sd_inode_header *inode, *old = NULL;
 	int ret;
 
 	if (!subsys)
@@ -1089,12 +1130,15 @@ static void process_member_event(struct nofuse_event *ev)
 	if (ret != SD_RES_SUCCESS) {
 		sd_warn("Failed to read ACL %"PRIx32" metadata", subsys->id);
 	} else {
-		free(subsys->inode);
+		old = subsys->inode;
 		subsys->inode = inode;
 		inode = NULL;
 	}
 	sd_mutex_unlock(&subsys->inode_lock);
 	free(inode);
+	if (ret == SD_RES_SUCCESS)
+		disconnect_disallowed_ctrls(subsys, old);
+	free(old);
 	put_subsystem(subsys);
 }
 

@@ -546,6 +546,8 @@ static void print_acl_list(uint32_t vid, const char *name, const char *tag,
 			JSON_ADD_STRING(vdi_obj, "tag",
 					i->header.tag);
 		if (is_acl) {
+			JSON_ADD_BOOL(vdi_obj, "deny",
+				      acl_denies_all(&i->header));
 			json_object_object_add(vdi_obj, "vdi", acl_vdi_obj);
 			json_object_object_add(vdi_obj, "member",
 					       acl_member_obj);
@@ -1039,6 +1041,54 @@ static int acl_remove(int argc, char **argv)
 	return do_generic_subcommand(acl_remove_cmd, argc, argv);
 }
 
+/*
+ * Set or clear SD_VDI_FLAG_DENY: an ACL with the flag set allows no host,
+ * even if its member list is empty, and the NVMe target disconnects the
+ * controllers of every host.  Set it before removing the last member to
+ * tear down a subsystem without a window in which any host may connect.
+ */
+static int acl_set_deny(const char *aclname, bool deny)
+{
+	struct sd_inode *inode;
+	uint32_t acl_vid, flags;
+	int ret;
+
+	inode = xzalloc(SD_INODE_HEADER_SIZE);
+	ret = read_acl_inode(aclname, &acl_vid, inode, SD_INODE_HEADER_SIZE);
+	if (ret != SD_RES_SUCCESS) {
+		free(inode);
+		return ret == SD_RES_NO_VDI ? EXIT_MISSING : EXIT_FAILURE;
+	}
+	flags = inode->header.vdi_flags;
+	free(inode);
+	if (deny)
+		flags |= SD_VDI_FLAG_DENY;
+	else
+		flags &= ~SD_VDI_FLAG_DENY;
+
+	ret = dog_write_object(vid_to_vdi_oid(acl_vid), 0, &flags,
+			       sizeof(flags),
+			       offsetof(struct sd_inode_header, vdi_flags),
+			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT,
+			       SD_MAX_COPIES, 0, false);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("failed to update ACL inode %"PRIx64": %s",
+		       vid_to_vdi_oid(acl_vid), sd_strerror(ret));
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+static int acl_deny(int argc, char **argv)
+{
+	return acl_set_deny(argv[optind++], true);
+}
+
+static int acl_allow(int argc, char **argv)
+{
+	return acl_set_deny(argv[optind++], false);
+}
+
 static struct subcommand acl_cmd[] = {
 	{"create", "<aclname>", "fajphrvT", "create an acl",
 	 NULL, CMD_NEED_NODELIST|CMD_NEED_ROOT|CMD_NEED_ARG,
@@ -1059,6 +1109,11 @@ static struct subcommand acl_cmd[] = {
 	{"remove", "<aclname> <vdiname>", "fajprvhT",
 	 "remove an entry from ACL", acl_remove_cmd, CMD_NEED_ARG,
 	 acl_remove, acl_options},
+	{"deny", "<aclname>", "aphT", "deny every host access to the ACL",
+	 NULL, CMD_NEED_ARG, acl_deny, acl_options},
+	{"allow", "<aclname>", "aphT",
+	 "allow the ACL members (any host if none) access again",
+	 NULL, CMD_NEED_ARG, acl_allow, acl_options},
 	{NULL,},
 };
 
