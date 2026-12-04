@@ -39,11 +39,14 @@ static const char bind_help[] =
 "This tries to teach sheep listen to all the NICs available. It can be useful\n"
 "when you want sheep to response dog without specified address and port.\n";
 
+#ifdef HAVE_RDMA
 static const char rdma_help[] =
 "Example:\n\t$ sheep -I ...\n"
 "This makes sheep also accept IO requests over RDMA, on the same address\n"
 "and port as the TCP listener. Peers use RDMA to transfer data to this node.\n";
+#endif
 
+#ifdef HAVE_NVMET
 static const char nvme_help[] =
 "Available arguments:\n"
 "\ttransport=: transport type (tcp or rdma)\n"
@@ -52,6 +55,7 @@ static const char nvme_help[] =
 "\ttsas=: transport mode (tcp: tls; rdma: roce, rocev2, iwarp, ib)\n"
 "Example:\n\t$ sheep -i transport=tcp,traddr=192.168.1.1,trsvcid=4420 ...\n"
 "This makes sheep export its VDIs as NVMe namespaces on the given port.\n";
+#endif
 
 static const char journal_help[] =
 "Available arguments:\n"
@@ -153,8 +157,10 @@ static struct sd_option sheep_options[] = {
 	{'i', "nvme", true, "export VDIs via NVMe on the given port "
 	 "(default: disabled)", nvme_help},
 #endif
+#ifdef HAVE_RDMA
 	{'I', "rdma", false, "also accept IO requests over RDMA "
 	 "(default: disabled)", rdma_help},
+#endif
 	{'j', "journal", true, "use journal file to log all the write "
 	 "operations. (default: disabled)", journal_help},
 	{'l', "log", true,
@@ -491,9 +497,7 @@ static int nvme_port_to_nid(struct node_id *nid, const char *transport,
 	}
 	return 0;
 }
-#endif
 
-#ifdef HAVE_NVMET
 static const char *transport, *tsas, *traddr;
 static unsigned int trsvcid;
 
@@ -933,7 +937,9 @@ int main(int argc, char **argv, char **envp)
 		*argp = NULL, *base_dir = NULL, *log_options = NULL;
 	const char *cdrv_options = NULL, *opt = NULL;
 	bool explicit_addr = false;
+#ifdef HAVE_RDMA
 	bool use_rdma = false;
+#endif
 	bool daemonize = true;
 	int32_t nr_vnodes = -1;
 	int64_t zone = -1;
@@ -941,8 +947,6 @@ int main(int argc, char **argv, char **envp)
 	struct option *long_options;
 #ifdef HAVE_HTTP
 	const char *http_options = NULL;
-#endif
-#ifdef HAVE_NVMET
 #endif
 	static struct logger_user_info sheep_info;
 	struct stat logdir_st;
@@ -1009,6 +1013,9 @@ int main(int argc, char **argv, char **envp)
 		}
 		uatomic_set_true(&sys->use_journal);
 	}
+#ifdef HAVE_HTTP
+	http_options = getenv("SHEEP_HTTP");
+#endif
 #ifdef HAVE_NVMET
 	transport = getenv("SHEEP_TRANSPORT");
 	if (transport) {
@@ -1149,15 +1156,12 @@ int main(int argc, char **argv, char **envp)
 			}
 			break;
 #endif
-		case 'I':
 #ifdef HAVE_RDMA
+		case 'I':
 			use_rdma = true;
 			sys->this_node.nid.type = IO_TRANSPORT_TYPE_RDMA;
-#else
-			sd_err("RDMA support not compiled in");
-			exit(1);
-#endif
 			break;
+#endif
 		case 'j':
 			uatomic_set_true(&sys->use_journal);
 			if (option_parse(optarg, ",", journal_parsers) < 0)
