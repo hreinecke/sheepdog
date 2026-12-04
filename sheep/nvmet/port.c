@@ -21,76 +21,70 @@ static struct sd_mutex disc_port_list_mutex = SD_MUTEX_INITIALIZER;
 
 static void *run_port(void *arg);
 
-struct nofuse_disc_port *lookup_disc_port(unsigned int portid)
+static struct nofuse_disc_port *_disc_port_lookup(
+		const struct nofuse_disc_port *port)
 {
-	struct nofuse_disc_port *disc_port = NULL, *d;
+	struct nofuse_disc_port *d;
+
+	list_for_each_entry(d, &disc_port_list, node) {
+		if (d->trtype == port->trtype &&
+		    d->adrfam == port->adrfam &&
+		    !strcmp(d->traddr, port->traddr) &&
+		    !strcmp(d->trsvcid, port->trsvcid))
+			return d;
+	}
+	return NULL;
+}
+
+/*
+ * Make 'ports' the discovery ports of the other sheep: add or update
+ * each of them, recording generation 'gen', and delete the ports with an
+ * older generation.  All of this under one hold of disc_port_list_mutex,
+ * so that format_host_disc_log() never sees a partial update.  Returns
+ * true if the discovery log changed.
+ */
+bool set_remote_disc_ports(const struct nofuse_disc_port *ports, int nr,
+			   unsigned long gen)
+{
+	struct nofuse_disc_port *disc_port, *tmp;
+	bool changed = false;
 
 	sd_mutex_lock(&disc_port_list_mutex);
-	list_for_each_entry(d, &disc_port_list, node) {
-		if (d->portid == portid) {
-			disc_port = d;
-			break;
+	for (int i = 0; i < nr; i++) {
+		disc_port = _disc_port_lookup(&ports[i]);
+		if (disc_port && !disc_port->remote) {
+			/* The port of this sheep, see add_port() */
+			continue;
 		}
+		if (!disc_port) {
+			disc_port = xzalloc(sizeof(*disc_port));
+			if (!disc_port)
+				continue;
+			disc_port->remote = true;
+			disc_port->trtype = ports[i].trtype;
+			disc_port->adrfam = ports[i].adrfam;
+			strcpy(disc_port->traddr, ports[i].traddr);
+			strcpy(disc_port->trsvcid, ports[i].trsvcid);
+			list_add_tail(&disc_port->node, &disc_port_list);
+			changed = true;
+		}
+		if (disc_port->portid != ports[i].portid ||
+		    strcmp(disc_port->tsas, ports[i].tsas)) {
+			disc_port->portid = ports[i].portid;
+			strcpy(disc_port->tsas, ports[i].tsas);
+			changed = true;
+		}
+		disc_port->gen = gen;
+	}
+	list_for_each_entry_safe(disc_port, tmp, &disc_port_list, node) {
+		if (!disc_port->remote || disc_port->gen == gen)
+			continue;
+		list_del(&disc_port->node);
+		free(disc_port);
+		changed = true;
 	}
 	sd_mutex_unlock(&disc_port_list_mutex);
-	return disc_port;
-}
-
-static struct nofuse_disc_port *_disc_port_lookup(uint8_t transport,
-		const char *traddr, uint8_t adrfam, unsigned int trsvcid)
-{
-	struct nofuse_disc_port *disc_port = NULL, *d;
-	char t[NVMF_TRSVCID_SIZE];
-
-	snprintf(t, sizeof(t), "%u", trsvcid);
-	list_for_each_entry(d, &disc_port_list, node) {
-		if (d->trtype == transport &&
-		    d->adrfam == adrfam &&
-		    !strcmp(d->traddr, traddr) &&
-		    !strcmp(d->trsvcid, t)) {
-			disc_port = d;
-			break;
-		}
-	}
-	return disc_port;
-}
-
-struct nofuse_disc_port *add_disc_port(uint16_t portid,
-		uint8_t transport, const char *traddr,
-		uint8_t adrfam, unsigned int trsvcid, const char *tsas)
-{
-	struct nofuse_disc_port *disc_port;
-
-	sd_mutex_lock(&disc_port_list_mutex);
-	disc_port = _disc_port_lookup(transport, traddr, adrfam, trsvcid);
-	if (!disc_port) {
-		disc_port = xzalloc(sizeof(*disc_port));
-		if (!disc_port)
-			goto out_unlock;
-		disc_port->trtype = transport;
-		disc_port->adrfam = adrfam;
-		strcpy(disc_port->traddr, traddr);
-		snprintf(disc_port->trsvcid, sizeof(disc_port->trsvcid),
-			"%u", trsvcid);
-		if (tsas)
-			strcpy(disc_port->tsas, tsas);
-		disc_port->portid = portid;
-		list_add_tail(&disc_port->node, &disc_port_list);
-	} else
-		sd_assert(disc_port->portid == portid);
-out_unlock:
-	sd_mutex_unlock(&disc_port_list_mutex);
-	return disc_port;
-}
-
-void del_disc_port(struct nofuse_disc_port *disc_port)
-{
-	if (!disc_port)
-		return;
-	sd_mutex_lock(&disc_port_list_mutex);
-	list_del(&disc_port->node);
-	sd_mutex_unlock(&disc_port_list_mutex);
-	free(disc_port);
+	return changed;
 }
 
 struct nofuse_port *add_port(unsigned int id, uint8_t transport,

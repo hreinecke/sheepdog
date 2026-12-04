@@ -1238,7 +1238,22 @@ static int etcd_msg_to_json(struct vdi_op_message *msg,
 		lock_obj = json_object_new_object();
 		etcd_vdi_lock_to_json(&msg->req, lock_obj);
 		json_object_object_add(req_obj, "vdi_lock", lock_obj);
-		if (data_len) {
+		if (data_len == sizeof(struct node_id)) {
+			/*
+			 * nvmet registers with its NVMe port, see
+			 * vdi_lock_get_participant(); it is binary, not
+			 * an owner string.
+			 */
+			const struct node_id *nid = data;
+
+			data_obj = json_object_new_object();
+			json_object_object_add(data_obj, "io_nid",
+				json_object_new_string(node_id_to_str(nid,
+								      true)));
+			json_object_object_add(data_obj, "io_flags",
+				json_object_new_int(nid->io_flags));
+			json_object_object_add(obj, "data", data_obj);
+		} else if (data_len) {
 			data_obj = json_object_new_object();
 			json_object_object_add(data_obj, "owner",
 					       json_object_new_string(data));
@@ -1761,6 +1776,33 @@ static void etcd_json_to_data(struct etcd_ctx *ctx, struct json_object *obj,
 			}
 			memcpy((char *)data + data_length - sizeof(node.nid),
 			       &node.nid, sizeof(node.nid));
+		} else if (!strcmp(key, "io_nid")) {
+			const char *val = json_object_get_string(val_obj);
+			struct node_id *nid = data;
+			struct sd_node node = {};
+
+			if (data_length != sizeof(*nid)) {
+				sd_warn("invalid io_nid size %lu",
+					data_length);
+				return;
+			}
+			if (!str_to_io_node(val, &node)) {
+				sd_warn("failed to parse '%s'", val);
+				return;
+			}
+			memcpy(nid->io_addr, node.nid.io_addr,
+			       sizeof(nid->io_addr));
+			nid->io_port = node.nid.io_port;
+			nid->io_type = node.nid.io_type;
+		} else if (!strcmp(key, "io_flags")) {
+			struct node_id *nid = data;
+
+			if (data_length != sizeof(*nid)) {
+				sd_warn("invalid io_flags size %lu",
+					data_length);
+				return;
+			}
+			nid->io_flags = json_object_get_int(val_obj);
 		} else if (!strcmp(key, "vdi_attr")) {
 			struct sheepdog_vdi_attr *vdi_attr =
 				(struct sheepdog_vdi_attr *)data;

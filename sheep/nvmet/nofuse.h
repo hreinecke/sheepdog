@@ -286,6 +286,10 @@ struct nofuse_namespace {
 
 struct nofuse_disc_port {
 	struct list_node node;
+	/* the port of another sheep, see set_remote_disc_ports() */
+	bool remote;
+	/* the generation of the discovery log page, see genctr */
+	unsigned long gen;
 	uint16_t portid;
 	uint8_t trtype;
 	uint8_t adrfam;
@@ -403,6 +407,7 @@ static inline uint32_t aen_pending(struct nofuse_ctrl *ctrl)
 void raise_aen(const char *subsysnqn, uint16_t cntlid, int level);
 void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid);
 void raise_ana_changed_aen(struct nofuse_subsystem *subsys);
+void raise_disc_changed_aen(struct nofuse_subsystem *subsys);
 
 void get_random_bytes(uint8_t *bytes, uint32_t len);
 int auth_gen_session_key(struct nofuse_queue_auth *auth,
@@ -458,11 +463,8 @@ int del_host(const char *nqn);
 int add_subsys(const char *nqn, int type);
 int del_subsys(const char *nqn);
 
-struct nofuse_disc_port *lookup_disc_port(unsigned int portid);
-struct nofuse_disc_port *add_disc_port(uint16_t portid,
-		uint8_t transport, const char *traddr,
-		uint8_t adrfam, unsigned int trsvcid, const char *tsas);
-void del_disc_port(struct nofuse_disc_port *port);
+bool set_remote_disc_ports(const struct nofuse_disc_port *ports, int nr,
+			   unsigned long gen);
 struct nofuse_port *add_port(unsigned int id, uint8_t transport,
 			     const char *trmode, const char *traddr,
 			     int trsvcid, int tls_keyring);

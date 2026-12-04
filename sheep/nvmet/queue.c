@@ -975,6 +975,19 @@ void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid)
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
 
+void raise_disc_changed_aen(struct nofuse_subsystem *subsys)
+{
+	struct nofuse_ctrl *ctrl;
+
+	sd_mutex_lock(&subsys->cntlid_mutex);
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
+		pthread_mutex_lock(&ctrl->ctrl_mutex);
+		_raise_aen(ctrl, NVME_AER_NOTICE_DISC_CHANGED);
+		pthread_mutex_unlock(&ctrl->ctrl_mutex);
+	}
+	sd_mutex_unlock(&subsys->cntlid_mutex);
+}
+
 void raise_ana_changed_aen(struct nofuse_subsystem *subsys)
 {
 	struct nofuse_ctrl *ctrl;

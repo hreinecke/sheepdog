@@ -695,6 +695,13 @@ static int format_disc_log(struct nofuse_queue *ep,
 	struct nvmf_disc_rsp_page_hdr *log_hdr;
 	struct nvmf_disc_rsp_page_entry *log_ptr;
 
+	/*
+	 * Read the generation before the entries: changes to the discovery
+	 * log bump it first, so the host might get newer entries than the
+	 * generation says, which only makes it read them again, but never
+	 * older ones.
+	 */
+	genctr = nofuse_genctr();
 	len = format_host_disc_log(ep->ctrl->hostnqn, NULL, 0);
 	if (len < 0) {
 		ctrl_err(ep, "error formatting discovery log page");
@@ -720,7 +727,6 @@ static int format_disc_log(struct nofuse_queue *ep,
 		}
 	}
 
-	genctr = nofuse_genctr();
 	log_hdr->recfmt = 1;
 	log_hdr->numrec = htole64(num_recs);
 	log_hdr->genctr = htole64(genctr);

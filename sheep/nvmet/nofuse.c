@@ -93,7 +93,6 @@ static uint8_t nid_to_nvme_transport(const struct node_id *nid,
 enum nofuse_event_type {
 	NOFUSE_EVENT_ACL_CHANGE,
 	NOFUSE_EVENT_NODE_CHANGE,
-	NOFUSE_EVENT_LOCK_CHANGE,
 	NOFUSE_EVENT_MEMBER_CHANGE,
 	NOFUSE_EVENT_SUBSYS_REMOVE,
 	NOFUSE_EVENT_VDI_DELETE,
@@ -766,114 +765,64 @@ const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
 	return key;
 }
 
-static void update_vdi_lock_state(struct nofuse_namespace *ns,
-				  uint32_t vid, uint32_t acl_id)
+/*
+ * The io_nid of a sheep is its NVMe port, and every subsystem is
+ * reachable on each of them: mirror the node list in the discovery
+ * ports.  The port ID is the zone + 1, like nofuse_main() uses for the
+ * port of this sheep, which add_port() added already.
+ *
+ * Every scan starts a new generation of the discovery log page, and a
+ * port records the generation in which its sheep was last seen, so
+ * set_remote_disc_ports() deletes the ports with an older one.  Collect
+ * the ports first: set_remote_disc_ports() updates them all at once, and
+ * that way root_lock and disc_port_list_mutex are never nested.
+ */
+static void update_disc_ports(struct nofuse_context *ctx)
 {
-	size_t buf_len = 0;
-	char *buf = NULL;
-	struct sd_req req;
-	struct sd_rsp *rsp = (struct sd_rsp *)&req;
-	enum lock_state lock_state;
-	struct vdi_lock_state *vls;
-	struct nofuse_disc_port *port;
-	int ret;
+	unsigned long gen = uatomic_add_return(&genctr, 1);
+	struct nofuse_subsystem *disc_subsys;
+	struct nofuse_disc_port *ports;
+	struct sd_node *node;
+	int nr = 0;
+	bool changed;
 
-	buf_len = sizeof(struct vdi_lock_state) * 16;
-	buf = xzalloc(buf_len);
-	if (!buf)
-		return;
+	sd_mutex_lock(&ctx->root_lock);
+	ports = xcalloc(ctx->nr_nodes ? ctx->nr_nodes : 1, sizeof(*ports));
+	rb_for_each_entry(node, &ctx->nroot, rb) {
+		const struct node_id *nid = &node->nid;
+		struct nofuse_disc_port *p = &ports[nr];
+		const char *tsas;
 
-	sd_init_req(&req, SD_OP_GET_VDI_LOCK_STATE);
-	req.vdi_lock.vid = vid;
-	req.vdi_lock.acl = acl_id;
-	req.vdi_lock.index = UINT32_MAX;
-retry:
-	req.data_length = buf_len;
-	ret = sheep_exec_req(&sys->this_node.nid, &req, buf);
-	if (ret < 0) {
-		sd_err("Failed to get VDI %"PRIx32" state: %s",
-		       vid, strerror(-ret));
-		free(buf);
-		return;
-	}
-	if (ret != SD_RES_SUCCESS) {
-		free(buf);
-		if (rsp->result == SD_RES_BUFFER_SMALL) {
-			buf_len *= 2;
-			buf = xzalloc(buf_len);
-			if (!buf) {
-				sd_err("Failed to allocate buffer");
-				return;
-			}
-			goto retry;
-		}
-		sd_err("Failed to get VDI %"PRIx32" state: %s",
-		       vid, sd_strerror(rsp->result));
-		return;
-	}
-	lock_state = rsp->vdi_lock.state;
-
-	vls = (struct vdi_lock_state *)buf;
-	for (int i = 0; i < rsp->data_length; i += sizeof(*vls)) {
-		struct sd_node *node, node_key;
-		const struct node_id *nvme;
-		uint8_t transport;
-		const char *tr_str;
-		const char *tsas = NULL;
-		const char *traddr;
-		uint8_t adrfam = NVMF_ADDR_FAMILY_IP4;
-		uint16_t trsvcid;
-
-		if (rsp->data_length - i < sizeof(*vls))
+		if (!nid->io_port ||
+		    !node_id_cmp(nid, &sys->this_node.nid))
+			continue;
+		if (nr == ctx->nr_nodes)
 			break;
-		if (!vls->sender.io_port) {
-			vls++;
-			continue;
-		}
-		node_key.nid = vls->sender;
-		node = rb_search(&this_ctx->nroot, &node_key, rb, node_cmp);
-		if (!node) {
-			sd_warn("failed to find node '%s'",
-				node_to_str(&node_key));
-			vls++;
-			continue;
-		}
-
-		nvme = &vls->sender;
-		trsvcid = nvme->io_port;
-		traddr = addr_to_str(nvme->io_addr, 0);
-		tr_str = transport_type_to_str(nvme->io_type);
-		transport = nid_to_nvme_transport(nvme, &tsas);
-
-		if (strchr(traddr, ':'))
-			adrfam = NVMF_ADDR_FAMILY_IP6;
-		if (lock_state == LOCK_STATE_LOCKED) {
-			sd_warn("nsid %"PRIx32" locked, disabling", ns->nsid);
-			vls++;
-			continue;
-		} else if (lock_state == LOCK_STATE_SHARED) {
-			uint16_t portid = node->zone + 1;
-
-			sd_debug("adding port %d (%s:%s:%d)",
-				 portid, tr_str, traddr, trsvcid);
-			port = add_disc_port(portid, transport, traddr,
-					     adrfam, trsvcid, tsas);
-			if (!port) {
-				sd_warn("cannot add port '%s:%s:%d'",
-					tr_str, traddr, trsvcid);
-				vls++;
-				continue;
-			}
-		} else {
-			sd_debug("removing port %d (%s:%s:%d)",
-				 node->zone + 1, tr_str, traddr, trsvcid);
-			port = lookup_disc_port(node->zone + 1);
-			if (port)
-				del_disc_port(port);
-		}
-		vls++;
+		p->portid = node->zone + 1;
+		p->trtype = nid_to_nvme_transport(nid, &tsas);
+		pstrcpy(p->traddr, sizeof(p->traddr),
+			addr_to_str(nid->io_addr, 0));
+		p->adrfam = strchr(p->traddr, ':') ?
+			NVMF_ADDR_FAMILY_IP6 : NVMF_ADDR_FAMILY_IP4;
+		snprintf(p->trsvcid, sizeof(p->trsvcid), "%u", nid->io_port);
+		if (tsas)
+			pstrcpy(p->tsas, sizeof(p->tsas), tsas);
+		nr++;
 	}
-	free(buf);
+	sd_mutex_unlock(&ctx->root_lock);
+
+	changed = set_remote_disc_ports(ports, nr, gen);
+	free(ports);
+	if (!changed)
+		return;
+	sd_debug("discovery log generation %lu: %d remote ports", gen, nr);
+
+	/* ACL VDI IDs are never 0, so the discovery subsystem uses ID 0 */
+	disc_subsys = lookup_subsystem_by_id(0);
+	if (disc_subsys) {
+		raise_disc_changed_aen(disc_subsys);
+		put_subsystem(disc_subsys);
+	}
 }
 
 /*
@@ -925,22 +874,6 @@ void nvmet_notify_node_change(void)
 
 	ev = xmalloc(sizeof(*ev));
 	ev->type = NOFUSE_EVENT_NODE_CHANGE;
-
-	if (nofuse_queue_event(ev) < 0)
-		free(ev);
-}
-
-void nvmet_notify_lock_change(uint32_t vid, uint32_t acl)
-{
-	struct nofuse_event *ev;
-
-	if (!this_ctx)
-		return;
-
-	ev = xmalloc(sizeof(*ev));
-	ev->type = NOFUSE_EVENT_LOCK_CHANGE;
-	ev->vid = vid;
-	ev->new_acl = acl;
 
 	if (nofuse_queue_event(ev) < 0)
 		free(ev);
@@ -1064,6 +997,7 @@ static void process_node_event(struct nofuse_event *ev)
 		return;
 	}
 	sd_debug("cluster has %d nodes", nr_nodes);
+	update_disc_ports(this_ctx);
 
 	if (this_ctx->rescan_subsystems) {
 		sd_debug("rescanning for subsystems");
@@ -1081,24 +1015,6 @@ static void process_node_event(struct nofuse_event *ev)
 			change_subsys_cntlid(subsys, this_ctx->nr_zones);
 	}
 	sd_mutex_unlock(&this_ctx->subsys_lock);
-}
-
-static void process_lock_event(struct nofuse_event *ev)
-{
-	struct nofuse_namespace *ns, key = {
-		.subsys_id = ev->new_acl,
-		.nsid = ev->vid,
-	};
-	ns = rb_search(&this_ctx->ns_root, &key, rb, ns_cmp);
-	if (!ns) {
-		/*
-		 * Expected when the namespace was removed: unregistering it
-		 * on the other nodes changes the lock state, too.
-		 */
-		sd_debug("no namespace for VDI %"PRIx32, ev->vid);
-		return;
-	}
-	update_vdi_lock_state(ns, ev->vid, ev->new_acl);
 }
 
 static void process_member_event(struct nofuse_event *ev)
@@ -1196,10 +1112,6 @@ static void process_nofuse_event(struct nofuse_event *ev)
 	case NOFUSE_EVENT_NODE_CHANGE:
 		sd_debug("process 'NODE CHANGE' event");
 		process_node_event(ev);
-		break;
-	case NOFUSE_EVENT_LOCK_CHANGE:
-		sd_debug("process 'LOCK CHANGE' event");
-		process_lock_event(ev);
 		break;
 	case NOFUSE_EVENT_MEMBER_CHANGE:
 		sd_debug("process 'MEMBER CHANGE' event");
@@ -1556,6 +1468,7 @@ static void *nofuse_main(void *arg)
 		sd_err("failed to add nvmet port");
 		goto out_close;
 	}
+	update_disc_ports(ctx);
 
 	disc_subsys = xzalloc(sizeof(*disc_subsys));
 	if (!disc_subsys) {
