@@ -161,7 +161,6 @@ static void json_to_disks(struct json_object *obj, struct sd_node *node)
 void json_to_node(struct json_object *obj, struct sd_node *node)
 {
 	struct json_object_iterator itb, ite;
-	const char *nid_str;
 
 	itb = json_object_iter_begin(obj);
 	ite = json_object_iter_end(obj);
@@ -171,10 +170,16 @@ void json_to_node(struct json_object *obj, struct sd_node *node)
 		struct json_object *val_obj = json_object_iter_peek_value(&itb);
 
 		if (!strcmp(key, "nid")) {
-			nid_str = json_object_get_string(val_obj);
+			const char *nid_str =
+				json_object_get_string(val_obj);
 			if (!str_to_node(nid_str, node)) {
 				sd_warn("failed to parse '%s'", nid_str);
-				return;
+			}
+		} else if (!strcmp(key, "io_nid")) {
+			const char *io_nid_str =
+				json_object_get_string(val_obj);
+			if (!str_to_io_node(io_nid_str, node)) {
+				sd_warn("failed to parse '%s'", io_nid_str);
 			}
 		} else if (!strcmp(key, "nr_vnodes"))
 			node->nr_vnodes = json_object_get_int(val_obj);
