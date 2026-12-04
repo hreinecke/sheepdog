@@ -683,8 +683,11 @@ size_t format_port_disc_log(struct nofuse_disc_port *port, const char *hostnqn,
 		bool found = false;
 
 		n = nofuse_check_allowed_hosts(subsys, hostnqn, &found);
-		if (!n || !found)
+		if (!found && n) {
+			sd_debug("host %s not in subsys %s acl list",
+				 hostnqn, subsys->nqn);
 			continue;
+		}
 		if (log && cur < log_len) {
 			struct nvmf_disc_rsp_page_entry *entry =
 				(struct nvmf_disc_rsp_page_entry *)
