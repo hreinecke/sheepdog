@@ -908,6 +908,19 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 	return ret;
 }
 
+/*
+ * Check that the 'nlb' (0's based) blocks starting at 'slba' are within
+ * the namespace.  Without this a read beyond the end returns zeroes, as
+ * the backends treat objects beyond the end of the VDI as unwritten.
+ */
+static bool lba_range_valid(struct nofuse_namespace *ns, uint64_t slba,
+			    uint32_t nlb)
+{
+	uint64_t nsze = (uint64_t)ns->size / ns->blksize;
+
+	return slba < nsze && nlb < nsze - slba;
+}
+
 static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 		       struct nvme_command *cmd)
 {
@@ -928,6 +941,15 @@ static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 		return NVME_SC_ANA_TRANSITION;
 	}
 
+	if (!lba_range_valid(qe->ns, le64toh(cmd->rw.slba),
+			     le16toh(cmd->rw.length))) {
+		ctrl_err(ep, "nsid %u read slba %"PRIu64" nlb %u out of range",
+			 nsid, le64toh(cmd->rw.slba),
+			 le16toh(cmd->rw.length) + 1);
+		qe->ns = NULL;
+		return NVME_SC_LBA_RANGE | NVME_SC_DNR;
+	}
+
 	qe->opcode = nvme_cmd_read;
 	qe->data_pos = le64toh(cmd->rw.slba) * qe->ns->blksize;
 	/* NLB is 0's based: 0 means 1 block. */
@@ -942,27 +964,58 @@ static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 	return handle_data(ep, qe, -EINPROGRESS);
 }
 
+/*
+ * Fail a command whose data the host sent in the capsule with 'status'.
+ * Over TCP that data follows the command in the stream, so it has to be
+ * read even if the command fails; otherwise the next PDU would be parsed
+ * from the middle of it.
+ */
+static int fail_inline_data(struct nofuse_queue *ep, struct ep_qe *qe,
+			    int status)
+{
+	int ret;
+
+	ret = ep->ops->rma_read(ep, qe, qe->data, qe->data_addr,
+				qe->data_len, qe->data_key, qe->data_mr);
+	if (ret < 0) {
+		ctrl_err(ep, "tag %#x rma_read error %d", qe->tag, ret);
+		return ret;
+	}
+	return status;
+}
+
 static int handle_write(struct nofuse_queue *ep, struct ep_qe *qe,
 			struct nvme_command *cmd)
 {
 	uint8_t sgl_type = cmd->rw.dptr.sgl.type;
+	bool inline_data = (sgl_type & 0x0f) == NVME_SGL_FMT_OFFSET;
 	uint32_t nsid = le32toh(cmd->rw.nsid);
 	uint32_t cdw12 = le64toh(cmd->common.cdw12);
-	int ret;
+	int ret, status;
 
 	qe->ns = lookup_namespace(ep->ctrl, nsid);
 	if (!qe->ns) {
 		ctrl_err(ep, "invalid namespace %d", nsid);
-		return NVME_SC_INVALID_NS;
+		status = NVME_SC_INVALID_NS;
+		goto out_fail;
 	}
 	if (!qe->ns->registered) {
-		qe->ns = NULL;
-		return NVME_SC_NS_NOT_READY;
+		status = NVME_SC_NS_NOT_READY;
+		goto out_fail;
 	}
 
 	if (nofuse_node_in_recovery()) {
-		qe->ns = NULL;
-		return NVME_SC_ANA_TRANSITION;
+		status = NVME_SC_ANA_TRANSITION;
+		goto out_fail;
+	}
+
+	if (!lba_range_valid(qe->ns, le64toh(cmd->rw.slba),
+			     le16toh(cmd->rw.length))) {
+		ctrl_err(ep, "nsid %u write slba %"PRIu64" nlb %u out of range",
+			 nsid, le64toh(cmd->rw.slba),
+			 le16toh(cmd->rw.length) + 1);
+		status = NVME_SC_LBA_RANGE | NVME_SC_DNR;
+		goto out_fail;
 	}
 
 	qe->opcode = nvme_cmd_write;
@@ -973,8 +1026,7 @@ static int handle_write(struct nofuse_queue *ep, struct ep_qe *qe,
 	qe->iovec.iov_base = qe->data;
 	qe->iovec.iov_len = qe->data_len;
 
-	if ((sgl_type & 0x0f) == NVME_SGL_FMT_OFFSET) {
-		/* Inline data */
+	if (inline_data) {
 		ctrl_info(ep, "nsid %u tag %#x ccid %#x inline write "
 			  "pos %"PRIu64" len %"PRIu64"/%"PRIu64,
 			  nsid, qe->tag, qe->ccid,
@@ -999,6 +1051,10 @@ static int handle_write(struct nofuse_queue *ep, struct ep_qe *qe,
 			  qe->data_len, qe->data_remaining);
 
 	return ret;
+
+out_fail:
+	qe->ns = NULL;
+	return inline_data ? fail_inline_data(ep, qe, status) : status;
 }
 
 /*
@@ -1012,22 +1068,24 @@ static int handle_dsm(struct nofuse_queue *ep, struct ep_qe *qe,
 		      struct nvme_command *cmd)
 {
 	uint8_t sgl_type = cmd->dsm.dptr.sgl.type;
+	bool inline_data = sgl_type == NVME_SGL_FMT_OFFSET;
 	uint32_t nsid = le32toh(cmd->dsm.nsid);
-	int ret;
+	int ret, status;
 
 	qe->ns = lookup_namespace(ep->ctrl, nsid);
 	if (!qe->ns) {
 		ctrl_err(ep, "dsm: invalid namespace %d", nsid);
-		return NVME_SC_INVALID_NS;
+		status = NVME_SC_INVALID_NS;
+		goto out_fail;
 	}
 	if (!qe->ns->registered) {
-		qe->ns = NULL;
-		return NVME_SC_NS_NOT_READY;
+		status = NVME_SC_NS_NOT_READY;
+		goto out_fail;
 	}
 
 	if (nofuse_node_in_recovery()) {
-		qe->ns = NULL;
-		return NVME_SC_ANA_TRANSITION;
+		status = NVME_SC_ANA_TRANSITION;
+		goto out_fail;
 	}
 
 	qe->opcode = nvme_cmd_dsm;
@@ -1035,8 +1093,7 @@ static int handle_dsm(struct nofuse_queue *ep, struct ep_qe *qe,
 	qe->iovec.iov_base = qe->data;
 	qe->iovec.iov_len = qe->data_len;
 
-	if (sgl_type == NVME_SGL_FMT_OFFSET) {
-		/* Inline data */
+	if (inline_data) {
 		ret = ep->ops->rma_read(ep, qe, qe->data, qe->data_addr,
 					qe->data_len, qe->data_key,
 					qe->data_mr);
@@ -1056,6 +1113,10 @@ static int handle_dsm(struct nofuse_queue *ep, struct ep_qe *qe,
 			  nsid, qe->tag, qe->ccid, qe->data_len);
 
 	return ret;
+
+out_fail:
+	qe->ns = NULL;
+	return inline_data ? fail_inline_data(ep, qe, status) : status;
 }
 
 /*

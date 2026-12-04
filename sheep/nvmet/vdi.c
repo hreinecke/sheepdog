@@ -254,6 +254,7 @@ static int vdi_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 	for (i = 0; i < nr_ranges; i++) {
 		uint64_t slba = le64toh(range[i].slba);
 		uint32_t nlb = le32toh(range[i].nlb);
+		uint64_t nsze = (uint64_t)qe->ns->size / qe->ns->blksize;
 		size_t start = slba * qe->ns->blksize;
 		size_t end = start + (uint64_t)nlb * qe->ns->blksize;
 		uint32_t idx = round_up(start, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
@@ -261,6 +262,11 @@ static int vdi_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 		uint32_t nr_idx;
 		off_t inode_off;
 
+		if (slba > nsze || nlb > nsze - slba) {
+			ctrl_err(ep, "dsm: slba %"PRIu64" nlb %u out of range",
+				 slba, nlb);
+			return NVME_SC_LBA_RANGE | NVME_SC_DNR;
+		}
 		/*
 		 * A range within a single object has idx > idx_end; a
 		 * negative count would write -4 bytes into the inode.
