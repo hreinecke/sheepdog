@@ -317,15 +317,21 @@ static int queue_submit_cancel(struct nofuse_queue *ep)
 static inline int queue_submit_cancel(struct nofuse_queue *ep) { return 0; }
 #endif
 
+/*
+ * Send one pending AEN on the admin queue 'ep', using an AER of the host.
+ * With io_uring the AEN is sent when the NOP queued here completes.
+ * Returns 1 if an AEN was sent or queued, 0 if the host has no AER
+ * outstanding, or a negative error.  The callers call it again for the
+ * next pending AEN.
+ */
 static int queue_submit_aen(struct nofuse_queue *ep)
 {
+	struct ep_qe *qe;
+	int ret;
 #ifdef HAVE_IO_URING
 	struct io_uring_sqe *sqe;
 #endif
-	struct ep_qe *qe;
-	int ret;
 
-retry_aen:
 	qe = ep->ops->get_aen(ep);
 	if (!qe) {
 		sd_info("qid %d no aen request", ep->qid);
@@ -348,6 +354,8 @@ retry_aen:
 		       ep->qid, ret);
 		return ret;
 	}
+	/* Until the NOP completes aen_pending() returns 0 */
+	ep->aen_submitted = true;
 #else
 	ret = handle_aen(ep, qe);
 	if (ret) {
@@ -355,9 +363,7 @@ retry_aen:
 		return ret;
 	}
 #endif
-	if (aen_pending(ep->ctrl))
-		goto retry_aen;
-	return 0;
+	return 1;
 }
 
 static void pop_disconnect(void *arg)
@@ -511,8 +517,12 @@ void *epoll_queue_thread(void *arg)
 				break;
 			}
 			ret = queue_drain_io_done(ep);
-			if (ep->ctrl && aen_pending(ep->ctrl))
+			if (aen_pending(ep)) {
 				ret = queue_submit_aen(ep);
+				/* One AEN per AER; come back for the next one */
+				if (ret > 0 && aen_pending(ep))
+					eventfd_write(ep->io_evtfd, 1);
+			}
 			if (ret < 0) {
 				ctrl_err(ep, "io_done error %d", ret);
 				break;
@@ -651,14 +661,22 @@ void *uring_queue_thread(void *arg)
 			}
 
 			ret = queue_drain_io_done(ep);
-			if (ep->ctrl && aen_pending(ep->ctrl))
+			if (aen_pending(ep)) {
 				ret = queue_submit_aen(ep);
+				if (ret > 0)
+					ret = 0;
+			}
 		} else if (cqe_data) {
 			struct ep_qe *qe = cqe_data;
 			if (qe->opcode == nvme_admin_async_event) {
+				ep->aen_submitted = false;
 				ret = handle_aen(ep, qe);
-				if (!ret && aen_pending(ep->ctrl))
+				/* Queue the NOP for the next pending AEN */
+				if (!ret && aen_pending(ep)) {
 					ret = queue_submit_aen(ep);
+					if (ret > 0)
+						ret = 0;
+				}
 			} else
 				ret = handle_data(ep, qe, cqe->res);
 		} else {
@@ -912,7 +930,11 @@ static void _raise_aen(struct nofuse_ctrl *ctrl, int level)
 	default:
 		return;
 	}
-	if (aen_pending(ctrl)) {
+	/*
+	 * Not aen_pending(ep): ep->aen_submitted belongs to the thread of
+	 * ep.  Always wake it; it doesn't queue a second NOP for an AEN.
+	 */
+	if (ctrl->aen_pending & ~ctrl->aen_masked) {
 		sd_debug("subsys %s ctrl %d type %s pending %#x masked %#x",
 			 ctrl->subsys->nqn, ctrl->cntlid,
 			 aen_type, ctrl->aen_pending, ctrl->aen_masked);

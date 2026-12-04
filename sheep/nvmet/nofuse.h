@@ -170,6 +170,11 @@ struct nofuse_queue {
 	unsigned int trtype;
 #ifdef HAVE_IO_URING
 	struct io_uring uring;
+	/*
+	 * A NOP to send the pending AEN is queued on the uring, see
+	 * queue_submit_aen().  Only used by the queue's own thread.
+	 */
+	bool aen_submitted;
 #endif
 	struct io_ops *io_ops;
 	struct xp_ops *ops;
@@ -392,12 +397,22 @@ static inline void kato_reset_counter(struct nofuse_ctrl *ctrl)
 		ctrl->kato_countdown = ctrl->kato;
 }
 
-static inline uint32_t aen_pending(struct nofuse_ctrl *ctrl)
+/*
+ * The AENs to send on the admin queue 'ep'.  Only for the queue's own
+ * thread: with io_uring the AEN is sent when the NOP queued by
+ * queue_submit_aen() completes, so none is to be sent until then.
+ */
+static inline uint32_t aen_pending(struct nofuse_queue *ep)
 {
-	uint32_t pending;
+	struct nofuse_ctrl *ctrl = ep->ctrl;
 
-	pending = ctrl->aen_pending & ~ctrl->aen_masked;
-	return pending;
+	if (!ctrl)
+		return 0;
+#ifdef HAVE_IO_URING
+	if (ep->aen_submitted)
+		return 0;
+#endif
+	return ctrl->aen_pending & ~ctrl->aen_masked;
 }
 
 void raise_aen(const char *subsysnqn, uint16_t cntlid, int level);

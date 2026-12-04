@@ -1372,7 +1372,7 @@ int handle_aen(struct nofuse_queue *ep, struct ep_qe *qe)
 	if (!ep->ctrl)
 		return 0;
 
-	pending = aen_pending(ep->ctrl);
+	pending = aen_pending(ep);
 	if (!pending)
 		return 0;
 	ctrl_info(ep, "aen pending %#x masked %#x",
