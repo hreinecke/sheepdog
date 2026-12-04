@@ -1,6 +1,6 @@
 FROM registry.opensuse.org/opensuse/bci/gcc
 RUN zypper --non-interactive in automake autoconf libtool diffutils
-RUN zypper --non-interactive in liburcu-devel libjson-c-devel
+RUN zypper --non-interactive in liburcu-devel libjson-c-devel FastCGI-devel
 RUN zypper --non-interactive in libuuid-devel libneon-devel liburing-devel
 RUN zypper --non-interactive in coreutils nasm valgrind
 RUN zypper --non-interactive in gnutls-devel keyutils-devel zlib-devel
@@ -9,4 +9,4 @@ ENV SHEEPSRC=/usr/src/sheepdog
 WORKDIR $SHEEPSRC
 ADD . $SHEEPSRC
 RUN ./autogen.sh
-RUN ./configure --prefix=/usr --enable-etcd --disable-corosync --enable-nvmet --enable-io-uring && make && make install
+RUN ./configure --prefix=/usr --enable-etcd --enable-nvmet --enable-io-uring --enable-http --disable-sheepfs && make && make install

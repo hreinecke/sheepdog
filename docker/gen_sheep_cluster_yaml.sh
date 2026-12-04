@@ -25,6 +25,7 @@ EOF
 for i in $(seq ${NUM_NODES}); do
     node=$(( $i - 1 ))
     port=$(( $node + 7000 ))
+    http_port=$(( $node + 8000 ))
     disc_port=$(( $node + 9000 ))
     echo "  sheep${node}:"
     echo "    image: sheepdog"
@@ -41,6 +42,7 @@ for i in $(seq ${NUM_NODES}); do
     echo "      - sheep${node}-data:\${SHEEP_STORE}"
     echo "    ports:"
     echo "      - \"127.0.0.1:${port}:7000\""
+    echo "      - \"127.0.0.1:${http_port}:8000\""
     echo "      - \"127.0.0.1:${disc_port}:${disc_port}\""
     echo "    environment:"
     echo "      - SHEEP_CLUSTER_DRIVER=etcd:\${NODE${node}_IP}"
@@ -54,6 +56,7 @@ for i in $(seq ${NUM_NODES}); do
     echo "      - SHEEP_TRANSPORT=\${SHEEP_TRANSPORT}"
     echo "      - SHEEP_TRADDR=127.0.0.1"
     echo "      - SHEEP_TRSVCID=${disc_port}"
+    echo "      - SHEEP_HTTP=host=\${SHEEP${node}_IP},port=8000,swift,s3"
     echo "      - VALGRIND=\${VALGRIND}"
     echo "    command: \${VALGRIND} /usr/sbin/sheep -f"
 done

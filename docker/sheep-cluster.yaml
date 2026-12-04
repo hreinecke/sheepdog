@@ -21,6 +21,7 @@ services:
       - sheep0-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7000:7000"
+      - "127.0.0.1:8000:8000"
       - "127.0.0.1:9000:9000"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE0_IP}
@@ -34,6 +35,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9000
+      - SHEEP_HTTP=host=${SHEEP0_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep1:
@@ -51,6 +53,7 @@ services:
       - sheep1-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7001:7000"
+      - "127.0.0.1:8001:8000"
       - "127.0.0.1:9001:9001"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE1_IP}
@@ -64,6 +67,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9001
+      - SHEEP_HTTP=host=${SHEEP1_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep2:
@@ -81,6 +85,7 @@ services:
       - sheep2-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7002:7000"
+      - "127.0.0.1:8002:8000"
       - "127.0.0.1:9002:9002"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE2_IP}
@@ -94,6 +99,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9002
+      - SHEEP_HTTP=host=${SHEEP2_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep3:
@@ -111,6 +117,7 @@ services:
       - sheep3-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7003:7000"
+      - "127.0.0.1:8003:8000"
       - "127.0.0.1:9003:9003"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE3_IP}
@@ -124,6 +131,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9003
+      - SHEEP_HTTP=host=${SHEEP3_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep4:
@@ -141,6 +149,7 @@ services:
       - sheep4-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7004:7000"
+      - "127.0.0.1:8004:8000"
       - "127.0.0.1:9004:9004"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE4_IP}
@@ -154,6 +163,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9004
+      - SHEEP_HTTP=host=${SHEEP4_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep5:
@@ -171,6 +181,7 @@ services:
       - sheep5-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7005:7000"
+      - "127.0.0.1:8005:8000"
       - "127.0.0.1:9005:9005"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE5_IP}
@@ -184,6 +195,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9005
+      - SHEEP_HTTP=host=${SHEEP5_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep6:
@@ -201,6 +213,7 @@ services:
       - sheep6-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7006:7000"
+      - "127.0.0.1:8006:8000"
       - "127.0.0.1:9006:9006"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE6_IP}
@@ -214,6 +227,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9006
+      - SHEEP_HTTP=host=${SHEEP6_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep7:
@@ -231,6 +245,7 @@ services:
       - sheep7-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7007:7000"
+      - "127.0.0.1:8007:8000"
       - "127.0.0.1:9007:9007"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE7_IP}
@@ -244,6 +259,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9007
+      - SHEEP_HTTP=host=${SHEEP7_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep8:
@@ -261,6 +277,7 @@ services:
       - sheep8-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7008:7000"
+      - "127.0.0.1:8008:8000"
       - "127.0.0.1:9008:9008"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE8_IP}
@@ -274,6 +291,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9008
+      - SHEEP_HTTP=host=${SHEEP8_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep9:
@@ -291,6 +309,7 @@ services:
       - sheep9-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7009:7000"
+      - "127.0.0.1:8009:8000"
       - "127.0.0.1:9009:9009"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE9_IP}
@@ -304,6 +323,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9009
+      - SHEEP_HTTP=host=${SHEEP9_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep10:
@@ -321,6 +341,7 @@ services:
       - sheep10-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7010:7000"
+      - "127.0.0.1:8010:8000"
       - "127.0.0.1:9010:9010"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE10_IP}
@@ -334,6 +355,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9010
+      - SHEEP_HTTP=host=${SHEEP10_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep11:
@@ -351,6 +373,7 @@ services:
       - sheep11-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7011:7000"
+      - "127.0.0.1:8011:8000"
       - "127.0.0.1:9011:9011"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE11_IP}
@@ -364,6 +387,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9011
+      - SHEEP_HTTP=host=${SHEEP11_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep12:
@@ -381,6 +405,7 @@ services:
       - sheep12-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7012:7000"
+      - "127.0.0.1:8012:8000"
       - "127.0.0.1:9012:9012"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE12_IP}
@@ -394,6 +419,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9012
+      - SHEEP_HTTP=host=${SHEEP12_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep13:
@@ -411,6 +437,7 @@ services:
       - sheep13-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7013:7000"
+      - "127.0.0.1:8013:8000"
       - "127.0.0.1:9013:9013"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE13_IP}
@@ -424,6 +451,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9013
+      - SHEEP_HTTP=host=${SHEEP13_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep14:
@@ -441,6 +469,7 @@ services:
       - sheep14-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7014:7000"
+      - "127.0.0.1:8014:8000"
       - "127.0.0.1:9014:9014"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE14_IP}
@@ -454,6 +483,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9014
+      - SHEEP_HTTP=host=${SHEEP14_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep15:
@@ -471,6 +501,7 @@ services:
       - sheep15-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7015:7000"
+      - "127.0.0.1:8015:8000"
       - "127.0.0.1:9015:9015"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE15_IP}
@@ -484,6 +515,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9015
+      - SHEEP_HTTP=host=${SHEEP15_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep16:
@@ -501,6 +533,7 @@ services:
       - sheep16-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7016:7000"
+      - "127.0.0.1:8016:8000"
       - "127.0.0.1:9016:9016"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE16_IP}
@@ -514,6 +547,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9016
+      - SHEEP_HTTP=host=${SHEEP16_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep17:
@@ -531,6 +565,7 @@ services:
       - sheep17-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7017:7000"
+      - "127.0.0.1:8017:8000"
       - "127.0.0.1:9017:9017"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE17_IP}
@@ -544,6 +579,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9017
+      - SHEEP_HTTP=host=${SHEEP17_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep18:
@@ -561,6 +597,7 @@ services:
       - sheep18-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7018:7000"
+      - "127.0.0.1:8018:8000"
       - "127.0.0.1:9018:9018"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE18_IP}
@@ -574,6 +611,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9018
+      - SHEEP_HTTP=host=${SHEEP18_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep19:
@@ -591,6 +629,7 @@ services:
       - sheep19-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7019:7000"
+      - "127.0.0.1:8019:8000"
       - "127.0.0.1:9019:9019"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE19_IP}
@@ -604,6 +643,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9019
+      - SHEEP_HTTP=host=${SHEEP19_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep20:
@@ -621,6 +661,7 @@ services:
       - sheep20-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7020:7000"
+      - "127.0.0.1:8020:8000"
       - "127.0.0.1:9020:9020"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE20_IP}
@@ -634,6 +675,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9020
+      - SHEEP_HTTP=host=${SHEEP20_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep21:
@@ -651,6 +693,7 @@ services:
       - sheep21-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7021:7000"
+      - "127.0.0.1:8021:8000"
       - "127.0.0.1:9021:9021"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE21_IP}
@@ -664,6 +707,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9021
+      - SHEEP_HTTP=host=${SHEEP21_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep22:
@@ -681,6 +725,7 @@ services:
       - sheep22-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7022:7000"
+      - "127.0.0.1:8022:8000"
       - "127.0.0.1:9022:9022"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE22_IP}
@@ -694,6 +739,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9022
+      - SHEEP_HTTP=host=${SHEEP22_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep23:
@@ -711,6 +757,7 @@ services:
       - sheep23-data:${SHEEP_STORE}
     ports:
       - "127.0.0.1:7023:7000"
+      - "127.0.0.1:8023:8000"
       - "127.0.0.1:9023:9023"
     environment:
       - SHEEP_CLUSTER_DRIVER=etcd:${NODE23_IP}
@@ -724,6 +771,7 @@ services:
       - SHEEP_TRANSPORT=${SHEEP_TRANSPORT}
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9023
+      - SHEEP_HTTP=host=${SHEEP23_IP},port=8000,swift,s3
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
 
