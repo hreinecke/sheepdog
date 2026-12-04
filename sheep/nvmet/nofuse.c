@@ -319,12 +319,12 @@ static int register_vdi(struct nofuse_namespace *ns, bool unregister)
 	char *buf;
 
 	sd_debug("%sregister VDI %"PRIx32, unregister ? "un" : "",
-		 ns->nsid);
+		 ns->vid);
 	buf = xzalloc(sizeof(struct node_id));
 	memcpy(buf, &sys->this_node.nid, sizeof(struct node_id));
 	sd_init_req(&req, unregister ?
 		    SD_OP_UNREGISTER_VDI : SD_OP_REGISTER_VDI);
-	req.vdi_lock.vid = ns->nsid;
+	req.vdi_lock.vid = ns->vid;
 	req.vdi_lock.acl = ns->subsys_id;
 	req.data_length = sizeof(struct node_id);
 	req.flags = SD_FLAG_CMD_WRITE;
@@ -340,9 +340,9 @@ static int register_vdi(struct nofuse_namespace *ns, bool unregister)
 	}
 
 	if (ret != SD_RES_SUCCESS) {
-		sd_err("Failed to %sregister namespace '%06x': %s",
+		sd_err("Failed to %sregister VDI '%06x': %s",
 		       unregister ? "un" : "",
-		       ns->nsid, sd_strerror(ret));
+		       ns->vid, sd_strerror(ret));
 		ret = -ECOMM;
 	} else {
 		if (unregister) {
@@ -393,7 +393,7 @@ static void refresh_inode_done(struct request *req)
 		memcpy(ns->inode, req->data, data_vid_offset(SD_INODE_DATA_INDEX));
 	else
 		sd_err("VDI %"PRIx32" inode refresh failed: %s",
-		       ns->nsid, sd_strerror(req->rp.result));
+		       ns->vid, sd_strerror(req->rp.result));
 	ns->refresh_pending = false;
 	sd_mutex_unlock(&ns->inode_lock);
 
@@ -428,7 +428,7 @@ void refresh_inode_async(struct nofuse_namespace *ns)
 	 * is_inode_refresh_req() doesn't require the flag to run
 	 * validate_myself() on success.
 	 */
-	sd_read_object_async(vid_to_vdi_oid(ns->nsid), buf, refresh_len, 0,
+	sd_read_object_async(vid_to_vdi_oid(ns->vid), buf, refresh_len, 0,
 			     refresh_inode_done, ns);
 }
 
@@ -465,26 +465,83 @@ static void free_namespace(struct nofuse_namespace *ns)
 	free(ns);
 }
 
+/*
+ * The NSID of VDI 'vid': its slot in the data_vdi_id[] of the ACL plus
+ * one, which 'dog acl add vdi -n nsid' sets.  It is not the VDI id: a VDI
+ * deleted and created again gets a new VDI id, and NVMe hosts reject a
+ * new NSID with the UUID of the old namespace as a duplicate, failing the
+ * I/O to the old NSID.  dog fills in the slot and max_data_id_nr before
+ * setting the ACL of the VDI, which registers the namespace.  Returns 0
+ * if the VDI isn't in the ACL.
+ */
+static uint32_t acl_slot_nsid(struct nofuse_subsystem *subsys, uint32_t vid)
+{
+	struct sd_inode_header *hdr;
+	uint32_t *slots, nr, nsid = 0;
+	int ret;
+
+	hdr = xmalloc(SD_INODE_HEADER_SIZE);
+	ret = sd_read_object(vid_to_vdi_oid(subsys->id), (char *)hdr,
+			     SD_INODE_HEADER_SIZE, 0);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("failed to read ACL %"PRIx32": %s", subsys->id,
+		       sd_strerror(ret));
+		free(hdr);
+		return 0;
+	}
+	nr = MIN(hdr->max_data_id_nr, SD_INODE_DATA_INDEX);
+	free(hdr);
+	if (!nr)
+		return 0;
+
+	slots = xmalloc(nr * sizeof(*slots));
+	ret = sd_read_object(vid_to_vdi_oid(subsys->id), (char *)slots,
+			     nr * sizeof(*slots), data_vid_offset(0));
+	if (ret != SD_RES_SUCCESS)
+		sd_err("failed to read VDIs of ACL %"PRIx32": %s",
+		       subsys->id, sd_strerror(ret));
+	else {
+		for (uint32_t i = 0; i < nr; i++) {
+			if (slots[i] == vid) {
+				nsid = i + 1;
+				break;
+			}
+		}
+	}
+	free(slots);
+	return nsid;
+}
+
 /* Takes over inode */
-static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
+static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 			      struct sd_inode *inode)
 {
 	struct nofuse_namespace *ns, *new = NULL;
 	struct sd_vnode *vnode;
 	uint64_t oid;
+	uint32_t nsid;
 	int ret = 0;
 
-	oid = vid_to_vdi_oid(nsid);
+	nsid = acl_slot_nsid(subsys, vid);
+	if (!nsid) {
+		sd_err("VDI %"PRIx32" ('%s') not listed in ACL %"PRIx32,
+		       vid, inode->header.name, subsys->id);
+		free(inode);
+		return -ENOENT;
+	}
+
+	oid = vid_to_vdi_oid(vid);
 	vnode = oid_to_first_vnode(oid, &this_ctx->vroot);
 
-	sd_debug("register namespace %06x ('%s')",
-		 nsid, inode->header.name);
+	sd_debug("register VDI %06x ('%s') as namespace %u",
+		 vid, inode->header.name, nsid);
 
 	ns = xzalloc(sizeof(*ns));
 	refcount_inc(&subsys->refcnt);
 	ns->subsys = subsys;
 	ns->subsys_id = subsys->id;
 	ns->nsid = nsid;
+	ns->vid = vid;
 	ns->size = inode->header.vdi_size;
 	ns->blksize = NVME_BLOCK_SIZE;
 	ns->readonly = false;
@@ -503,9 +560,10 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 	sd_mutex_lock(&this_ctx->ns_lock);
 	new = rb_insert(&this_ctx->ns_root, ns, rb, ns_cmp);
 	if (new) {
-		if (memcmp(new->uuid, ns->uuid, sizeof(ns->uuid))) {
+		if (new->vid != ns->vid ||
+		    memcmp(new->uuid, ns->uuid, sizeof(ns->uuid))) {
 			/* Namespace has changed */
-			sd_warn("Namespace '%06x' has changed", nsid);
+			sd_warn("Namespace %u has changed", nsid);
 			ret = -EBUSY;
 		} else {
 			/*
@@ -518,7 +576,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 			 * or nodes can permanently disagree on which ANA
 			 * group is optimized for this namespace.
 			 */
-			sd_debug("Namespace '%06x' already present", nsid);
+			sd_debug("Namespace %u already present", nsid);
 			new->ana_grpid = ns->ana_grpid;
 			new->size = ns->size;
 			free_namespace(ns);
@@ -545,30 +603,34 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t nsid,
 	return ret;
 }
 
-static int unregister_namespace(uint32_t subsys_id, uint32_t nsid)
+/* Unregister the namespace of VDI 'vid' */
+static int unregister_namespace(uint32_t subsys_id, uint32_t vid)
 {
-	struct nofuse_namespace *ns, key = {
-		.subsys_id = subsys_id,
-		.nsid = nsid,
-	};
+	struct nofuse_namespace *ns, *found = NULL;
 	int ret;
 
-	sd_debug("unregister namespace %06x", nsid);
+	sd_debug("unregister VDI %06x", vid);
 	sd_mutex_lock(&this_ctx->ns_lock);
-	ns = rb_search(&this_ctx->ns_root, &key, rb, ns_cmp);
-	if (ns)
-		rb_erase(&ns->rb, &this_ctx->ns_root);
+	rb_for_each_entry(ns, &this_ctx->ns_root, rb) {
+		if (ns->subsys_id == subsys_id && ns->vid == vid) {
+			found = ns;
+			break;
+		}
+	}
+	if (found)
+		rb_erase(&found->rb, &this_ctx->ns_root);
 	sd_mutex_unlock(&this_ctx->ns_lock);
+	ns = found;
 	if (!ns) {
-		sd_warn("namespace '%06x' not found", nsid);
+		sd_warn("namespace of VDI '%06x' not found", vid);
 		return -ENODEV;
 	}
 	ret = register_vdi(ns, true);
 	if (ret < 0)
-		sd_warn("Failed to unregister namespace '%06x'", nsid);
+		sd_warn("Failed to unregister namespace %u", ns->nsid);
 
 	ns->registered = false;
-	raise_ns_changed_aen(ns->subsys, nsid);
+	raise_ns_changed_aen(ns->subsys, ns->nsid);
 	free_namespace(ns);
 	return ret;
 }
@@ -645,15 +707,16 @@ int identify_active_ns(struct nofuse_subsystem *subsys, uint32_t start_nsid,
 		uint32_t n = htole32(ns->nsid);
 		if (ns->subsys_id != subsys->id)
 			continue;
-		if (ns->nsid < start_nsid)
+		/* the list holds the NSIDs greater than start_nsid */
+		if (ns->nsid <= start_nsid)
 			continue;
-		if (id_len + sizeof(nsid) > len)
+		if (id_len + sizeof(*nsid) > len)
 			break;
 		if (enabled && !ns->enabled)
 			continue;
 		memcpy(nsid, &n, sizeof(uint32_t));
 		nsid++;
-		id_len += sizeof(nsid);
+		id_len += sizeof(*nsid);
 	}
 	sd_mutex_unlock(&this_ctx->ns_lock);
 	sd_debug("subsys %s %lu active namespaces",
@@ -1158,7 +1221,7 @@ static void process_subsys_remove_event(struct nofuse_event *ev)
 		if (ns->subsys_id != ev->old_acl)
 			continue;
 		nsids = xrealloc(nsids, sizeof(*nsids) * (nr + 1));
-		nsids[nr++] = ns->nsid;
+		nsids[nr++] = ns->vid;
 	}
 	sd_mutex_unlock(&this_ctx->ns_lock);
 
@@ -1175,7 +1238,7 @@ static void process_vdi_delete_event(struct nofuse_event *ev)
 
 	sd_mutex_lock(&this_ctx->ns_lock);
 	rb_for_each_entry(ns, &this_ctx->ns_root, rb) {
-		if (ns->nsid == ev->vid) {
+		if (ns->vid == ev->vid) {
 			subsys_id = ns->subsys_id;
 			break;
 		}
@@ -1336,18 +1399,18 @@ static int register_ns_root(struct nofuse_subsystem *subsys,
 			    unsigned long *vdi_inuse,
 			    unsigned long *vdi_deleted)
 {
-	unsigned long nsid;
+	unsigned long vid;
 	struct sd_inode *inode = xmalloc(sizeof(*inode));
 	int nr_failed = 0;
 
-	FOR_EACH_VDI(nsid, vdi_inuse) {
+	FOR_EACH_VDI(vid, vdi_inuse) {
 		uint64_t oid;
 		int ret;
 
-		if (test_bit(nsid, vdi_deleted))
+		if (test_bit(vid, vdi_deleted))
 			continue;
 
-		oid = vid_to_vdi_oid(nsid);
+		oid = vid_to_vdi_oid(vid);
 		ret = sd_read_object(oid, (char *)inode,
 				     SD_INODE_SIZE, 0);
 		if (ret != SD_RES_SUCCESS) {
@@ -1364,7 +1427,7 @@ static int register_ns_root(struct nofuse_subsystem *subsys,
 		    inode->header.acl_id != subsys->id)
 			continue;
 
-		register_namespace(subsys, nsid, inode);
+		register_namespace(subsys, vid, inode);
 		inode = xmalloc(sizeof(*inode));
 	}
 	free(inode);

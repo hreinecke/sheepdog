@@ -269,7 +269,13 @@ struct nofuse_namespace {
 	struct ns_ops *ops;
 	struct nofuse_subsystem *subsys;
 	uint32_t subsys_id;
+	/*
+	 * The NSID is the slot of the VDI in the ACL's data_vdi_id[] plus
+	 * one, which stays the same when the VDI is replaced by a new one
+	 * with a different VDI id 'vid'.
+	 */
 	uint32_t nsid;
+	uint32_t vid;
 	uint32_t ana_grpid;
 	uuid_t uuid;
 	size_t size;

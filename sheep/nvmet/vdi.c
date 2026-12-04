@@ -42,7 +42,7 @@ static int vdi_refresh_inode(struct nofuse_namespace *ns)
 	 * is_inode_refresh_req() doesn't require the flag to run
 	 * validate_myself() on success.
 	 */
-	ret = sd_read_object(vid_to_vdi_oid(ns->nsid), buf, refresh_len, 0);
+	ret = sd_read_object(vid_to_vdi_oid(ns->vid), buf, refresh_len, 0);
 	if (ret == SD_RES_SUCCESS) {
 		sd_mutex_lock(&ns->inode_lock);
 		memcpy(ns->inode, buf, refresh_len);
@@ -92,7 +92,7 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 				create = true;
 				old_oid = vid_to_data_oid(data_vid, idx);
 			}
-			oid = vid_to_data_oid(qe->ns->nsid, idx);
+			oid = vid_to_data_oid(qe->ns->vid, idx);
 			ret = sd_write_object_tgt(oid, old_oid, (char *)data,
 						  len, off, create);
 			if (ret != SD_RES_INODE_INVALIDATED)
@@ -103,7 +103,7 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 			}
 			ctrl_info(ep, "tag %d VDI %"PRIx32" idx %"PRIx64
 				  " inode invalidated",
-				  qe->tag, qe->ns->nsid, idx);
+				  qe->tag, qe->ns->vid, idx);
 			ret = vdi_refresh_inode(qe->ns);
 			if (ret != SD_RES_SUCCESS)
 				break;
@@ -121,15 +121,15 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 			sd_mutex_unlock(&qe->ns->inode_lock);
 			for (retry = 0; retry < INODE_MAX_RETRY; retry++) {
 				ret = sd_inode_write_vid(qe->ns->inode, idx,
-							 qe->ns->nsid,
-							 qe->ns->nsid,
+							 qe->ns->vid,
+							 qe->ns->vid,
 							 SD_FLAG_CMD_TGT,
 							 false, false);
 				if (ret != SD_RES_INODE_INVALIDATED)
 					break;
 				ctrl_info(ep, "tag %d VDI %"PRIx32
 					  " idx %"PRIx64" inode invalidated",
-					  qe->tag, qe->ns->nsid, idx);
+					  qe->tag, qe->ns->vid, idx);
 				if (sys->all_nodes_optimized) {
 					refresh_inode_async(qe->ns);
 					return NVME_SC_CTRL_PATH_ERROR;
@@ -144,7 +144,7 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 				sd_mutex_unlock(&qe->ns->inode_lock);
 				ctrl_err(ep, "tag %d VDI %"PRIx32
 					 " idx %"PRIx64" failed to update inode: %s",
-					 qe->tag, qe->ns->nsid, idx,
+					 qe->tag, qe->ns->vid, idx,
 					 sd_strerror(ret));
 				return ret == SD_RES_INODE_INVALIDATED ?
 					NVME_SC_CMD_INTERRUPTED :
@@ -170,13 +170,13 @@ static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 		unsigned int idx = pos / SD_DATA_OBJ_SIZE;
 		off_t off = pos % SD_DATA_OBJ_SIZE;
 		size_t len = min(data_len, SD_DATA_OBJ_SIZE - off);
-		uint64_t oid = vid_to_data_oid(qe->ns->nsid, idx);
+		uint64_t oid = vid_to_data_oid(qe->ns->vid, idx);
 		uint32_t data_vid;
 
 		sd_mutex_lock(&qe->ns->inode_lock);
 		data_vid = sd_inode_get_vid(qe->ns->inode, idx);
 		sd_mutex_unlock(&qe->ns->inode_lock);
-		if (!data_vid && is_refresh_required(qe->ns->nsid)) {
+		if (!data_vid && is_refresh_required(qe->ns->vid)) {
 			/*
 			 * Our cached inode is known stale (we're marked
 			 * invalidated): idx might have been created since we
@@ -188,7 +188,7 @@ static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 			 */
 			ctrl_info(ep, "tag %d VDI %"PRIx32
 				  " idx %u inode invalidated, %s",
-				  qe->tag, qe->ns->nsid, idx,
+				  qe->tag, qe->ns->vid, idx,
 				  sys->all_nodes_optimized ?
 				  "aborting" : "refreshing");
 			if (sys->all_nodes_optimized) {
@@ -199,7 +199,7 @@ static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 			if (ret != SD_RES_SUCCESS) {
 				ctrl_err(ep, "tag %d VDI %"PRIx32
 					 " idx %u inode refresh failed: %s",
-					 qe->tag, qe->ns->nsid, idx,
+					 qe->tag, qe->ns->vid, idx,
 					 sd_strerror(ret));
 				return NVME_SC_INTERNAL | NVME_SC_DNR;
 			}
@@ -291,7 +291,7 @@ static int vdi_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 		ret = sd_inode_set_vid_range(qe->ns->inode, idx, idx_end - 1, 0);
 		if (ret == SD_RES_SUCCESS) {
 			inode_off = offsetof(struct sd_inode, data_vdi_id[idx]);
-			ret = sd_write_object(vid_to_vdi_oid(qe->ns->nsid),
+			ret = sd_write_object(vid_to_vdi_oid(qe->ns->vid),
 					      (char *)qe->ns->inode + inode_off,
 					      nr_idx * sizeof(uint32_t),
 					      inode_off, false);
@@ -304,7 +304,7 @@ static int vdi_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 			return NVME_SC_INTERNAL | NVME_SC_DNR;
 		}
 		for (; idx < idx_end; idx++) {
-			uint64_t oid = vid_to_data_oid(qe->ns->nsid, idx);
+			uint64_t oid = vid_to_data_oid(qe->ns->vid, idx);
 
 			ret = sd_remove_object(oid);
 			if (ret != SD_RES_SUCCESS && ret != SD_RES_NO_OBJ) {

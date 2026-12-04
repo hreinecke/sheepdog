@@ -431,12 +431,21 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 
 	memset(&id, 0, sizeof(id));
 
-	nguid = (uint64_t)ns->subsys_id << 32 | NOFUSE_OUI;
-	memcpy(&id.nguid[0], &nguid, sizeof(nguid));
-	nguid = vid_to_vdi_oid(ns->nsid);
-	memcpy(&id.nguid[8], &nguid, sizeof(nguid));
-	eui64 = htole64((uint64_t)NOFUSE_OUI << 32 | ns->nsid);
-	memcpy(&id.eui64, &eui64, sizeof(id.eui64));
+	/*
+	 * A namespace with a UUID is identified by it alone, like on a
+	 * kernel target.  The NGUID and EUI64 derive from the ACL and the
+	 * VDI ids, which change when the subsystem or the namespace VDI is
+	 * created again; with the same NSID and UUID but another NGUID, the
+	 * hosts would drop the namespace as 'identifiers changed'.
+	 */
+	if (uuid_is_null(ns->uuid)) {
+		nguid = (uint64_t)ns->subsys_id << 32 | NOFUSE_OUI;
+		memcpy(&id.nguid[0], &nguid, sizeof(nguid));
+		nguid = vid_to_vdi_oid(ns->vid);
+		memcpy(&id.nguid[8], &nguid, sizeof(nguid));
+		eui64 = htole64((uint64_t)NOFUSE_OUI << 32 | ns->vid);
+		memcpy(&id.eui64, &eui64, sizeof(id.eui64));
+	}
 
 	id.nsze = (uint64_t)ns->size / ns->blksize;
 	id.ncap = id.nsze;
@@ -537,6 +546,10 @@ static int handle_identify_ns_desc_list(struct nofuse_queue *ep, uint32_t nsid,
 	desc_list += desc->nidl;
 	desc_len -= desc->nidl;
 
+	/* see handle_identify_ns() */
+	if (!uuid_is_null(ns->uuid))
+		goto done;
+
 	if (desc_len < sizeof(*desc) + NVME_NIDT_NGUID_LEN) {
 		ctrl_info(ep, "no space for nguid");
 		goto parse_eui64;
@@ -549,7 +562,7 @@ static int handle_identify_ns_desc_list(struct nofuse_queue *ep, uint32_t nsid,
 	nguid = (uint64_t)ns->subsys->id << 32 | NOFUSE_OUI;
 	memcpy(desc_list, &nguid, sizeof(nguid));
 	desc_list += sizeof(nguid);
-	nguid = vid_to_vdi_oid(ns->nsid);
+	nguid = vid_to_vdi_oid(ns->vid);
 	memcpy(desc_list, &nguid, sizeof(nguid));
 	desc_list += sizeof(nguid);
 	desc_len -= desc->nidl;
@@ -564,7 +577,7 @@ parse_eui64:
 	desc->nidl = NVME_NIDT_EUI64_LEN;
 	desc_list += sizeof(*desc);
 	desc_len -= sizeof(*desc);
-	nguid = htole64((uint64_t)NOFUSE_OUI << 32 | ns->nsid);
+	nguid = htole64((uint64_t)NOFUSE_OUI << 32 | ns->vid);
 	memcpy(desc_list, &nguid, sizeof(nguid));
 	desc_list += desc->nidl;
 	desc_len -= desc->nidl;
