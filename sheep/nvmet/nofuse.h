@@ -139,7 +139,25 @@ struct ep_qe {
 
 enum { RECV_PDU, RECV_DATA, HANDLE_PDU };
 
+/* A DH-HMAC-CHAP key, and the hash in its 'DHHC-1:XX:' header */
+struct nofuse_dhchap_key {
+	uint8_t key[64];
+	size_t len;
+	uint8_t hash;
+};
+
 struct nofuse_queue_auth {
+	/*
+	 * The keys of the host and the controller, and the hash and DH
+	 * group to select, which auth_negotiate() reads from the host's
+	 * VDI on every (re-)authentication of the queue: they may change
+	 * while the host is connected, and each queue authenticates on its
+	 * own thread.  A key with len 0 is not set; dhgroup is -1 if not set.
+	 */
+	struct nofuse_dhchap_key host_key;
+	struct nofuse_dhchap_key ctrl_key;
+	uint8_t hash;
+	int dhgroup;
 	unsigned int dhchap_step;
 	unsigned int dhchap_status;
 	unsigned char *dhchap_c1;
@@ -525,6 +543,8 @@ const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
 				 const char *subsysnqn,
 				 uint8_t *shash_id,
 				 size_t *key_len);
+int read_dhchap_keys(const char *hostnqn, const char *subsysnqn,
+		     struct nofuse_queue_auth *auth);
 
 int nofuse_init(void);
 void nofuse_exit(void);

@@ -953,6 +953,97 @@ const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
 	return key;
 }
 
+static void copy_dhchap_key(struct nofuse_dhchap_key *key,
+			    const struct nvme_psk_data *psk)
+{
+	if (sscanf(psk->protocol, "DHHC-1:%02hhx", &key->hash) != 1 ||
+	    psk->key_len > sizeof(key->key))
+		return;
+	memcpy(key->key, psk->key, psk->key_len);
+	key->len = psk->key_len;
+}
+
+/*
+ * Read the DH-HMAC-CHAP keys of 'hostnqn' for 'subsysnqn' from the VDI
+ * of the host into 'auth': the key of the host, stored with the host and
+ * the subsystem NQN, which also holds the hash and the DH group to
+ * select, and the key of the controller, stored with the NQNs swapped.
+ * The first usable key of each wins.  Without a host VDI there are no
+ * keys.  The entries are packed at the start of data_vdi_id[], so read
+ * them in chunks until the first empty one.
+ */
+int read_dhchap_keys(const char *hostnqn, const char *subsysnqn,
+		     struct nofuse_queue_auth *auth)
+{
+	const unsigned int chunk = 32;
+	const unsigned int num_entries = SD_INODE_DATA_INDEX_SIZE /
+		sizeof(struct nvme_psk_data);
+	struct nvme_psk_data *psk;
+	bool host_found = false, ctrl_found = false, done = false;
+	uint32_t vid;
+	int ret;
+
+	memset(&auth->host_key, 0, sizeof(auth->host_key));
+	memset(&auth->ctrl_key, 0, sizeof(auth->ctrl_key));
+	auth->hash = 0;
+	auth->dhgroup = -1;
+
+	ret = lookup_vdi_name(hostnqn, 0, &vid);
+	if (ret == SD_RES_NO_VDI)
+		return 0;
+	if (ret != SD_RES_SUCCESS) {
+		sd_warn("failed to look up host %s: %s", hostnqn,
+			sd_strerror(ret));
+		return -EIO;
+	}
+
+	psk = xmalloc(chunk * sizeof(*psk));
+	for (unsigned int i = 0; i < num_entries && !done; i += chunk) {
+		unsigned int n = MIN(chunk, num_entries - i);
+
+		ret = sd_read_object(vid_to_vdi_oid(vid), (char *)psk,
+				     n * sizeof(*psk),
+				     data_vid_offset(0) + i * sizeof(*psk));
+		if (ret != SD_RES_SUCCESS) {
+			sd_warn("failed to read keys of host %s: %s",
+				hostnqn, sd_strerror(ret));
+			free(psk);
+			return -EIO;
+		}
+		for (unsigned int j = 0; j < n; j++) {
+			const struct nvme_psk_data *p = &psk[j];
+
+			if (!strlen(p->protocol)) {
+				done = true;
+				break;
+			}
+			if (strncmp(p->protocol, "DHHC-", 5) ||
+			    (p->flags & (NVME_PSK_FLAG_EXPIRED |
+					 NVME_PSK_FLAG_REVOKED)))
+				continue;
+			if (!host_found && !strcmp(p->hostnqn, hostnqn) &&
+			    !strcmp(p->subsysnqn, subsysnqn)) {
+				host_found = true;
+				copy_dhchap_key(&auth->host_key, p);
+				auth->hash = p->dhchap_hash;
+				if (p->flags & NVME_PSK_FLAG_DHGROUP)
+					auth->dhgroup = p->dhchap_dhgroup;
+			} else if (!ctrl_found &&
+				   !strcmp(p->hostnqn, subsysnqn) &&
+				   !strcmp(p->subsysnqn, hostnqn)) {
+				ctrl_found = true;
+				copy_dhchap_key(&auth->ctrl_key, p);
+			}
+			if (host_found && ctrl_found) {
+				done = true;
+				break;
+			}
+		}
+	}
+	free(psk);
+	return 0;
+}
+
 /*
  * Queue an event for nofuse_main()'s loop if the main thread is
  * not stopped. Returns '0' if the event has been queued, -ESHUTDOWN

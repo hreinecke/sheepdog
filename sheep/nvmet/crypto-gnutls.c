@@ -384,9 +384,9 @@ int auth_host_hash(struct nofuse_queue *ep, uint8_t *response,
 		return -EINVAL;
 	}
 
-	transformed_key = auth_transform_key(ep->ctrl->host_key_hash,
-					     ep->ctrl->host_key,
-					     ep->ctrl->host_key_len,
+	transformed_key = auth_transform_key(ep->auth.host_key.hash,
+					     ep->auth.host_key.key,
+					     ep->auth.host_key.len,
 					     ep->ctrl->hostnqn,
 					     &transformed_key_len);
 	if (!transformed_key) {
@@ -489,9 +489,9 @@ int auth_ctrl_hash(struct nofuse_queue *ep, uint8_t *response,
 		return -EINVAL;
 	}
 
-	transformed_key = auth_transform_key(ep->ctrl->ctrl_key_hash,
-					     ep->ctrl->ctrl_key,
-					     ep->ctrl->ctrl_key_len,
+	transformed_key = auth_transform_key(ep->auth.ctrl_key.hash,
+					     ep->auth.ctrl_key.key,
+					     ep->auth.ctrl_key.len,
 					     ep->ctrl->subsys->nqn,
 					     &transformed_key_len);
 	if (!transformed_key)

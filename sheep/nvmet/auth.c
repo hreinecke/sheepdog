@@ -33,7 +33,7 @@ static const struct auth_hmac_map {
 } hmac_map[] = {
 	[NVME_AUTH_HASH_UNDEF] = { .name = "undef" },
 	[NVME_AUTH_HASH_SHA256] = { .name = "sha256" },
-	[NVME_AUTH_HASH_SHA384] = { .name = "sha385" },
+	[NVME_AUTH_HASH_SHA384] = { .name = "sha384" },
 	[NVME_AUTH_HASH_SHA512] = { .name = "sha512" },
 };
 
@@ -108,7 +108,8 @@ static uint8_t auth_negotiate(struct nofuse_queue *ep, struct ep_qe *qe,
 {
 	struct nofuse_queue_auth *auth = &qe->ep->auth;
 	struct nvmf_auth_dhchap_negotiate_data *data = d;
-	int i, hmac_id = -1, dhgid = -1;
+	int i, hmac_id = -1, keylen_hmac_id = -1, fallback_hmac_id = -1;
+	int dhgid = -1;
 	bool null_dhgid = false;
 
 	if (tl < sizeof(*data) +
@@ -134,14 +135,47 @@ static uint8_t auth_negotiate(struct nofuse_queue *ep, struct ep_qe *qe,
 	    NVME_AUTH_DHCHAP_AUTH_ID)
 		return NVME_AUTH_DHCHAP_FAILURE_INCORRECT_PAYLOAD;
 
+	/* the hash IDs are idlist[0..29], the DH group IDs idlist[30..59] */
+	if (data->auth_protocol[0].dhchap.halen >
+	    NVME_AUTH_DHCHAP_MAX_HASH_IDS ||
+	    data->auth_protocol[0].dhchap.dhlen >
+	    NVME_AUTH_DHCHAP_MAX_DH_IDS)
+		return NVME_AUTH_DHCHAP_FAILURE_INCORRECT_PAYLOAD;
+
+	/*
+	 * The keys may have changed since the last authentication, read
+	 * them again, like a kernel target does.
+	 */
+	if (read_dhchap_keys(ep->ctrl->hostnqn, ep->ctrl->subsys->nqn,
+			     auth) < 0)
+		return NVME_AUTH_DHCHAP_FAILURE_FAILED;
+
+	/*
+	 * Select the hash set for the host if the host offers it, else the
+	 * one matching the length of the host key, else the first usable
+	 * one the host offers.
+	 */
 	for (i = 0; i < data->auth_protocol[0].dhchap.halen; i++) {
 		uint8_t tmp_hmac_id = data->auth_protocol[0].dhchap.idlist[i];
 		size_t hmac_len = nvme_dhchap_hash_len(tmp_hmac_id);
 
-		if (hmac_len == ep->ctrl->host_key_len) {
+		if (!hmac_len)
+			continue;
+		if (auth->hash && tmp_hmac_id == auth->hash) {
 			hmac_id = tmp_hmac_id;
 			break;
 		}
+		if (keylen_hmac_id < 0 && hmac_len == auth->host_key.len)
+			keylen_hmac_id = tmp_hmac_id;
+		if (fallback_hmac_id < 0)
+			fallback_hmac_id = tmp_hmac_id;
+	}
+	if (hmac_id < 0) {
+		if (auth->hash)
+			ctrl_info(ep, "configured HMAC %s not offered",
+				  auth_hmac_name(auth->hash));
+		hmac_id = keylen_hmac_id >= 0 ?
+			keylen_hmac_id : fallback_hmac_id;
 	}
 	if (hmac_id < 0) {
 		ctrl_info(ep, "No usable HMAC found");
@@ -150,15 +184,37 @@ static uint8_t auth_negotiate(struct nofuse_queue *ep, struct ep_qe *qe,
 	auth->shash_id = hmac_id;
 	ctrl_info(ep, "Selected HMAC %s (%u)",
 		  auth_hmac_name(auth->shash_id), auth->shash_id);
-	for (i = 0; i < data->auth_protocol[0].dhchap.dhlen; i++) {
-		int tmp_dhgid = data->auth_protocol[0].dhchap.idlist[i + 30];
 
-		if (tmp_dhgid == NVME_AUTH_DHGROUP_NULL)
-			null_dhgid = true;
-		else if (auth_dhgroup_name(tmp_dhgid) &&
-			 ep->ctrl->host_key_hash != 0) {
-			dhgid = tmp_dhgid;
-			break;
+	/* Select the DH group set for the host if the host offers it */
+	if (auth->dhgroup >= 0 &&
+	    (auth->dhgroup == NVME_AUTH_DHGROUP_NULL ||
+	     auth_dhgroup_name(auth->dhgroup))) {
+		for (i = 0; i < data->auth_protocol[0].dhchap.dhlen; i++) {
+			if (data->auth_protocol[0].dhchap.idlist[i + 30] ==
+			    auth->dhgroup) {
+				dhgid = auth->dhgroup;
+				break;
+			}
+		}
+		if (dhgid < 0)
+			ctrl_info(ep, "configured DH group %s not offered",
+				  auth_dhgroup_name(auth->dhgroup));
+	}
+	if (dhgid == NVME_AUTH_DHGROUP_NULL) {
+		null_dhgid = true;
+		dhgid = -1;
+	} else if (dhgid < 0) {
+		for (i = 0; i < data->auth_protocol[0].dhchap.dhlen; i++) {
+			int tmp_dhgid =
+				data->auth_protocol[0].dhchap.idlist[i + 30];
+
+			if (tmp_dhgid == NVME_AUTH_DHGROUP_NULL)
+				null_dhgid = true;
+			else if (auth_dhgroup_name(tmp_dhgid) &&
+				 auth->host_key.hash != 0) {
+				dhgid = tmp_dhgid;
+				break;
+			}
 		}
 	}
 	if (dhgid < 0) {
@@ -206,7 +262,7 @@ static uint8_t nvme_auth_reply(struct ep_qe *qe, void *d, uint32_t tl)
 	if (!response)
 		return NVME_AUTH_DHCHAP_FAILURE_FAILED;
 
-	if (!qe->ep->ctrl->host_key) {
+	if (!auth->host_key.len) {
 		ctrl_err(qe->ep, "no host key");
 		free(response);
 		return NVME_AUTH_DHCHAP_FAILURE_FAILED;
@@ -498,7 +554,7 @@ static int auth_success1(struct ep_qe *qe, void *d, int al)
 	data->t_id = htole16(qe->ep->auth.dhchap_tid);
 	data->hl = hash_len;
 	if (qe->ep->auth.dhchap_c2) {
-		if (!qe->ep->ctrl->ctrl_key) {
+		if (!qe->ep->auth.ctrl_key.len) {
 			ctrl_err(qe->ep, "no ctrl key");
 			return NVME_AUTH_DHCHAP_FAILURE_FAILED;
 		}

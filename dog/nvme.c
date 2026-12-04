@@ -33,6 +33,9 @@ static struct sd_option nvme_options[] = {
 	{'A', "acl", true, "specify a ACL name"},
 	{'f', "force", false, "do operation forcibly"},
 	{'c', "ctrl_key", false, "use controller key"},
+	{'H', "hash", true, "DH-HMAC-CHAP hash: sha256, sha384 or sha512"},
+	{'D', "dhgroup", true, "DH-HMAC-CHAP DH group: null, ffdhe2048,\n"
+	 "                          ffdhe3072, ffdhe4096, ffdhe6144 or ffdhe8192"},
 	{ 0, NULL, false, NULL },
 };
 
@@ -40,7 +43,46 @@ static struct nvme_cmd_data {
 	char aclname[SD_MAX_VDI_TAG_LEN];
 	bool force;
 	bool ctrl_key;
-} nvme_cmd_data = { 0 };
+	int hash;	/* NVMe hash identifier, 0 if not given */
+	int dhgroup;	/* NVMe DH group identifier, -1 if not given */
+} nvme_cmd_data = { .dhgroup = -1 };
+
+/* The NVMe DH-HMAC-CHAP hash and DH group identifiers */
+static const char * const dhchap_hash_names[] = {
+	[1] = "sha256",
+	[2] = "sha384",
+	[3] = "sha512",
+};
+
+static const char * const dhchap_dhgroup_names[] = {
+	[0] = "null",
+	[1] = "ffdhe2048",
+	[2] = "ffdhe3072",
+	[3] = "ffdhe4096",
+	[4] = "ffdhe6144",
+	[5] = "ffdhe8192",
+};
+
+/* Accept 'sha256' and 'hmac(sha256)', like a kernel target does */
+static int parse_dhchap_hash(const char *name)
+{
+	char buf[16];
+
+	if (sscanf(name, "hmac(%15[^)])", buf) == 1)
+		name = buf;
+	for (int i = 1; i < ARRAY_SIZE(dhchap_hash_names); i++)
+		if (!strcmp(name, dhchap_hash_names[i]))
+			return i;
+	return -1;
+}
+
+static int parse_dhchap_dhgroup(const char *name)
+{
+	for (int i = 0; i < ARRAY_SIZE(dhchap_dhgroup_names); i++)
+		if (!strcmp(name, dhchap_dhgroup_names[i]))
+			return i;
+	return -1;
+}
 
 static int nvme_create_host(const char *hostnqn, uint32_t *vid)
 {
@@ -127,6 +169,15 @@ static void print_psk_list(struct sd_inode *inode,
 			}
 			JSON_ADD_STRING(psk_obj, "key", encoded_key);
 			JSON_ADD_INT(psk_obj, "key_len", psk->key_len);
+			if (psk->dhchap_hash &&
+			    psk->dhchap_hash < ARRAY_SIZE(dhchap_hash_names))
+				JSON_ADD_STRING(psk_obj, "hash",
+					dhchap_hash_names[psk->dhchap_hash]);
+			if ((psk->flags & NVME_PSK_FLAG_DHGROUP) &&
+			    psk->dhchap_dhgroup <
+			    ARRAY_SIZE(dhchap_dhgroup_names))
+				JSON_ADD_STRING(psk_obj, "dhgroup",
+					dhchap_dhgroup_names[psk->dhchap_dhgroup]);
 			json_object_array_add(out_obj, psk_obj);
 		} else {
 			if (!strcmp(protocol, "DHHC"))
@@ -453,6 +504,11 @@ static int nvme_import_dhchap(int argc, char **argv)
 		hostnqn = nvme_cmd_data.aclname;
 	} else
 		subsysnqn = nvme_cmd_data.aclname;
+	/*
+	 * sheep uses the first key for the host and the subsystem, so
+	 * another one would be ignored; -f replaces it instead, keeping
+	 * the hash and the DH group set for it.
+	 */
 	num_entries = sizeof(inode->data_vdi_id) /
 		sizeof(struct nvme_psk_data);
 	psk = (struct nvme_psk_data *)inode->data_vdi_id;
@@ -461,13 +517,17 @@ static int nvme_import_dhchap(int argc, char **argv)
 			free_psk = psk;
 			break;
 		}
-		if (!strncmp(psk->protocol, keydata, 9) &&
+		if (!strncmp(psk->protocol, "DHHC-", 5) &&
 		    !strcmp(psk->hostnqn, hostnqn) &&
-		    !strcmp(psk->subsysnqn, subsysnqn) &&
-		    !strcmp(psk->digest, psk_digest)) {
-			sd_err("Host %"PRIx32" duplicate PSK for '%s'",
-			       vid, nvme_cmd_data.aclname);
-			ret = EXIT_FAILURE;
+		    !strcmp(psk->subsysnqn, subsysnqn)) {
+			if (!nvme_cmd_data.force) {
+				sd_err("Host %"PRIx32" already has a key for "
+				       "'%s', use -f to replace it", vid,
+				       nvme_cmd_data.aclname);
+				ret = EXIT_FAILURE;
+				goto out;
+			}
+			free_psk = psk;
 			break;
 		}
 		psk++;
@@ -478,7 +538,17 @@ static int nvme_import_dhchap(int argc, char **argv)
 		ret = EXIT_FAILURE;
 		goto out;
 	}
-	memset(free_psk, 0, sizeof(*free_psk));
+	if (strlen(free_psk->protocol)) {
+		uint8_t dhchap_hash = free_psk->dhchap_hash;
+		uint8_t dhchap_dhgroup = free_psk->dhchap_dhgroup;
+		uint8_t flags = free_psk->flags & NVME_PSK_FLAG_DHGROUP;
+
+		memset(free_psk, 0, sizeof(*free_psk));
+		free_psk->dhchap_hash = dhchap_hash;
+		free_psk->dhchap_dhgroup = dhchap_dhgroup;
+		free_psk->flags = flags;
+	} else
+		memset(free_psk, 0, sizeof(*free_psk));
 	strncpy(free_psk->protocol, keydata, 9);
 	strcpy(free_psk->hostnqn, hostnqn);
 	strcpy(free_psk->subsysnqn, subsysnqn);
@@ -546,11 +616,91 @@ static int nvme_list_dhchap(int argc, char **argv)
 	return ret;
 }
 
+/*
+ * Set the hash and the DH group the controller selects when the host
+ * authenticates to the ACL, which must offer them; otherwise sheep falls
+ * back to one the host offers, like a kernel target.  They are stored
+ * with the DH-HMAC-CHAP key of the host for the ACL.
+ */
+static int nvme_set_dhchap(int argc, char **argv)
+{
+	const char *hostnqn = argv[optind];
+	struct nvme_psk_data *psk;
+	struct sd_inode *inode;
+	unsigned int num_entries, i;
+	uint32_t vid;
+	int ret;
+
+	if (!strlen(nvme_cmd_data.aclname)) {
+		sd_err("ACL name not present");
+		return EXIT_USAGE;
+	}
+	if (!nvme_cmd_data.hash && nvme_cmd_data.dhgroup < 0) {
+		sd_err("Specify the hash (-H) or the DH group (-D)");
+		return EXIT_USAGE;
+	}
+	ret = find_vdi_name(hostnqn, 0, "", 0, &vid);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("Failed to open host %s: %s", hostnqn,
+		       sd_strerror(ret));
+		return ret == SD_RES_NO_VDI ? EXIT_MISSING : EXIT_FAILURE;
+	}
+	inode = xmalloc(SD_INODE_SIZE);
+	ret = dog_read_object(vid_to_vdi_oid(vid), inode,
+			      SD_INODE_SIZE, 0, true);
+	if (ret != SD_RES_SUCCESS) {
+		ret = EXIT_FAILURE;
+		goto out;
+	}
+
+	num_entries = sizeof(inode->data_vdi_id) /
+		sizeof(struct nvme_psk_data);
+	psk = (struct nvme_psk_data *)inode->data_vdi_id;
+	for (i = 0; i < num_entries; i++, psk++) {
+		if (!strlen(psk->protocol)) {
+			i = num_entries;
+			break;
+		}
+		if (!strncmp(psk->protocol, "DHHC-", 5) &&
+		    !strcmp(psk->hostnqn, hostnqn) &&
+		    !strcmp(psk->subsysnqn, nvme_cmd_data.aclname))
+			break;
+	}
+	if (i == num_entries) {
+		sd_err("Host %s has no DH-HMAC-CHAP key for '%s'",
+		       hostnqn, nvme_cmd_data.aclname);
+		ret = EXIT_MISSING;
+		goto out;
+	}
+
+	if (nvme_cmd_data.hash)
+		psk->dhchap_hash = nvme_cmd_data.hash;
+	if (nvme_cmd_data.dhgroup >= 0) {
+		psk->dhchap_dhgroup = nvme_cmd_data.dhgroup;
+		psk->flags |= NVME_PSK_FLAG_DHGROUP;
+	}
+	ret = dog_write_object(vid_to_vdi_oid(vid), 0, psk, sizeof(*psk),
+			       (char *)psk - (char *)inode,
+			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT,
+			       SD_MAX_COPIES, 0, false);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("failed to update host inode %"PRIx64": %s",
+		       vid_to_vdi_oid(vid), sd_strerror(ret));
+		ret = EXIT_FAILURE;
+	} else
+		ret = EXIT_SUCCESS;
+out:
+	free(inode);
+	return ret;
+}
+
 static struct subcommand dhchap_modify_cmd[] = {
 	{ "import", NULL, NULL, "import a DH-HMAC-CHAP PSK", NULL,
 	  CMD_NEED_ARG, nvme_import_dhchap},
 	{ "list", NULL, NULL, "list DH-HMAC-CHAP PSKs", NULL,
 	  CMD_NEED_ARG, nvme_list_dhchap},
+	{ "set", NULL, NULL, "set the DH-HMAC-CHAP hash and DH group", NULL,
+	  CMD_NEED_ARG, nvme_set_dhchap},
 	{NULL},
 };
 
@@ -563,7 +713,7 @@ static struct subcommand nvme_cmd[] = {
 	{"psk", "<hostnqn>", "fajphrvTA", "modify a TLS PSK",
 	 NULL, CMD_NEED_ROOT|CMD_NEED_ARG,
 	 psk_modify, nvme_options},
-	{"dhchap", "<hostnqn>", "cfajphrvTA", "modify a DH-HMAC-CHAP secret",
+	{"dhchap", "<hostnqn>", "cHDfajphrvTA", "modify a DH-HMAC-CHAP secret",
 	 NULL, CMD_NEED_ROOT|CMD_NEED_ARG,
 	 dhchap_modify, nvme_options},
 	{NULL,},
@@ -577,6 +727,23 @@ static int nvme_parser(int ch, const char *opt)
 		break;
 	case 'f':
 		nvme_cmd_data.force = true;
+		break;
+	case 'c':
+		nvme_cmd_data.ctrl_key = true;
+		break;
+	case 'H':
+		nvme_cmd_data.hash = parse_dhchap_hash(opt);
+		if (nvme_cmd_data.hash < 0) {
+			sd_err("Invalid hash '%s'", opt);
+			exit(EXIT_USAGE);
+		}
+		break;
+	case 'D':
+		nvme_cmd_data.dhgroup = parse_dhchap_dhgroup(opt);
+		if (nvme_cmd_data.dhgroup < 0) {
+			sd_err("Invalid DH group '%s'", opt);
+			exit(EXIT_USAGE);
+		}
 		break;
 	}
 

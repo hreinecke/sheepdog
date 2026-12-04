@@ -472,11 +472,20 @@ struct vdi_lock_state {
 };
 
 #ifdef HAVE_NVMET
+/* bits of nvme_psk_data.flags */
 enum nvme_psk_flags {
-	NVME_PSK_FLAG_EXPIRED,
-	NVME_PSK_FLAG_REVOKED,
+	NVME_PSK_FLAG_EXPIRED = 1 << 0,
+	NVME_PSK_FLAG_REVOKED = 1 << 1,
+	/* dhchap_dhgroup is set; the NULL DH group is 0 */
+	NVME_PSK_FLAG_DHGROUP = 1 << 2,
 };
 
+/*
+ * A TLS PSK or DH-HMAC-CHAP key of a host, stored in the data_vdi_id[]
+ * of the host's VDI.  The DH-HMAC-CHAP key of the host for a subsystem
+ * also holds the hash and DH group the controller selects, like the
+ * dhchap_hash and dhchap_dhgroup of a host on a kernel target.
+ */
 struct nvme_psk_data {
 	char protocol[16];
 	char hostnqn[256];
@@ -487,8 +496,21 @@ struct nvme_psk_data {
 	uint8_t key_len;
 	uint8_t hash_len;
 	uint8_t flags;
+	/* NVMe hash identifier, 0 if not set */
+	uint8_t dhchap_hash;
+	/* NVMe DH group identifier, if NVME_PSK_FLAG_DHGROUP is set */
+	uint8_t dhchap_dhgroup;
+	uint8_t __pad[2];
 	uint64_t ctime;
 };
+
+#define NVME_PSK_DATA_SIZE 672
+
+static inline __attribute__((used)) void __nvme_psk_data_build_bug_ons(void)
+{
+	/* the hash and the DH group took the padding before ctime */
+	BUILD_BUG_ON(sizeof(struct nvme_psk_data) != NVME_PSK_DATA_SIZE);
+}
 #endif
 
 #endif /* __INTERNAL_PROTO_H__ */
