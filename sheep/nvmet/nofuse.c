@@ -218,9 +218,25 @@ struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 	return ns;
 }
 
+static void update_disc_ports(struct nofuse_context *ctx)
+{
+	unsigned long gen = uatomic_add_return(&genctr, 1);
+	struct nofuse_subsystem *disc_subsys;
+
+	sd_debug("discovery log generation %lu: %d remote ports",
+		 gen, ctx->nr_nodes);
+
+	/* ACL VDI IDs are never 0, so the discovery subsystem uses ID 0 */
+	disc_subsys = lookup_subsystem_by_id(0);
+	if (disc_subsys) {
+		raise_disc_changed_aen(disc_subsys);
+		put_subsystem(disc_subsys);
+	}
+}
+
 static int lookup_nodes(struct nofuse_context *ctx)
 {
-	int ret;
+	int ret, port_changed = 0;
 	unsigned int size, nr_nodes = 0;
 	struct rb_root nodes;
 	struct sd_node *buf = NULL;
@@ -270,9 +286,15 @@ static int lookup_nodes(struct nofuse_context *ctx)
 				raise_ana_changed_aen(subsys);
 			}
 			sd_mutex_unlock(&ctx->subsys_lock);
+			if (n->nid.io_port)
+				port_changed++;
 		}
 		rb_insert(&ctx->nroot, n, rb, node_cmp);
 		nr_nodes++;
+	}
+	rb_for_each_entry(ent, &nodes, rb) {
+		if (ent->nid.io_port)
+			port_changed++;
 	}
 	rb_destroy(&nodes, struct sd_vnode, rb);
 	rb_destroy(&ctx->vroot, struct sd_vnode, rb);
@@ -282,6 +304,9 @@ static int lookup_nodes(struct nofuse_context *ctx)
 		nodes_to_vnodes(&ctx->nroot, &ctx->vroot);
 	ctx->nr_nodes = nr_nodes;
 	sd_mutex_unlock(&ctx->root_lock);
+	if (port_changed)
+		update_disc_ports(ctx);
+
 out:
 	free(buf);
 	return ret < 0 ? ret : nr_nodes;
@@ -670,8 +695,73 @@ int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
 	return num_allowed_hosts;
 }
 
-size_t format_port_disc_log(struct nofuse_disc_port *port, const char *hostnqn,
-			    uint8_t *log, size_t log_len)
+static void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
+		const struct node_id *nid, uint16_t portid,
+		struct nofuse_subsystem *subsys)
+{
+	const char *tsas = NULL;
+
+	if (!entry)
+		return;
+	memset(entry, 0, sizeof(*entry));
+	entry->cntlid = (uint16_t)NVME_CNTLID_DYNAMIC;
+	entry->asqsz = htole16(NVMF_AQ_DEPTH);
+	entry->subtype = subsys->type;
+	entry->portid = htole16(portid);
+	strncpy(entry->subnqn, subsys->nqn, sizeof(entry->subnqn));
+	pstrcpy(entry->traddr, sizeof(entry->traddr),
+		addr_to_str(nid->io_addr, 0));
+	snprintf(entry->trsvcid, sizeof(entry->trsvcid), "%u", nid->io_port);
+
+	entry->trtype = nid_to_nvme_transport(nid, &tsas);
+	entry->adrfam = strchr(entry->traddr, ':') ?
+		NVMF_ADDR_FAMILY_IP6 : NVMF_ADDR_FAMILY_IP4;
+
+	entry->treq = NVMF_TREQ_NOT_SPECIFIED;
+	entry->tsas.tcp.sectype = NVMF_TCP_SECTYPE_NONE;
+	if (tsas && !strcmp(tsas, "tls1.3")) {
+		entry->tsas.tcp.sectype = NVMF_TCP_SECTYPE_TLS13;
+		entry->treq = NVMF_TREQ_NOT_REQUIRED;
+	}
+
+	if (entry->trtype == NVMF_TRTYPE_LOOP)
+		entry->adrfam = NVMF_ADDR_FAMILY_LOOP;
+	if (entry->trtype == NVMF_TRTYPE_FC)
+		entry->adrfam = NVMF_ADDR_FAMILY_FC;
+	if (entry->trtype == NVMF_TRTYPE_RDMA) {
+		entry->adrfam = NVMF_ADDR_FAMILY_IP4;
+		entry->treq = NVMF_TREQ_REQUIRED;
+		entry->tsas.rdma.qptype = NVMF_RDMA_QPTYPE_CONNECTED;
+		entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_NOT_SPECIFIED;
+		entry->tsas.rdma.cms = NVMF_RDMA_CMS_RDMA_CM;
+		entry->tsas.rdma.pkey = 0;
+		if (tsas) {
+			if (!strcmp(tsas, "roce"))
+				entry->tsas.rdma.prtype =
+					NVMF_RDMA_PRTYPE_ROCE;
+			else if (!strcmp(tsas, "rocev2"))
+				entry->tsas.rdma.prtype =
+					NVMF_RDMA_PRTYPE_ROCEV2;
+			else if (!strcmp(tsas, "iwarp"))
+				entry->tsas.rdma.prtype =
+					NVMF_RDMA_PRTYPE_IWARP;
+			else if (!strcmp(tsas, "ib"))
+				entry->tsas.rdma.prtype =
+					NVMF_RDMA_PRTYPE_IB;
+		}
+	}
+	if (entry->trtype == NVMF_TRTYPE_TCP &&
+	    (entry->adrfam != NVMF_ADDR_FAMILY_IP4 &&
+	     entry->adrfam != NVMF_ADDR_FAMILY_IP6)) {
+		if (strchr(entry->traddr, ':'))
+			entry->adrfam = NVMF_ADDR_FAMILY_IP6;
+		else
+			entry->adrfam = NVMF_ADDR_FAMILY_IP4;
+	}
+}
+
+static size_t format_port_disc_log(const struct node_id *nid, uint16_t portid,
+		const char *hostnqn, uint8_t *log, size_t log_len)
 {
 	struct nofuse_subsystem *subsys;
 	size_t cur = 0;
@@ -691,11 +781,38 @@ size_t format_port_disc_log(struct nofuse_disc_port *port, const char *hostnqn,
 			struct nvmf_disc_rsp_page_entry *entry =
 				(struct nvmf_disc_rsp_page_entry *)
 				(log + cur);
-			format_disc_entry(entry, port, subsys);
+			format_disc_entry(entry, nid, portid, subsys);
 		}
 		cur += sizeof(struct nvmf_disc_rsp_page_entry);
 	}
 	sd_mutex_unlock(&this_ctx->subsys_lock);
+	return cur;
+}
+
+/*
+ * Discovery log entries for 'hostnqn': traverse every port
+ * and call 'format_port_disc_log' on each.
+ *
+ * Call this twice, like any log-entries helper: once with log == NULL to
+ * get the required length, once with a real buffer of that length.
+ */
+size_t format_host_disc_log(const char *hostnqn,
+			    uint8_t *log, size_t log_len)
+{
+	struct sd_node *node;
+	size_t cur = 0;
+
+	sd_mutex_lock(&this_ctx->root_lock);
+	rb_for_each_entry(node, &this_ctx->nroot, rb) {
+		const struct node_id *nid = &node->nid;
+
+		if (!nid->io_port)
+			continue;
+		cur += format_port_disc_log(nid, node->zone + 1,
+					    hostnqn, log ? log + cur : NULL,
+					    log ? log_len - cur : 0);
+	}
+	sd_mutex_unlock(&this_ctx->root_lock);
 	return cur;
 }
 
@@ -763,66 +880,6 @@ const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
 		break;
 	}
 	return key;
-}
-
-/*
- * The io_nid of a sheep is its NVMe port, and every subsystem is
- * reachable on each of them: mirror the node list in the discovery
- * ports.  The port ID is the zone + 1, like nofuse_main() uses for the
- * port of this sheep, which add_port() added already.
- *
- * Every scan starts a new generation of the discovery log page, and a
- * port records the generation in which its sheep was last seen, so
- * set_remote_disc_ports() deletes the ports with an older one.  Collect
- * the ports first: set_remote_disc_ports() updates them all at once, and
- * that way root_lock and disc_port_list_mutex are never nested.
- */
-static void update_disc_ports(struct nofuse_context *ctx)
-{
-	unsigned long gen = uatomic_add_return(&genctr, 1);
-	struct nofuse_subsystem *disc_subsys;
-	struct nofuse_disc_port *ports;
-	struct sd_node *node;
-	int nr = 0;
-	bool changed;
-
-	sd_mutex_lock(&ctx->root_lock);
-	ports = xcalloc(ctx->nr_nodes ? ctx->nr_nodes : 1, sizeof(*ports));
-	rb_for_each_entry(node, &ctx->nroot, rb) {
-		const struct node_id *nid = &node->nid;
-		struct nofuse_disc_port *p = &ports[nr];
-		const char *tsas;
-
-		if (!nid->io_port ||
-		    !node_id_cmp(nid, &sys->this_node.nid))
-			continue;
-		if (nr == ctx->nr_nodes)
-			break;
-		p->portid = node->zone + 1;
-		p->trtype = nid_to_nvme_transport(nid, &tsas);
-		pstrcpy(p->traddr, sizeof(p->traddr),
-			addr_to_str(nid->io_addr, 0));
-		p->adrfam = strchr(p->traddr, ':') ?
-			NVMF_ADDR_FAMILY_IP6 : NVMF_ADDR_FAMILY_IP4;
-		snprintf(p->trsvcid, sizeof(p->trsvcid), "%u", nid->io_port);
-		if (tsas)
-			pstrcpy(p->tsas, sizeof(p->tsas), tsas);
-		nr++;
-	}
-	sd_mutex_unlock(&ctx->root_lock);
-
-	changed = set_remote_disc_ports(ports, nr, gen);
-	free(ports);
-	if (!changed)
-		return;
-	sd_debug("discovery log generation %lu: %d remote ports", gen, nr);
-
-	/* ACL VDI IDs are never 0, so the discovery subsystem uses ID 0 */
-	disc_subsys = lookup_subsystem_by_id(0);
-	if (disc_subsys) {
-		raise_disc_changed_aen(disc_subsys);
-		put_subsystem(disc_subsys);
-	}
 }
 
 /*
@@ -997,7 +1054,6 @@ static void process_node_event(struct nofuse_event *ev)
 		return;
 	}
 	sd_debug("cluster has %d nodes", nr_nodes);
-	update_disc_ports(this_ctx);
 
 	if (this_ctx->rescan_subsystems) {
 		sd_debug("rescanning for subsystems");
@@ -1468,7 +1524,6 @@ static void *nofuse_main(void *arg)
 		sd_err("failed to add nvmet port");
 		goto out_close;
 	}
-	update_disc_ports(ctx);
 
 	disc_subsys = xzalloc(sizeof(*disc_subsys));
 	if (!disc_subsys) {

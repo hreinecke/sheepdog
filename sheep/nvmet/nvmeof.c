@@ -695,12 +695,7 @@ static int format_disc_log(struct nofuse_queue *ep,
 	struct nvmf_disc_rsp_page_hdr *log_hdr;
 	struct nvmf_disc_rsp_page_entry *log_ptr;
 
-	/*
-	 * Read the generation before the entries: changes to the discovery
-	 * log bump it first, so the host might get newer entries than the
-	 * generation says, which only makes it read them again, but never
-	 * older ones.
-	 */
+retry:
 	genctr = nofuse_genctr();
 	len = format_host_disc_log(ep->ctrl->hostnqn, NULL, 0);
 	if (len < 0) {
@@ -718,6 +713,15 @@ static int format_disc_log(struct nofuse_queue *ep,
 	log_hdr = (struct nvmf_disc_rsp_page_hdr *)log_buf;
 	log_ptr = log_hdr->entries;
 
+	/*
+	 * If the genctr changed the number of records
+	 * might be different, so recheck to avoid empty
+	 * or missing records.
+	 */
+	if (genctr != nofuse_genctr()) {
+		free(log_buf);
+		goto retry;
+	}
 	if (num_recs) {
 		len = format_host_disc_log(ep->ctrl->hostnqn,
 					   (uint8_t *)log_ptr, len);

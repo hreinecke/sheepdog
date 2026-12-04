@@ -286,8 +286,6 @@ struct nofuse_namespace {
 
 struct nofuse_disc_port {
 	struct list_node node;
-	/* the port of another sheep, see set_remote_disc_ports() */
-	bool remote;
 	/* the generation of the discovery log page, see genctr */
 	unsigned long gen;
 	uint16_t portid;
@@ -295,8 +293,6 @@ struct nofuse_disc_port {
 	uint8_t adrfam;
 	char traddr[NVMF_TRADDR_SIZE];
 	char trsvcid[NVMF_TRSVCID_SIZE];
-	char treq[16];
-	char tsas[16];
 };
 
 struct nofuse_port {
@@ -463,8 +459,6 @@ int del_host(const char *nqn);
 int add_subsys(const char *nqn, int type);
 int del_subsys(const char *nqn);
 
-bool set_remote_disc_ports(const struct nofuse_disc_port *ports, int nr,
-			   unsigned long gen);
 struct nofuse_port *add_port(unsigned int id, uint8_t transport,
 			     const char *trmode, const char *traddr,
 			     int trsvcid, int tls_keyring);
@@ -500,11 +494,6 @@ int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
 			struct sd_inode **host_inode);
 int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
 			       const char *hostnqn, bool *found);
-void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
-		       struct nofuse_disc_port *port,
-		       struct nofuse_subsystem *subsys);
-size_t format_port_disc_log(struct nofuse_disc_port *port, const char *hostnqn,
-			    uint8_t *log, size_t log_len);
 size_t format_host_disc_log(const char *hostnqn, uint8_t *disc_log,
 			    size_t disc_log_len);
 

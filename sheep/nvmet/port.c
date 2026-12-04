@@ -16,76 +16,8 @@
 
 LIST_HEAD(port_list);
 static struct sd_mutex port_list_mutex = SD_MUTEX_INITIALIZER;
-LIST_HEAD(disc_port_list);
-static struct sd_mutex disc_port_list_mutex = SD_MUTEX_INITIALIZER;
 
 static void *run_port(void *arg);
-
-static struct nofuse_disc_port *_disc_port_lookup(
-		const struct nofuse_disc_port *port)
-{
-	struct nofuse_disc_port *d;
-
-	list_for_each_entry(d, &disc_port_list, node) {
-		if (d->trtype == port->trtype &&
-		    d->adrfam == port->adrfam &&
-		    !strcmp(d->traddr, port->traddr) &&
-		    !strcmp(d->trsvcid, port->trsvcid))
-			return d;
-	}
-	return NULL;
-}
-
-/*
- * Make 'ports' the discovery ports of the other sheep: add or update
- * each of them, recording generation 'gen', and delete the ports with an
- * older generation.  All of this under one hold of disc_port_list_mutex,
- * so that format_host_disc_log() never sees a partial update.  Returns
- * true if the discovery log changed.
- */
-bool set_remote_disc_ports(const struct nofuse_disc_port *ports, int nr,
-			   unsigned long gen)
-{
-	struct nofuse_disc_port *disc_port, *tmp;
-	bool changed = false;
-
-	sd_mutex_lock(&disc_port_list_mutex);
-	for (int i = 0; i < nr; i++) {
-		disc_port = _disc_port_lookup(&ports[i]);
-		if (disc_port && !disc_port->remote) {
-			/* The port of this sheep, see add_port() */
-			continue;
-		}
-		if (!disc_port) {
-			disc_port = xzalloc(sizeof(*disc_port));
-			if (!disc_port)
-				continue;
-			disc_port->remote = true;
-			disc_port->trtype = ports[i].trtype;
-			disc_port->adrfam = ports[i].adrfam;
-			strcpy(disc_port->traddr, ports[i].traddr);
-			strcpy(disc_port->trsvcid, ports[i].trsvcid);
-			list_add_tail(&disc_port->node, &disc_port_list);
-			changed = true;
-		}
-		if (disc_port->portid != ports[i].portid ||
-		    strcmp(disc_port->tsas, ports[i].tsas)) {
-			disc_port->portid = ports[i].portid;
-			strcpy(disc_port->tsas, ports[i].tsas);
-			changed = true;
-		}
-		disc_port->gen = gen;
-	}
-	list_for_each_entry_safe(disc_port, tmp, &disc_port_list, node) {
-		if (!disc_port->remote || disc_port->gen == gen)
-			continue;
-		list_del(&disc_port->node);
-		free(disc_port);
-		changed = true;
-	}
-	sd_mutex_unlock(&disc_port_list_mutex);
-	return changed;
-}
 
 struct nofuse_port *add_port(unsigned int id, uint8_t transport,
 			     const char *tsas, const char *traddr,
@@ -93,7 +25,6 @@ struct nofuse_port *add_port(unsigned int id, uint8_t transport,
 {
 	struct nofuse_port *port;
 	uint8_t adrfam = NVMF_ADDR_FAMILY_IP4;
-	const char *treq = "required";
 
 	port = malloc(sizeof(*port));
 	if (!port)
@@ -110,24 +41,8 @@ struct nofuse_port *add_port(unsigned int id, uint8_t transport,
 		 "%u", trsvcid);
 	port->disc.portid = id;
 
-	if (tls_keyring) {
-		if (!tsas) {
-			treq = "not required";
-			tsas = "tls1.3";
-		}
-	} else if (transport == NVMF_TRTYPE_TCP)
-		tsas = NULL;
-	else
-		treq = NULL;
-
-	if (tsas) {
-		strcpy(port->disc.tsas, tsas);
-		if (transport == NVMF_TRTYPE_TCP)
-			port->transport.tcp.tls = true;
-	}
-	if (treq) {
-		strcpy(port->disc.treq, treq);
-	}
+	if (tls_keyring)
+		port->transport.tcp.tls = true;
 
 	pthread_mutex_init(&port->ep_mutex, NULL);
 	INIT_LIST_HEAD(&port->ep_list);
@@ -135,9 +50,6 @@ struct nofuse_port *add_port(unsigned int id, uint8_t transport,
 	sd_mutex_lock(&port_list_mutex);
 	list_add_tail(&port->node, &port_list);
 	sd_mutex_unlock(&port_list_mutex);
-	sd_mutex_lock(&disc_port_list_mutex);
-	list_add_tail(&port->disc.node, &disc_port_list);
-	sd_mutex_unlock(&disc_port_list_mutex);
 	port_info(port, "created");
 
 	return port;
@@ -216,9 +128,6 @@ int del_port(struct nofuse_port *port)
 		return -EBUSY;
 	}
 	pthread_mutex_destroy(&port->ep_mutex);
-	sd_mutex_lock(&disc_port_list_mutex);
-	list_del(&port->disc.node);
-	sd_mutex_unlock(&disc_port_list_mutex);
 	sd_mutex_lock(&port_list_mutex);
 	list_del(&port->node);
 	sd_mutex_unlock(&port_list_mutex);
@@ -335,83 +244,4 @@ static void *run_port(void *arg)
 	pthread_cleanup_pop(1);
 	pthread_exit(NULL);
 	return NULL;
-}
-
-void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
-		       struct nofuse_disc_port *port,
-		       struct nofuse_subsystem *subsys)
-{
-	if (!entry)
-		return;
-	memset(entry, 0, sizeof(*entry));
-	entry->cntlid = (uint16_t)NVME_CNTLID_DYNAMIC;
-	entry->asqsz = htole16(NVMF_AQ_DEPTH);
-	entry->subtype = subsys->type;
-	entry->portid = htole16(port->portid);
-	strncpy(entry->subnqn, subsys->nqn, sizeof(entry->subnqn));
-	strncpy(entry->traddr, port->traddr, sizeof(entry->traddr));
-	strncpy(entry->trsvcid, port->trsvcid, sizeof(entry->trsvcid));
-
-	entry->trtype = port->trtype;
-	entry->adrfam = port->adrfam;
-
-	entry->treq = NVMF_TREQ_NOT_SPECIFIED;
-	if (!strcmp(port->treq, "required"))
-		entry->treq = NVMF_TREQ_REQUIRED;
-	else if (!strcmp(port->treq, "not required"))
-		entry->treq = NVMF_TREQ_NOT_REQUIRED;
-
-	entry->tsas.tcp.sectype = NVMF_TCP_SECTYPE_NONE;
-	if (!strcmp(port->tsas, "tls1.3"))
-		entry->tsas.tcp.sectype = NVMF_TCP_SECTYPE_TLS13;
-
-	if (entry->trtype == NVMF_TRTYPE_LOOP)
-		entry->adrfam = NVMF_ADDR_FAMILY_LOOP;
-	if (entry->trtype == NVMF_TRTYPE_FC)
-		entry->adrfam = NVMF_ADDR_FAMILY_FC;
-	if (entry->trtype == NVMF_TRTYPE_RDMA) {
-		entry->adrfam = NVMF_ADDR_FAMILY_IP4;
-		entry->tsas.rdma.qptype = NVMF_RDMA_QPTYPE_CONNECTED;
-		entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_NOT_SPECIFIED;
-		if (!strcmp(port->tsas, "roce"))
-			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_ROCE;
-		else if (!strcmp(port->tsas, "rocev2"))
-			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_ROCEV2;
-		else if (!strcmp(port->tsas, "iwarp"))
-			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_IWARP;
-		else if (!strcmp(port->tsas, "ib"))
-			entry->tsas.rdma.prtype = NVMF_RDMA_PRTYPE_IB;
-		entry->tsas.rdma.cms = NVMF_RDMA_CMS_RDMA_CM;
-		entry->tsas.rdma.pkey = 0;
-	}
-	if (entry->trtype == NVMF_TRTYPE_TCP &&
-	    (entry->adrfam != NVMF_ADDR_FAMILY_IP4 &&
-	     entry->adrfam != NVMF_ADDR_FAMILY_IP6)) {
-		if (strchr(entry->traddr, ':'))
-			entry->adrfam = NVMF_ADDR_FAMILY_IP6;
-		else
-			entry->adrfam = NVMF_ADDR_FAMILY_IP4;
-	}
-}
-
-/*
- * Discovery log entries for 'hostnqn': traverse every port
- * and call 'format_port_disc_log' on each.
- *
- * Call this twice, like any log-entries helper: once with log == NULL to
- * get the required length, once with a real buffer of that length.
- */
-size_t format_host_disc_log(const char *hostnqn, uint8_t *log, size_t log_len)
-{
-	struct nofuse_disc_port *port;
-	size_t cur = 0;
-
-	sd_mutex_lock(&disc_port_list_mutex);
-	list_for_each_entry(port, &disc_port_list, node) {
-		cur += format_port_disc_log(port, hostnqn,
-					    log ? log + cur : NULL,
-					    log ? log_len - cur : 0);
-	}
-	sd_mutex_unlock(&disc_port_list_mutex);
-	return cur;
 }
