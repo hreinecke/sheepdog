@@ -300,7 +300,8 @@ static void rdma_destroy_queue(struct nofuse_queue *ep)
 	}
 	if (qe) {
 		while (i > 0) {
-			if (qe[--i].data) {
+			qe_put_ns(&qe[--i]);
+			if (qe[i].data) {
 				free(qe[i].data);
 				qe[i].data_len = 0;
 				ibv_dereg_mr(qe[i].data_mr);
@@ -663,6 +664,7 @@ static int rdma_repost_recv(struct nofuse_queue *ep, struct ep_qe *qe)
 	struct ibv_sge sge;
 
 	memset(&wr, 0, sizeof(wr));
+	qe_put_ns(qe);
 	qe->busy = false;
 
 	wr.wr_id = (uintptr_t) qe;

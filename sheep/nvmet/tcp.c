@@ -154,6 +154,7 @@ static void tcp_destroy_queue(struct nofuse_queue *ep)
 				tcp_err(ep, "qid %d cid %#x still busy",
 					ep->qid, qe->tag);
 			}
+			qe_put_ns(qe);
 			qe->busy = false;
 			if (qe->data)
 				free(qe->data);
@@ -268,6 +269,7 @@ static void tcp_release_tag(struct nofuse_queue *ep, struct ep_qe *qe)
 	if (&ep->qes[qe->tag] != qe)
 		return;
 
+	qe_put_ns(qe);
 	qe->busy = false;
 	qe->aen = false;
 	qe->async_started = false;

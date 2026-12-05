@@ -202,6 +202,7 @@ static inline int ns_cmp(const struct nofuse_namespace *a,
 	return intcmp(a->nsid, b->nsid);
 }
 
+/* Returns a reference to the namespace, drop it with put_namespace() */
 struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 					  uint32_t nsid)
 {
@@ -213,6 +214,8 @@ struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 
 	sd_mutex_lock(&this_ctx->ns_lock);
 	ns = rb_search(&this_ctx->ns_root, &key, rb, ns_cmp);
+	if (ns)
+		refcount_inc(&ns->refcnt);
 	sd_mutex_unlock(&this_ctx->ns_lock);
 
 	return ns;
@@ -415,6 +418,7 @@ static void refresh_inode_done(struct request *req)
 		list_del(&w->node);
 		w->done(w, result);
 	}
+	put_namespace(ns);
 }
 
 static void issue_refresh_read(struct nofuse_namespace *ns)
@@ -422,6 +426,8 @@ static void issue_refresh_read(struct nofuse_namespace *ns)
 	size_t refresh_len = data_vid_offset(SD_INODE_DATA_INDEX);
 	char *buf = xmalloc(refresh_len);
 
+	/* Dropped by refresh_inode_done() */
+	refcount_inc(&ns->refcnt);
 	/*
 	 * No SD_FLAG_CMD_TGT: this read must go through even while we're
 	 * marked invalidated (that's the whole point), and
@@ -495,10 +501,33 @@ int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid)
 
 static void free_namespace(struct nofuse_namespace *ns)
 {
+	/*
+	 * Waiters only exist while a refresh read is in flight, and that
+	 * read holds a reference until it has completed all of them.
+	 */
+	sd_assert(list_empty(&ns->refresh_waiters));
+	sd_assert(list_empty(&ns->refresh_next_waiters));
 	put_subsystem(ns->subsys);
 	free(ns->inode);
 	sd_destroy_mutex(&ns->inode_lock);
 	free(ns);
+}
+
+void put_namespace(struct nofuse_namespace *ns)
+{
+	if (refcount_dec(&ns->refcnt))
+		return;
+	sd_debug("free namespace %u (VDI %06x)", ns->nsid, ns->vid);
+	free_namespace(ns);
+}
+
+/* Drop the namespace reference of a command, when its tag is released */
+void qe_put_ns(struct ep_qe *qe)
+{
+	if (!qe->ns)
+		return;
+	put_namespace(qe->ns);
+	qe->ns = NULL;
 }
 
 /*
@@ -592,6 +621,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 	ns->ana_grpid = vnode->node->zone + 1;
 	memcpy(ns->uuid, inode->header.uuid, sizeof(ns->uuid));
 	ns->inode = inode;
+	refcount_set(&ns->refcnt, 1);
 	sd_init_mutex(&ns->inode_lock);
 	INIT_LIST_HEAD(&ns->refresh_waiters);
 	INIT_LIST_HEAD(&ns->refresh_next_waiters);
@@ -623,7 +653,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 			sd_debug("Namespace %u already present", nsid);
 			new->ana_grpid = ns->ana_grpid;
 			new->size = ns->size;
-			free_namespace(ns);
+			put_namespace(ns);
 			ns = NULL;
 		}
 	}
@@ -631,14 +661,14 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 
 	if (ret < 0) {
 		raise_ns_changed_aen(subsys, ns->nsid);
-		free_namespace(ns);
+		put_namespace(ns);
 	} else if (ns) {
 		ret = register_vdi(ns, false);
 		if (ret < 0) {
 			sd_mutex_lock(&this_ctx->ns_lock);
 			rb_erase(&ns->rb, &this_ctx->ns_root);
 			sd_mutex_unlock(&this_ctx->ns_lock);
-			free_namespace(ns);
+			put_namespace(ns);
 		} else {
 			ns->registered = true;
 			raise_ns_changed_aen(subsys, ns->nsid);
@@ -675,7 +705,7 @@ static int unregister_namespace(uint32_t subsys_id, uint32_t vid)
 
 	ns->registered = false;
 	raise_ns_changed_aen(ns->subsys, ns->nsid);
-	free_namespace(ns);
+	put_namespace(ns);
 	return ret;
 }
 
@@ -1678,6 +1708,8 @@ static void nofuse_cleanup(void *arg)
 {
 	struct nofuse_context *ctx = arg;
 	struct nofuse_event *ev, *next;
+	struct nofuse_namespace *ns;
+	struct nofuse_subsystem *subsys;
 
 	list_for_each_entry_safe(ev, next, &ctx->event_list, node) {
 		list_del(&ev->node);
@@ -1692,8 +1724,20 @@ static void nofuse_cleanup(void *arg)
 	rb_destroy(&ctx->nroot, struct sd_vnode, rb);
 	rb_destroy(&ctx->vroot, struct sd_node, rb);
 	sd_mutex_unlock(&ctx->root_lock);
-	rb_destroy(&ctx->ns_root, struct nofuse_namespace, rb);
-	rb_destroy(&ctx->subsys_root, struct nofuse_subsystem, rb);
+	/*
+	 * Drop the tree references rather than freeing outright: an inode
+	 * refresh read still in flight holds its own namespace reference
+	 * (and the namespace one on its subsystem), and frees them once
+	 * it completes.
+	 */
+	rb_for_each_entry(ns, &ctx->ns_root, rb) {
+		rb_erase(&ns->rb, &ctx->ns_root);
+		put_namespace(ns);
+	}
+	rb_for_each_entry(subsys, &ctx->subsys_root, rb) {
+		rb_erase(&subsys->rb, &ctx->subsys_root);
+		put_subsystem(subsys);
+	}
 	free(ctx);
 }
 
@@ -1794,7 +1838,7 @@ static void *nofuse_main(void *arg)
 	ret = register_subsystems(agid);
 	if (ret < 0) {
 		sd_err("failed to register ACL VDIs");
-		goto out_destroy;
+		goto out_close;
 	}
 
 	pthread_cleanup_push(nofuse_stop, arg);
@@ -1844,8 +1888,10 @@ static void *nofuse_main(void *arg)
 
 out_stop:
 	pthread_cleanup_pop(1);
-out_destroy:
-	rb_destroy(&ctx->subsys_root, struct nofuse_subsystem, rb);
+	/*
+	 * Subsystems and namespaces are left in place: nofuse_cleanup()
+	 * drops them, namespaces before the subsystems they reference.
+	 */
 out_close:
 	if (port) {
 		stop_port(port);

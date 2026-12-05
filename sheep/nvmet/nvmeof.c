@@ -426,8 +426,10 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 	ns = lookup_namespace(ep->ctrl, nsid);
 	if (!ns)
 		return NVME_SC_INVALID_NS | NVME_SC_DNR;
-	if (!ns->registered)
+	if (!ns->registered) {
+		put_namespace(ns);
 		return NVME_SC_NS_NOT_READY;
+	}
 
 	memset(&id, 0, sizeof(id));
 
@@ -480,6 +482,7 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 
 	/* Deallocated logical blocks read back as all-zero. */
 	id.dlfeat = 0x1;
+	put_namespace(ns);
 
 	if (len > sizeof(id))
 		len = sizeof(id);
@@ -519,19 +522,13 @@ static int handle_identify_ns_present_list(struct nofuse_queue *ep,
 	return len;
 }
 
-static int handle_identify_ns_desc_list(struct nofuse_queue *ep, uint32_t nsid,
-					uint8_t *desc_list, size_t len)
+static int __handle_identify_ns_desc_list(struct nofuse_queue *ep,
+					  struct nofuse_namespace *ns,
+					  uint8_t *desc_list, size_t len)
 {
-	struct nofuse_namespace *ns;
 	int desc_len = len;
 	struct nvme_ns_id_desc *desc;
 	uint64_t nguid;
-
-	ns = lookup_namespace(ep->ctrl, nsid);
-	if (!ns)
-		return NVME_SC_INVALID_NS | NVME_SC_DNR;
-	if (!ns->registered)
-		return NVME_SC_NS_NOT_READY;
 
 	memset(desc_list, 0, len);
 
@@ -598,6 +595,23 @@ parse_eui64:
 	return len;
 }
 
+static int handle_identify_ns_desc_list(struct nofuse_queue *ep, uint32_t nsid,
+					uint8_t *desc_list, size_t len)
+{
+	struct nofuse_namespace *ns;
+	int ret;
+
+	ns = lookup_namespace(ep->ctrl, nsid);
+	if (!ns)
+		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+	if (ns->registered)
+		ret = __handle_identify_ns_desc_list(ep, ns, desc_list, len);
+	else
+		ret = NVME_SC_NS_NOT_READY;
+	put_namespace(ns);
+	return ret;
+}
+
 static int handle_identify_cs_indep_ns(struct nofuse_queue *ep,
 				       uint32_t nsid,
 				       uint8_t *id_buf, uint64_t len)
@@ -608,8 +622,10 @@ static int handle_identify_cs_indep_ns(struct nofuse_queue *ep,
 	ns = lookup_namespace(ep->ctrl, nsid);
 	if (!ns)
 		return NVME_SC_INVALID_NS | NVME_SC_DNR;
-	if (!ns->registered)
+	if (!ns->registered) {
+		put_namespace(ns);
 		return NVME_SC_NS_NOT_READY;
+	}
 
 	memset(&id, 0, sizeof(id));
 	if (ep->ctrl->subsys->recycle_vid)
@@ -621,6 +637,7 @@ static int handle_identify_cs_indep_ns(struct nofuse_queue *ep,
 		id.nsattr = (1 << 0);
 	if (ns->enabled)
 		id.nstat = (1 << 0);
+	put_namespace(ns);
 	if (len > sizeof(id))
 		len = sizeof(id);
 
@@ -945,12 +962,12 @@ static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 		return NVME_SC_INVALID_NS;
 	}
 	if (!qe->ns->registered) {
-		qe->ns = NULL;
+		qe_put_ns(qe);
 		return NVME_SC_NS_NOT_READY;
 	}
 
 	if (nofuse_node_in_recovery()) {
-		qe->ns = NULL;
+		qe_put_ns(qe);
 		return NVME_SC_ANA_TRANSITION;
 	}
 
@@ -959,7 +976,7 @@ static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 		ctrl_err(ep, "nsid %u read slba %"PRIu64" nlb %u out of range",
 			 nsid, le64toh(cmd->rw.slba),
 			 le16toh(cmd->rw.length) + 1);
-		qe->ns = NULL;
+		qe_put_ns(qe);
 		return NVME_SC_LBA_RANGE | NVME_SC_DNR;
 	}
 
@@ -1066,7 +1083,7 @@ static int handle_write(struct nofuse_queue *ep, struct ep_qe *qe,
 	return ret;
 
 out_fail:
-	qe->ns = NULL;
+	qe_put_ns(qe);
 	return inline_data ? fail_inline_data(ep, qe, status) : status;
 }
 
@@ -1128,7 +1145,7 @@ static int handle_dsm(struct nofuse_queue *ep, struct ep_qe *qe,
 	return ret;
 
 out_fail:
-	qe->ns = NULL;
+	qe_put_ns(qe);
 	return inline_data ? fail_inline_data(ep, qe, status) : status;
 }
 
@@ -1223,7 +1240,7 @@ static int handle_flush(struct nofuse_queue *ep, struct ep_qe *qe,
 		return NVME_SC_INVALID_NS;
 	}
 	if (!qe->ns->registered) {
-		qe->ns = NULL;
+		qe_put_ns(qe);
 		return NVME_SC_NS_NOT_READY;
 	}
 

@@ -319,6 +319,13 @@ struct nofuse_namespace {
 	 */
 	struct list_head refresh_waiters;
 	struct list_head refresh_next_waiters;
+	/*
+	 * Held by ns_root (until unregister_namespace() takes it out), by
+	 * each lookup_namespace() caller -- for I/O commands that's qe->ns,
+	 * dropped by qe_put_ns() when the tag is released -- and by each
+	 * inode refresh read in flight. The last put_namespace() frees it.
+	 */
+	refcnt_t refcnt;
 };
 
 /*
@@ -530,6 +537,8 @@ int del_ana_group(int portid, int ana_grpid);
 void refresh_inode_async(struct nofuse_namespace *ns);
 void refresh_inode_async_wait(struct nofuse_namespace *ns,
 			      struct nofuse_refresh_waiter *w);
+void put_namespace(struct nofuse_namespace *ns);
+void qe_put_ns(struct ep_qe *qe);
 struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 					  uint32_t nsid);
 int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid);
