@@ -227,7 +227,7 @@ static void uring_inode_write_done(struct request *req)
 		ctrl_info(qe->ep, "tag %d VDI %"PRIx32
 			  " idx %"PRIx64" inode invalidated",
 			  qe->tag, qe->ns->vid, idx);
-		if (!sys->all_nodes_optimized) {
+		if (sys->all_nodes_optimized) {
 			refresh_inode_async(qe->ns);
 			qe->async_status = NVME_SC_CTRL_PATH_ERROR;
 			goto out;
