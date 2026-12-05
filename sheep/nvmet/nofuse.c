@@ -375,44 +375,52 @@ static int register_vdi(struct nofuse_namespace *ns, bool unregister)
  * still in flight, fails the same way and gets retried again.
  */
 
+static void issue_refresh_read(struct nofuse_namespace *ns);
+
 /* Runs on the sheepdog main thread (put_request()). */
 static void refresh_inode_done(struct request *req)
 {
 	struct nofuse_namespace *ns = req->local_done_arg;
+	struct nofuse_refresh_waiter *w, *n;
+	int result = req->rp.result;
+	bool reissue = false;
+	LIST_HEAD(done);
 
 	sd_mutex_lock(&ns->inode_lock);
-	if (req->rp.result == SD_RES_SUCCESS)
+	if (result == SD_RES_SUCCESS)
 		memcpy(ns->inode, req->data, data_vid_offset(SD_INODE_DATA_INDEX));
 	else
 		sd_err("VDI %"PRIx32" inode refresh failed: %s",
-		       ns->vid, sd_strerror(req->rp.result));
-	ns->refresh_pending = false;
+		       ns->vid, sd_strerror(result));
+	list_splice_init(&ns->refresh_waiters, &done);
+	if (!list_empty(&ns->refresh_next_waiters)) {
+		/*
+		 * These joined after the read above had been issued, so
+		 * it might not reflect the invalidation they saw: give
+		 * them a fresh read (refresh_pending stays set).
+		 */
+		list_splice_init(&ns->refresh_next_waiters,
+				 &ns->refresh_waiters);
+		reissue = true;
+	} else
+		ns->refresh_pending = false;
 	sd_mutex_unlock(&ns->inode_lock);
 
 	free(req->data);
+
+	if (reissue)
+		issue_refresh_read(ns);
+
+	list_for_each_entry_safe(w, n, &done, node) {
+		list_del(&w->node);
+		w->done(w, result);
+	}
 }
 
-/*
- * Kicks off the asynchronous refresh read described above, unless one
- * is already in flight for this namespace -- concurrent commands
- * racing the same invalidation all just fail with
- * NVME_SC_CTRL_PATH_ERROR and let the host retry rather than queuing
- * up redundant refreshes.
- */
-void refresh_inode_async(struct nofuse_namespace *ns)
+static void issue_refresh_read(struct nofuse_namespace *ns)
 {
 	size_t refresh_len = data_vid_offset(SD_INODE_DATA_INDEX);
-	char *buf;
-
-	sd_mutex_lock(&ns->inode_lock);
-	if (ns->refresh_pending) {
-		sd_mutex_unlock(&ns->inode_lock);
-		return;
-	}
-	ns->refresh_pending = true;
-	sd_mutex_unlock(&ns->inode_lock);
-
-	buf = xmalloc(refresh_len);
+	char *buf = xmalloc(refresh_len);
 
 	/*
 	 * No SD_FLAG_CMD_TGT: this read must go through even while we're
@@ -422,6 +430,42 @@ void refresh_inode_async(struct nofuse_namespace *ns)
 	 */
 	sd_read_object_async(vid_to_vdi_oid(ns->vid), buf, refresh_len, 0,
 			     refresh_inode_done, ns);
+}
+
+/*
+ * Kicks off the asynchronous refresh read described above and, if 'w'
+ * is non-NULL, calls w->done() once a refresh read issued *after* this
+ * call has completed. Only one refresh read per namespace is in flight
+ * at any time: callers arriving while one is pending are queued for
+ * the next one, so a burst of SD_RES_INODE_INVALIDATED completions
+ * costs at most two full inode reads rather than one per command.
+ */
+void refresh_inode_async_wait(struct nofuse_namespace *ns,
+			      struct nofuse_refresh_waiter *w)
+{
+	sd_mutex_lock(&ns->inode_lock);
+	if (ns->refresh_pending) {
+		if (w)
+			list_add_tail(&w->node, &ns->refresh_next_waiters);
+		sd_mutex_unlock(&ns->inode_lock);
+		return;
+	}
+	ns->refresh_pending = true;
+	if (w)
+		list_add_tail(&w->node, &ns->refresh_waiters);
+	sd_mutex_unlock(&ns->inode_lock);
+
+	issue_refresh_read(ns);
+}
+
+/*
+ * Fire-and-forget variant: concurrent commands racing the same
+ * invalidation all just fail with NVME_SC_CTRL_PATH_ERROR and let the
+ * host retry, rather than waiting for the refresh.
+ */
+void refresh_inode_async(struct nofuse_namespace *ns)
+{
+	refresh_inode_async_wait(ns, NULL);
 }
 
 int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid)
@@ -549,6 +593,8 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 	memcpy(ns->uuid, inode->header.uuid, sizeof(ns->uuid));
 	ns->inode = inode;
 	sd_init_mutex(&ns->inode_lock);
+	INIT_LIST_HEAD(&ns->refresh_waiters);
+	INIT_LIST_HEAD(&ns->refresh_next_waiters);
 #ifdef HAVE_IO_URING
 	ns->ops = uring_register_ops();
 #else

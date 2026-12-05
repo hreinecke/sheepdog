@@ -309,6 +309,27 @@ struct nofuse_namespace {
 	 * a single refresh instead of each kicking off their own.
 	 */
 	bool refresh_pending;
+	/*
+	 * struct nofuse_refresh_waiter entries, guarded by inode_lock.
+	 * refresh_waiters are completed by the refresh currently in
+	 * flight; refresh_next_waiters arrived after that refresh had
+	 * already been issued (so its result might predate the
+	 * invalidation they observed) and get a refresh of their own,
+	 * issued as soon as the current one completes.
+	 */
+	struct list_head refresh_waiters;
+	struct list_head refresh_next_waiters;
+};
+
+/*
+ * Someone waiting for an inode refresh of a namespace to complete,
+ * see refresh_inode_async_wait(). ->done() runs on the sheepdog main
+ * thread, without inode_lock held, with the result of the refresh
+ * read; ns->inode has already been updated on success.
+ */
+struct nofuse_refresh_waiter {
+	struct list_node node;
+	void (*done)(struct nofuse_refresh_waiter *w, int result);
 };
 
 struct nofuse_disc_port {
@@ -507,6 +528,8 @@ int add_ana_group(int portid, int ana_grpid, int ana_state);
 int del_ana_group(int portid, int ana_grpid);
 
 void refresh_inode_async(struct nofuse_namespace *ns);
+void refresh_inode_async_wait(struct nofuse_namespace *ns,
+			      struct nofuse_refresh_waiter *w);
 struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 					  uint32_t nsid);
 int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid);

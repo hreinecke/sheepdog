@@ -98,6 +98,7 @@ static void uring_write_retry_done(struct request *req)
  * (validate_myself()) and gives us the current data_vdi_id[] map.
  */
 struct uring_refresh_ctx {
+	struct nofuse_refresh_waiter waiter;
 	struct ep_qe *qe;
 	uint64_t idx;
 	off_t off;
@@ -110,27 +111,26 @@ struct uring_refresh_ctx {
 static void uring_inode_write_done(struct request *req);
 static void uring_write_object_complete(struct request *req);
 
-/* Runs on the sheepdog main thread (put_request()). */
-static void uring_refresh_done(struct request *req)
+/*
+ * Runs on the sheepdog main thread (refresh_inode_done() in nofuse.c),
+ * once the shared namespace inode refresh this chunk was waiting for
+ * has completed and qe->ns->inode has been updated.
+ */
+static void uring_refresh_done(struct nofuse_refresh_waiter *w, int result)
 {
-	struct uring_refresh_ctx *ctx = req->local_done_arg;
+	struct uring_refresh_ctx *ctx =
+		container_of(w, struct uring_refresh_ctx, waiter);
 	struct ep_qe *qe = ctx->qe;
 
-	if (req->rp.result != SD_RES_SUCCESS) {
+	if (result != SD_RES_SUCCESS) {
 		ctrl_err(qe->ep, "tag %d VDI %"PRIx32" inode refresh failed: %s",
-			 qe->tag, qe->ns->vid, sd_strerror(req->rp.result));
+			 qe->tag, qe->ns->vid, sd_strerror(result));
 		qe->async_status = NVME_SC_INTERNAL | NVME_SC_DNR;
-		free(req->data);
 		free(ctx);
 		if (refcount_dec(&qe->async_pending) == 0)
 			uring_complete(qe->ep, qe);
 		return;
 	}
-
-	sd_mutex_lock(&qe->ns->inode_lock);
-	memcpy(qe->ns->inode, req->data, data_vid_offset(SD_INODE_DATA_INDEX));
-	sd_mutex_unlock(&qe->ns->inode_lock);
-	free(req->data);
 
 	if (ctx->is_read) {
 		uint32_t data_vid;
@@ -190,9 +190,8 @@ static void uring_refresh_and_retry(struct ep_qe *qe, uint64_t idx, off_t off,
 				    bool is_read)
 {
 	struct uring_refresh_ctx *ctx = xmalloc(sizeof(*ctx));
-	size_t refresh_len = data_vid_offset(SD_INODE_DATA_INDEX);
-	char *buf = xmalloc(refresh_len);
 
+	ctx->waiter.done = uring_refresh_done;
 	ctx->qe = qe;
 	ctx->idx = idx;
 	ctx->off = off;
@@ -202,13 +201,11 @@ static void uring_refresh_and_retry(struct ep_qe *qe, uint64_t idx, off_t off,
 	ctx->is_read = is_read;
 
 	/*
-	 * No SD_FLAG_CMD_TGT: this read must go through even while we're
-	 * marked invalidated (that's the whole point), and
-	 * is_inode_refresh_req() doesn't require the flag to run
-	 * validate_myself() on success.
+	 * Shares a single full inode refresh with every other chunk on
+	 * this namespace that hit the same invalidation, instead of each
+	 * issuing its own read of the whole data_vdi_id[] array.
 	 */
-	sd_read_object_async(vid_to_vdi_oid(qe->ns->vid), buf, refresh_len, 0,
-			     uring_refresh_done, ctx);
+	refresh_inode_async_wait(qe->ns, &ctx->waiter);
 }
 
 /*
@@ -240,8 +237,9 @@ static void uring_inode_write_done(struct request *req)
 	 * here, not an optimistic one made back when the data write first
 	 * succeeded: this cache (qe->ns->inode) is shared by every qe on
 	 * this namespace, and a concurrent chunk's invalidation refresh
-	 * (uring_refresh_done()) overwrites the whole data_vdi_id[] prefix
-	 * from the server's view under the same inode_lock. If we'd set
+	 * (refresh_inode_done() in nofuse.c) overwrites the whole
+	 * data_vdi_id[] prefix from the server's view under the same
+	 * inode_lock. If we'd set
 	 * this idx's ownership here before the server actually durably
 	 * recorded it, such a refresh landing in the gap could silently
 	 * revert it back to unowned -- the index write below would still
