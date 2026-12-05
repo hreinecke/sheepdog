@@ -378,14 +378,22 @@ static int uring_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 	uint8_t *data = qe->data;
 	size_t data_len = qe->data_len;
 	off_t pos = qe->data_pos;
-	int ret = NVME_SC_SUCCESS;
 
 	if (!data_len)
-		return ret;
+		return NVME_SC_SUCCESS;
 
+	/*
+	 * One reference per chunk, plus one held by this loop: chunks
+	 * completed synchronously below (sparse, or failed with a path
+	 * error) just drop theirs, and the loop's own reference keeps the
+	 * asynchronous ones from completing the command before every
+	 * chunk has been accounted for. Only once nothing is in flight
+	 * may we return a final status -- the caller then sends the
+	 * response and releases the tag, freeing qe->data.
+	 */
 	refcount_set(&qe->async_pending,
 		     (pos + data_len - 1) / SD_DATA_OBJ_SIZE -
-		     pos / SD_DATA_OBJ_SIZE + 1);
+		     pos / SD_DATA_OBJ_SIZE + 2);
 	qe->async_status = NVME_SC_SUCCESS;
 
 	while (data_len) {
@@ -402,7 +410,6 @@ static int uring_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 			oid = vid_to_data_oid(data_vid, idx);
 			sd_read_object_async(oid, (char *)data, len,
 					     off, uring_io_done, qe);
-			ret = -EINPROGRESS;
 		} else if (is_refresh_required(qe->ns->vid)) {
 			/*
 			 * Our cached inode is known stale (we're marked
@@ -416,21 +423,28 @@ static int uring_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 			 */
 			if (sys->all_nodes_optimized) {
 				refresh_inode_async(qe->ns);
-				ret = NVME_SC_CTRL_PATH_ERROR;
+				uatomic_cmpxchg(&qe->async_status,
+						NVME_SC_SUCCESS,
+						NVME_SC_CTRL_PATH_ERROR);
+				refcount_dec(&qe->async_pending);
 			} else {
 				uring_refresh_and_retry(qe, idx, off,
 							(char *)data, len,
 							false, true);
-				ret = -EINPROGRESS;
 			}
 		} else {
 			memset(data, 0, len);
+			refcount_dec(&qe->async_pending);
 		}
 		data += len;
 		pos += len;
 		data_len -= len;
 	}
-	return ret;
+
+	if (refcount_dec(&qe->async_pending))
+		return -EINPROGRESS;
+	/* Everything has completed already, including all async chunks */
+	return qe->async_status;
 }
 
 /*
