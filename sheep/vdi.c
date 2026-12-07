@@ -690,25 +690,22 @@ static inline bool vdi_is_deleted(struct sd_inode *inode)
 
 int vdi_exist(uint32_t vid)
 {
-	struct sd_inode *inode;
+	struct sd_inode_header *hdr;
 	int ret;
 
-	inode = xzalloc(sizeof(*inode));
-	ret = sd_read_object(vid_to_vdi_oid(vid), (char *)inode,
-			     sizeof(*inode), 0);
+	/* The name tells, don't read the 12MB of data_vdi_id[] and gref[] */
+	hdr = xzalloc(sizeof(*hdr));
+	ret = sd_read_object(vid_to_vdi_oid(vid), (char *)hdr,
+			     sizeof(*hdr), 0);
 	if (ret != SD_RES_SUCCESS) {
 		sd_err("fail to read vdi inode (%" PRIx32 ")", vid);
 		ret = 0;
 		goto out;
 	}
 
-	if (vdi_is_deleted(inode)) {
-		ret = 0;
-		goto out;
-	}
-	ret = 1;
+	ret = hdr->name[0] != '\0';
 out:
-	free(inode);
+	free(hdr);
 	return ret;
 }
 
@@ -2283,8 +2280,11 @@ static void delete_vdi_work(struct work *work)
 	sd_write_object(vid_to_vdi_oid(vdi_id), (void *)inode,
 			sizeof(*inode), 0, false);
 
-	if (nr_deleted)
-		notify_vdi_deletion(vdi_id);
+	/*
+	 * Not only when data objects were deleted here: the nodes drop
+	 * what they cache of the inode object on the notification, too.
+	 */
+	notify_vdi_deletion(vdi_id);
 out:
 	free(inode);
 	dw->succeed = true;

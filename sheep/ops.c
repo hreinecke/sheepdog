@@ -783,6 +783,12 @@ static int cluster_notify_vdi_del(const struct sd_req *req, struct sd_rsp *rsp,
 {
 	uint32_t vid = *(uint32_t *)data;
 
+	/*
+	 * The inode object of a deleted VDI stays, but nobody needs what
+	 * the store caches of it: deletion has just written all of it.
+	 */
+	if (sd_store && sd_store->forget_object)
+		sd_store->forget_object(vid_to_vdi_oid(vid));
 	return objlist_cache_cleanup(vid);
 }
 

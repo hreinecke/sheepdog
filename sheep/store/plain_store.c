@@ -1121,6 +1121,23 @@ int default_format(void)
 	return for_each_obj_path(purge_dir);
 }
 
+/*
+ * Drop the cache entries of oid, closing its fds and unmapping it once
+ * nobody uses them any more. Nothing evicts entries otherwise, so the
+ * cache keeps whatever was read or written of an object mapped until
+ * the object is removed.
+ */
+void default_forget_object(uint64_t oid)
+{
+	for (int ec_index = 0; ec_index < SD_MAX_COPIES; ec_index++) {
+		struct store_cache_entry *entry =
+			store_cache_remove_by_oid(oid, ec_index);
+
+		if (entry)
+			store_cache_put(entry);
+	}
+}
+
 int default_remove_object(uint64_t oid, uint8_t ec_index)
 {
 	struct store_cache_entry *entry = store_cache_remove_by_oid(oid,
@@ -1348,6 +1365,7 @@ static struct store_driver plain_store = {
 	.cleanup = default_cleanup,
 	.format = default_format,
 	.remove_object = default_remove_object,
+	.forget_object = default_forget_object,
 	.get_hash = default_get_hash,
 	.purge_obj = default_purge_obj,
 };
