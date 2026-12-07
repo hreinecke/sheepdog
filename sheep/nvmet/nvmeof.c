@@ -391,15 +391,24 @@ static int handle_identify_ctrl_nvm(struct nofuse_queue *ep,
 	 * largest an 8-bit field can hold, and uring_submit_dsm() imposes
 	 * no smaller restriction.
 	 *
-	 * DMRSL is in logical blocks; one sheepdog object's worth of
-	 * blocks is as large a single range ever needs to be, since
-	 * uring_submit_dsm() only ever discards whole objects anyway.
+	 * DMRSL is in logical blocks. Only whole objects get discarded
+	 * (ns_discard_ranges()), but one object's worth is not enough:
+	 * hosts needn't align ranges to objects -- Linux ignores NPDG/NPDA
+	 * and splits discards into DMRSL-sized pieces at arbitrary block
+	 * boundaries, so with a one-object limit nearly every piece
+	 * straddles two objects and nothing gets discarded at all. Allow
+	 * DSM_MAX_OBJECTS objects per range instead: a large discard then
+	 * loses at most the partial objects at the ends of each piece. Not
+	 * unlimited, as the objects of a range are removed one by one
+	 * while the queue thread blocks on the discard.
+	 *
 	 * This is a per-controller (not per-namespace) response, so it
 	 * assumes every namespace shares the same NVME_BLOCK_SIZE, which
 	 * register_namespace() guarantees.
 	 */
 	id.dmrl = 255;
-	id.dmrsl = htole32(SD_DATA_OBJ_SIZE / NVME_BLOCK_SIZE);
+	id.dmrsl = htole32((uint64_t)DSM_MAX_OBJECTS * SD_DATA_OBJ_SIZE /
+			   NVME_BLOCK_SIZE);
 	/*
 	 * WZSL bounds Write Zeroes, which we don't implement at all (ONCS
 	 * doesn't advertise it, so a compliant host won't read this

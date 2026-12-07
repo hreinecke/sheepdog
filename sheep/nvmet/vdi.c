@@ -235,8 +235,7 @@ static int vdi_prep_read(struct nofuse_queue *ep, struct ep_qe *qe)
 /*
  * Discard the data objects idx_start .. idx_end - 1 of namespace 'ns' for
  * Dataset Management: clear their data_vdi_id[] entries in the VDI inode
- * and remove the objects. Returns an NVMe status. Shared by both
- * namespace backends.
+ * and remove the objects. Returns an NVMe status.
  *
  * This blocks on cluster requests, which need the sheepdog main thread
  * for their dispatch (and possibly their completion), so ns->inode_lock
@@ -244,8 +243,9 @@ static int vdi_prep_read(struct nofuse_queue *ep, struct ep_qe *qe)
  * lock too, and they may run on the main thread -- which would then wait
  * for us while we wait for it.
  */
-int ns_discard_objects(struct nofuse_queue *ep, struct nofuse_namespace *ns,
-		       uint32_t idx_start, uint32_t idx_end)
+static int ns_discard_objects(struct nofuse_queue *ep,
+			      struct nofuse_namespace *ns,
+			      uint32_t idx_start, uint32_t idx_end)
 {
 	uint32_t idx = idx_start, nr_idx, *zeroes;
 	off_t inode_off;
@@ -294,51 +294,84 @@ int ns_discard_objects(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 	return NVME_SC_SUCCESS;
 }
 
-/*
- * A range only ever gets discarded if it covers one or more whole
- * sheepdog data objects -- sheepdog has no way to punch a hole inside
- * an object, and a VDI already reads unwritten objects as zero
- * (vdi_submit_read()), so removing a fully-covered object is exactly
- * equivalent to (and cheaper than) actually writing zeroes over it. Any
- * partial object at either end of a range is left untouched: discard is
- * advisory, so silently keeping that data is always a valid response --
- * rejecting the whole command outright (as opposed to just not acting
- * on the part we can't) is not, and reliably produces I/O errors on the
- * host for the routine case of a range that doesn't happen to fall
- * exactly on an object boundary.
- */
-static int vdi_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
+/* Discard the whole data objects within bytes [start, end) of 'ns' */
+static int ns_discard_extent(struct nofuse_queue *ep,
+			     struct nofuse_namespace *ns,
+			     uint64_t start, uint64_t end)
 {
-	struct nvme_dsm_range *range = qe->data;
-	int nr_ranges = qe->data_len / sizeof(*range);
+	uint32_t idx = round_up(start, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
+	uint32_t idx_end = round_down(end, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
+
+	/* An extent within a single object has idx > idx_end */
+	if (idx >= idx_end)
+		return NVME_SC_SUCCESS;
+	return ns_discard_objects(ep, ns, idx, idx_end);
+}
+
+/*
+ * Dataset Management (deallocate) for the 'nr_ranges' range descriptors
+ * of a command, shared by both namespace backends. Returns an NVMe status.
+ *
+ * Only data objects which are covered completely get discarded: sheepdog
+ * has no way to punch a hole inside an object, and a VDI already reads
+ * unwritten objects as zero, so removing a fully covered object is
+ * exactly equivalent to (and cheaper than) writing zeroes over it. Any
+ * partial object at either end is left untouched: discard is advisory, so
+ * silently keeping that data is always a valid response -- rejecting the
+ * whole command outright (as opposed to just not acting on the part we
+ * can't) is not, and reliably produces I/O errors on the host.
+ *
+ * Hosts don't necessarily align ranges to objects, whatever NPDG/NPDA say:
+ * Linux, for one, ignores those, uses the logical block size as discard
+ * granularity, and splits a large discard into pieces of DMRSL at
+ * arbitrary block boundaries (see handle_identify_ctrl_nvm()). So
+ * coalesce adjacent ranges first -- such pieces often arrive merged into
+ * one command -- lest an object split across two of them never gets
+ * discarded.
+ */
+int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
+		      const struct nvme_dsm_range *range, int nr_ranges)
+{
+	uint64_t nsze = (uint64_t)ns->size / ns->blksize;
+	uint64_t start = 0, end = 0;
 	int i, ret;
 
+	/* Validate everything first, so as not to act on half a command */
 	for (i = 0; i < nr_ranges; i++) {
 		uint64_t slba = le64toh(range[i].slba);
 		uint32_t nlb = le32toh(range[i].nlb);
-		uint64_t nsze = (uint64_t)qe->ns->size / qe->ns->blksize;
-		size_t start = slba * qe->ns->blksize;
-		size_t end = start + (uint64_t)nlb * qe->ns->blksize;
-		uint32_t idx = round_up(start, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
-		uint32_t idx_end = round_down(end, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
 
 		if (slba > nsze || nlb > nsze - slba) {
 			ctrl_err(ep, "dsm: slba %"PRIu64" nlb %u out of range",
 				 slba, nlb);
 			return NVME_SC_LBA_RANGE | NVME_SC_DNR;
 		}
-		/*
-		 * A range within a single object has idx > idx_end; a
-		 * negative count would write -4 bytes into the inode.
-		 */
-		if (idx >= idx_end)
-			continue;
+	}
 
-		ret = ns_discard_objects(ep, qe->ns, idx, idx_end);
+	for (i = 0; i < nr_ranges; i++) {
+		uint64_t s = le64toh(range[i].slba) * ns->blksize;
+		uint64_t e = s + (uint64_t)le32toh(range[i].nlb) * ns->blksize;
+
+		if (s == e)
+			continue;
+		if (start != end && s == end) {
+			end = e;
+			continue;
+		}
+		ret = ns_discard_extent(ep, ns, start, end);
 		if (ret != NVME_SC_SUCCESS)
 			return ret;
+		start = s;
+		end = e;
 	}
-	return NVME_SC_SUCCESS;
+	return ns_discard_extent(ep, ns, start, end);
+}
+
+/* Dataset Management: see ns_discard_ranges() */
+static int vdi_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
+{
+	return ns_discard_ranges(ep, qe->ns, qe->data,
+				 qe->data_len / sizeof(struct nvme_dsm_range));
 }
 
 /*

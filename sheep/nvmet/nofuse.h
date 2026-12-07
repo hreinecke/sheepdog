@@ -67,6 +67,8 @@ extern struct list_head port_linked_list;
  * so reads/writes/discards never need sub-block read-modify-write.
  */
 #define NVME_BLOCK_SIZE		4096
+/* sheepdog objects per Dataset Management range, see DMRSL */
+#define DSM_MAX_OBJECTS		256
 
 #define MAX_NQN_SIZE		256
 #define MAX_ALIAS_SIZE		64
@@ -543,8 +545,9 @@ void qe_put_ns(struct ep_qe *qe);
 struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 					  uint32_t nsid);
 int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid);
-int ns_discard_objects(struct nofuse_queue *ep, struct nofuse_namespace *ns,
-		       uint32_t idx_start, uint32_t idx_end);
+struct nvme_dsm_range;
+int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
+		      const struct nvme_dsm_range *range, int nr_ranges);
 int ana_log_entries(uint32_t subsys_id, unsigned int portid,
 		    uint8_t *log, int log_len);
 int identify_active_ns(struct nofuse_subsystem *subsys, uint32_t nsid,

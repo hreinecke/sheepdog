@@ -464,48 +464,12 @@ static int uring_prep_read(struct nofuse_queue *ep, struct ep_qe *qe)
 /*
  * Called once a Dataset Management command's range descriptors have
  * fully arrived via R2T/H2CData (qe->ns_write, set by handle_dsm()).
- *
- * A range only ever gets discarded if it covers one or more whole
- * sheepdog data objects -- sheepdog has no way to punch a hole inside
- * an object, and a VDI already reads unwritten objects as zero
- * (uring_io_done()), so removing a fully-covered object is exactly
- * equivalent to (and cheaper than) actually writing zeroes over it.
- * Any partial object at either end of a range is left untouched:
- * discard is advisory, so silently keeping that data is always a
- * valid response.
+ * See ns_discard_ranges().
  */
 static int uring_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 {
-	struct nvme_dsm_range *range = qe->data;
-	int nr_ranges = qe->data_len / sizeof(*range);
-	int i, ret;
-
-	for (i = 0; i < nr_ranges; i++) {
-		uint64_t slba = le64toh(range[i].slba);
-		uint32_t nlb = le32toh(range[i].nlb);
-		uint64_t nsze = (uint64_t)qe->ns->size / qe->ns->blksize;
-		size_t start = slba * qe->ns->blksize;
-		size_t end = start + (uint64_t)nlb * qe->ns->blksize;
-		uint32_t idx = round_up(start, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
-		uint32_t idx_end = round_down(end, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
-
-		if (slba > nsze || nlb > nsze - slba) {
-			ctrl_err(ep, "dsm: slba %"PRIu64" nlb %u out of range",
-				 slba, nlb);
-			return NVME_SC_LBA_RANGE | NVME_SC_DNR;
-		}
-		/*
-		 * A range within a single object has idx > idx_end; a
-		 * negative count would write -4 bytes into the inode.
-		 */
-		if (idx >= idx_end)
-			continue;
-
-		ret = ns_discard_objects(ep, qe->ns, idx, idx_end);
-		if (ret != NVME_SC_SUCCESS)
-			return ret;
-	}
-	return NVME_SC_SUCCESS;
+	return ns_discard_ranges(ep, qe->ns, qe->data,
+				 qe->data_len / sizeof(struct nvme_dsm_range));
 }
 
 /*
