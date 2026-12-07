@@ -23,10 +23,15 @@ cat /dev/zero | $DOG vdi write test $((4 * 1024 * 1024 * 2)) 512
 _node_info
 
 $DOG vdi delete test -s 2
+# objects are reclaimed by the reclaim work queue, ie after
+# the deletion itself has completed
+sleep 1
 _node_info
 
 $DOG vdi delete test -s 1
+sleep 1
 _node_info
 
 $DOG vdi delete test
+sleep 1
 _node_info

@@ -2214,6 +2214,36 @@ static void delete_cb(struct sd_index *idx, void *arg, int ignore)
 	}
 }
 
+/*
+ * The entries of data_vdi_id[] and gref[] a VDI of its size can use. The
+ * NVMe target indexes them by SD_DATA_OBJ_SIZE rather than the object size
+ * of the VDI, so cover both.
+ */
+static uint64_t inode_nr_entries(const struct sd_inode_header *hdr)
+{
+	uint64_t nr = MAX(count_data_objs(hdr),
+			  DIV_ROUND_UP(hdr->vdi_size, SD_DATA_OBJ_SIZE));
+
+	return MIN(nr, SD_INODE_DATA_INDEX);
+}
+
+/*
+ * The bytes of data_vdi_id[] the inode uses. Needs the header and, for a
+ * B-tree, its sd_index_header.
+ */
+static size_t inode_data_len(struct sd_inode *inode)
+{
+	/* The keys of a member VDI aren't bounded by its size */
+	if (vdi_is_member(&inode->header))
+		return sizeof(inode->data_vdi_id);
+	/* The slots of an ACL, or the index of a B-tree */
+	if (vdi_is_acl(&inode->header) ||
+	    sd_store_policy_is_hyper(&inode->header))
+		return sd_inode_get_meta_size(inode, SD_INODE_SIZE);
+	return inode_nr_entries(&inode->header) *
+		sizeof(inode->data_vdi_id[0]);
+}
+
 static void delete_vdi_work(struct work *work)
 {
 	struct deletion_work *dw =
@@ -2222,7 +2252,16 @@ static void delete_vdi_work(struct work *work)
 	uint32_t i, nr_deleted, nr_objs;
 	struct sd_inode *inode = NULL;
 	uint32_t vdi_id = dw->target_vid;
+	uint64_t oid = vid_to_vdi_oid(vdi_id);
+	size_t hlen = SD_INODE_HEADER_SIZE + sizeof(struct sd_index_header);
+	size_t data_len;
+	uint64_t nr_grefs;
 
+	/*
+	 * A struct sd_inode is 12MB, but only the part the VDI uses is read
+	 * and zeroed: all of it would take that much memory and disk space
+	 * on each node with a copy of the inode object.
+	 */
 	inode = malloc(sizeof(*inode));
 	if (!inode) {
 		sd_err("failed to allocate memory");
@@ -2230,13 +2269,24 @@ static void delete_vdi_work(struct work *work)
 		return;
 	}
 
-	ret = sd_read_object(vid_to_vdi_oid(vdi_id),
-			     (void *)inode, sizeof(*inode), 0);
-
+	ret = sd_read_object(oid, (void *)inode, hlen, 0);
 	if (ret != SD_RES_SUCCESS) {
 		sd_err("cannot find VDI object");
 		dw->succeed = false;
 		goto out;
+	}
+	data_len = inode_data_len(inode);
+	/* There are no data objects behind the keys of a member VDI */
+	if (!vdi_is_member(&inode->header) &&
+	    data_len > sizeof(struct sd_index_header)) {
+		ret = sd_read_object(oid, (char *)inode + hlen,
+				     data_len - sizeof(struct sd_index_header),
+				     hlen);
+		if (ret != SD_RES_SUCCESS) {
+			sd_err("cannot read VDI object");
+			dw->succeed = false;
+			goto out;
+		}
 	}
 
 	if (inode->header.vdi_size == 0 && vdi_is_deleted(inode))
@@ -2272,13 +2322,26 @@ static void delete_vdi_work(struct work *work)
 	if (vdi_is_deleted(inode))
 		goto out;
 
+	/*
+	 * Zero the generation references first and the header last, so
+	 * that the VDI is only marked deleted once all of it is zeroed.
+	 */
+	nr_grefs = inode_nr_entries(&inode->header);
+	if (nr_grefs) {
+		size_t len = nr_grefs * sizeof(inode->gref[0]);
+		char *zero = xzalloc(len);
+
+		sd_write_object(oid, zero, len,
+				offsetof(struct sd_inode, gref[0]), false);
+		free(zero);
+	}
+
 	inode->header.vdi_size = 0;
 	memset(inode->header.name, 0, sizeof(inode->header.name));
-	memset((char *)inode + SD_INODE_HEADER_SIZE, 0,
-	       SD_INODE_SIZE - SD_INODE_HEADER_SIZE);
+	memset(inode->data_vdi_id, 0, data_len);
 
-	sd_write_object(vid_to_vdi_oid(vdi_id), (void *)inode,
-			sizeof(*inode), 0, false);
+	sd_write_object(oid, (void *)inode, SD_INODE_HEADER_SIZE + data_len,
+			0, false);
 
 	/*
 	 * Not only when data objects were deleted here: the nodes drop

@@ -35,15 +35,21 @@ _node_info
 _vdi_list
 
 $DOG vdi delete test
+# objects are reclaimed by the reclaim work queue, ie after
+# the deletion itself has completed
+sleep 1
 _node_info
 
 $DOG vdi delete test -s 1
+sleep 1
 _node_info
 
 $DOG vdi delete test_cloned
+sleep 1
 _node_info
 
 $DOG vdi delete test_cloned2
+sleep 1
 echo there should be no object
 _node_info
 
