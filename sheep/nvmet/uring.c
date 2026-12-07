@@ -297,6 +297,28 @@ static void uring_write_object_complete(struct request *req)
 					false);
 		return;
 	}
+	if (req->rp.result == SD_RES_NO_OBJ &&
+	    req->rq.opcode == SD_OP_WRITE_OBJ &&
+	    uatomic_add_return(&qe->stale_retries, 1) <= INODE_MAX_RETRY) {
+		/*
+		 * Our cached inode said the object exists, but it has been
+		 * discarded through another node (ns_discard_objects()).
+		 * That clears the inode entry before removing the object
+		 * and invalidates the other nodes' cached inodes -- but the
+		 * invalidation is a cluster message, which may not have
+		 * reached this node yet when the host, having seen the
+		 * discard complete, already writes to these blocks again.
+		 * So the cache is stale: refresh it and retry, which then
+		 * creates the object anew.
+		 */
+		ctrl_info(qe->ep, "tag %d VDI %"PRIx32
+			  " idx %"PRIx64" object gone, refreshing",
+			  qe->tag, qe->ns->vid, idx);
+		uring_refresh_and_retry(qe, idx, req->rq.obj.offset,
+					req->data, req->data_length, false,
+					false);
+		return;
+	}
 	if (req->rp.result != SD_RES_SUCCESS) {
 		ctrl_err(qe->ep, "tag %d VDI %"PRIx32
 			 " idx %"PRIx64" write failed: %s",
@@ -345,6 +367,7 @@ static int uring_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 		     pos / SD_DATA_OBJ_SIZE + 1);
 
 	qe->async_status = NVME_SC_SUCCESS;
+	qe->stale_retries = 0;
 	while (data_len) {
 		uint64_t idx = pos / SD_DATA_OBJ_SIZE;
 		off_t off = pos % SD_DATA_OBJ_SIZE;

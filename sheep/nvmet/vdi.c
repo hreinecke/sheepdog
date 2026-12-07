@@ -52,15 +52,6 @@ static int vdi_refresh_inode(struct nofuse_namespace *ns)
 	return ret;
 }
 
-/*
- * How many times to chase a live SD_RES_INODE_INVALIDATED before giving
- * up: under concurrent multipath writes to the same VDI, every refresh
- * can race a fresh invalidation from another node, and each attempt costs
- * a full cluster coherence round-trip, so retrying forever can stall the
- * daemon under contention instead of making progress.
- */
-#define INODE_MAX_RETRY 5
-
 static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 {
 	int ret;
@@ -95,6 +86,22 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 			oid = vid_to_data_oid(qe->ns->vid, idx);
 			ret = sd_write_object_tgt(oid, old_oid, (char *)data,
 						  len, off, create);
+			if (ret == SD_RES_NO_OBJ && !create) {
+				/*
+				 * Discarded through another node, which
+				 * cleared the entry before removing the
+				 * object, but our invalidation may not have
+				 * arrived yet: the cache is stale.
+				 */
+				ctrl_info(ep, "tag %d VDI %"PRIx32" idx %"PRIx64
+					  " object gone, refreshing",
+					  qe->tag, qe->ns->vid, idx);
+				ret = vdi_refresh_inode(qe->ns);
+				if (ret != SD_RES_SUCCESS)
+					break;
+				ret = SD_RES_NO_OBJ;
+				continue;
+			}
 			if (ret != SD_RES_INODE_INVALIDATED)
 				break;
 			if (sys->all_nodes_optimized) {

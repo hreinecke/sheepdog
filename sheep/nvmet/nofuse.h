@@ -70,6 +70,16 @@ extern struct list_head port_linked_list;
 /* sheepdog objects per Dataset Management range, see DMRSL */
 #define DSM_MAX_OBJECTS		256
 
+/*
+ * How many times to chase a live SD_RES_INODE_INVALIDATED before giving
+ * up: under concurrent multipath writes to the same VDI, every refresh
+ * can race a fresh invalidation from another node, and each attempt costs
+ * a full cluster coherence round-trip, so retrying forever can stall the
+ * daemon under contention instead of making progress. Also bounds the
+ * retries of writes to data objects found removed (SD_RES_NO_OBJ).
+ */
+#define INODE_MAX_RETRY 5
+
 #define MAX_NQN_SIZE		256
 #define MAX_ALIAS_SIZE		64
 
@@ -122,6 +132,8 @@ struct ep_qe {
 	uint32_t inode_vid_buf;
 	refcnt_t async_pending;
 	uint32_t async_status;
+	/* stale data object retries, see uring_write_object_complete() */
+	unsigned int stale_retries;
 	/*
 	 * Distinguishes the initial kickoff call into ns_handle_qe() (res
 	 * == -EINPROGRESS, nothing submitted yet) from the later completion
