@@ -620,7 +620,11 @@ static int __sd_write_object(uint64_t oid, uint64_t cow_oid,
 	hdr.obj.offset = offset;
 
 	ret = exec_local_req(&hdr, data);
-	if (ret != SD_RES_SUCCESS)
+	/*
+	 * An invalidated inode is the coherence protocol at work, not a
+	 * failure: SD_FLAG_CMD_TGT callers refresh and retry.
+	 */
+	if (ret != SD_RES_SUCCESS && ret != SD_RES_INODE_INVALIDATED)
 		sd_err("failed to write object %016" PRIx64 ", %s", oid,
 			   sd_strerror(ret));
 
