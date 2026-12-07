@@ -265,12 +265,20 @@ int ns_discard_objects(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 	 * write is in flight. And only clear the cached entries once the
 	 * write has succeeded, so that a failure leaves the cache matching
 	 * the inode on disk (see also uring_inode_write_done()).
+	 *
+	 * The gateway drops the references of the overwritten entries, and
+	 * so removes the objects (or, for entries still shared with a
+	 * snapshot, just our reference to them). Have it do so before the
+	 * write returns: done in the background, as it is by default, a
+	 * removal may hit only after the host has written to these blocks
+	 * again, and so delete the object just created for that write.
 	 */
 	nr_idx = idx_end - idx;
 	zeroes = xcalloc(nr_idx, sizeof(*zeroes));
 	inode_off = offsetof(struct sd_inode, data_vdi_id[idx]);
-	ret = sd_write_object(vid_to_vdi_oid(ns->vid), (char *)zeroes,
-			      nr_idx * sizeof(*zeroes), inode_off, false);
+	ret = sd_write_object_sync_reclaim(vid_to_vdi_oid(ns->vid),
+					   (char *)zeroes,
+					   nr_idx * sizeof(*zeroes), inode_off);
 	free(zeroes);
 	if (ret != SD_RES_SUCCESS) {
 		ctrl_err(ep, "dsm: failed to write inode for "
@@ -283,17 +291,6 @@ int ns_discard_objects(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 	/* idx_end is exclusive, sd_inode_set_vid_range()'s is not */
 	sd_inode_set_vid_range(ns->inode, idx, idx_end - 1, 0);
 	sd_mutex_unlock(&ns->inode_lock);
-
-	for (; idx < idx_end; idx++) {
-		uint64_t oid = vid_to_data_oid(ns->vid, idx);
-
-		ret = sd_remove_object(oid);
-		if (ret != SD_RES_SUCCESS && ret != SD_RES_NO_OBJ) {
-			ctrl_err(ep, "dsm: failed to remove object %016"PRIx64": %s",
-				 oid, sd_strerror(ret));
-			return NVME_SC_INTERNAL | NVME_SC_DNR;
-		}
-	}
 	return NVME_SC_SUCCESS;
 }
 

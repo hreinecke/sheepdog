@@ -640,6 +640,18 @@ int sd_write_object_fwd(uint64_t oid, char *data, unsigned int datalen,
 				 SD_FLAG_CMD_FWD);
 }
 
+/*
+ * Like sd_write_object(), but for a write to data_vdi_id[] the objects it
+ * drops get reclaimed before this returns, not asynchronously some time
+ * later (see gateway_write_obj()).
+ */
+int sd_write_object_sync_reclaim(uint64_t oid, char *data,
+				 unsigned int datalen, uint64_t offset)
+{
+	return __sd_write_object(oid, 0, data, datalen, offset, false,
+				 SD_FLAG_CMD_SYNC_RECLAIM);
+}
+
 int sd_write_object_tgt(uint64_t oid, uint64_t cow_oid,
 			char *data, unsigned int datalen,
 			uint64_t offset, bool create)

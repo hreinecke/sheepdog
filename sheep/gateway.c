@@ -1148,23 +1148,29 @@ int gateway_write_obj(struct request *req)
 			goto out;
 		}
 
-		if (!(sys->cinfo.flags & SD_CLUSTER_FLAG_RECYCLE_VID)) {
+		if (!(sys->cinfo.flags & SD_CLUSTER_FLAG_RECYCLE_VID) &&
+		    !(hdr->flags & SD_FLAG_CMD_SYNC_RECLAIM)) {
 			sd_debug("update ledger objects of %016"PRIx64,
 				 hdr->obj.oid);
 			refcnt_work = zalloc(sizeof(*refcnt_work));
-			if (!refcnt_work)
-				goto free_bufs;
+			if (!refcnt_work) {
+				ret = SD_RES_NO_MEM;
+				goto out;
+			}
+
+			refcnt_work->new_vids = calloc(hdr->data_length,
+						       sizeof(uint32_t));
+			if (!refcnt_work->new_vids) {
+				free(refcnt_work);
+				ret = SD_RES_NO_MEM;
+				goto out;
+			}
+			memcpy(refcnt_work->new_vids, new_vids,
+			       hdr->data_length);
 
 			refcnt_work->vids = vids;
 			refcnt_work->refs = refs;
 			refcnt_work->nr_vids = nr_vids;
-			refcnt_work->new_vids = calloc(hdr->data_length,
-						       sizeof(uint32_t));
-			if (!refcnt_work->new_vids)
-				goto free_work;
-			memcpy(refcnt_work->new_vids, new_vids,
-			       hdr->data_length);
-
 			refcnt_work->offset = offset;
 			refcnt_work->start = start;
 
@@ -1172,20 +1178,21 @@ int gateway_write_obj(struct request *req)
 			refcnt_work->work.done = async_update_obj_refcnt_done;
 
 			queue_work(sys->reclaim_wqueue, &refcnt_work->work);
-			goto out;
-
-		free_work:
-			free(refcnt_work);
-		free_bufs:
-			free(vids);
-			free(refs);
-
-			ret = SD_RES_NO_MEM;
+			/* owned by refcnt_work now */
+			vids = NULL;
+			refs = NULL;
 		} else {
 			/*
 			 * async ledger update can cause invalid reference
 			 * counting and data loss:
 			 * https://github.com/sheepdog/sheepdog/issues/315
+			 *
+			 * It also may remove a data object only after the
+			 * caller has seen the write complete: so a caller
+			 * dropping its own objects and then reusing their
+			 * indices (as for a discard) would get its new
+			 * objects removed from under it. Such callers ask
+			 * for SD_FLAG_CMD_SYNC_RECLAIM.
 			 */
 			update_obj_refcnt(offset, start, nr_vids,
 					  vids, new_vids, refs);
@@ -1193,6 +1200,8 @@ int gateway_write_obj(struct request *req)
 	}
 
 out:
+	free(vids);
+	free(refs);
 	free(zeroed_refs);
 
 	return ret;
