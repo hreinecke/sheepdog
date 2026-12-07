@@ -757,7 +757,17 @@ uint32_t sd_inode_get_meta_size(struct sd_inode *inode, size_t size)
 	struct sd_index_header *header;
 	uint32_t len;
 
-	if (!sd_store_policy_is_hyper(&inode->header)) {
+	if (vdi_is_acl(&inode->header)) {
+		/*
+		 * The data_vdi_id[] of an ACL holds the VDIs of its
+		 * namespaces, not data objects; vdi_size has no bearing
+		 * on how many slots are in use.
+		 */
+		len = MIN(inode->header.max_data_id_nr, SD_INODE_DATA_INDEX) *
+			sizeof(inode->data_vdi_id[0]);
+		if (len > size - SD_INODE_HEADER_SIZE - sizeof(uint32_t))
+			len = size - SD_INODE_HEADER_SIZE - sizeof(uint32_t);
+	} else if (!sd_store_policy_is_hyper(&inode->header)) {
 		len = count_data_objs(&inode->header) *
 			sizeof(inode->data_vdi_id[0]);
 		if (len > size - SD_INODE_HEADER_SIZE - sizeof(uint32_t))
