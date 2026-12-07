@@ -483,7 +483,7 @@ extern void sd_inode_copy_vdis(write_node_fn writer, read_node_fn reader,
 			       struct sd_inode *newi);
 
 typedef void (*index_cb_fn)(struct sd_index *, void *arg, int type);
-void sd_inode_index_walk(const struct sd_inode *inode, index_cb_fn, void *);
+int sd_inode_index_walk(const struct sd_inode *inode, index_cb_fn, void *);
 
 /* 64 bit FNV-1a non-zero initial basis */
 #define FNV1A_64_INIT ((uint64_t) 0xcbf29ce484222325ULL)

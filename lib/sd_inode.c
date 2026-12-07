@@ -134,17 +134,17 @@ typedef void (*btree_cb_fn)(void *data, void *arg, int type);
  * @interest specify which objects user wants to run @fn against.
  *
  * If error happens when reading btree internal nodes, we simply continue to
- * process next candidate.
+ * process next candidate, and return the error of the first one.
  */
-static void traverse_btree(const struct sd_inode *inode, btree_cb_fn fn,
-			   void *arg, int interest)
+static int traverse_btree(const struct sd_inode *inode, btree_cb_fn fn,
+			  void *arg, int interest)
 {
 	struct sd_index_header *header = INDEX_HEADER(inode->data_vdi_id);
 	struct sd_index_header *leaf_node = NULL;
 	struct sd_index *last, *iter;
 	struct sd_indirect_idx *last_idx, *iter_idx;
 	void *tmp;
-	int ret;
+	int ret, result = SD_RES_SUCCESS;
 
 	if (interest & BTREE_HEAD)
 		fn(header, arg, BTREE_HEAD);
@@ -168,6 +168,8 @@ static void traverse_btree(const struct sd_inode *inode, btree_cb_fn fn,
 						 SD_INODE_DATA_INDEX_SIZE, 0);
 			if (ret != SD_RES_SUCCESS) {
 				sd_err("failed to read %016"PRIx64, iter_idx->oid);
+				if (result == SD_RES_SUCCESS)
+					result = ret;
 				iter_idx++;
 				continue;
 			}
@@ -189,13 +191,17 @@ static void traverse_btree(const struct sd_inode *inode, btree_cb_fn fn,
 		free(leaf_node);
 	} else
 		panic("This B-tree not support depth %u", header->depth);
+	return result;
 }
 
-/* Walk the sd_inode's vdi index array and call func against each sd_index */
-void sd_inode_index_walk(const struct sd_inode *inode, index_cb_fn func,
-			 void *arg)
+/*
+ * Walk the sd_inode's vdi index array and call func against each sd_index.
+ * Returns the error of the first leaf node which couldn't be read.
+ */
+int sd_inode_index_walk(const struct sd_inode *inode, index_cb_fn func,
+			void *arg)
 {
-	traverse_btree(inode, (btree_cb_fn)func, arg, BTREE_INDEX);
+	return traverse_btree(inode, (btree_cb_fn)func, arg, BTREE_INDEX);
 }
 
 #ifdef DEBUG

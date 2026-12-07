@@ -2167,7 +2167,7 @@ int read_del_vdis(char *data, int len, unsigned int *rsp_len)
 struct deletion_work {
 	struct work work;
 	uint32_t target_vid;
-	bool succeed;
+	int result;		/* SD_RES_* of the deletion */
 	int finish_fd;		/* eventfd for notifying finish */
 };
 
@@ -2191,6 +2191,7 @@ static int notify_vdi_deletion(uint32_t vdi_id)
 struct delete_arg {
 	const struct sd_inode *inode;
 	uint32_t *nr_deleted;
+	int result;	/* of the first object which couldn't be removed */
 };
 
 static void delete_cb(struct sd_index *idx, void *arg, int ignore)
@@ -2206,9 +2207,14 @@ static void delete_cb(struct sd_index *idx, void *arg, int ignore)
 				 " not be deleted.", oid);
 		else {
 			ret = sd_remove_object(oid);
-			if (ret != SD_RES_SUCCESS)
+			/* gone already if an earlier deletion failed */
+			if (ret != SD_RES_SUCCESS && ret != SD_RES_NO_OBJ) {
 				sd_err("remove object %016" PRIx64 " fail, %d",
 				       oid, ret);
+				if (darg->result == SD_RES_SUCCESS)
+					darg->result = ret;
+				return;
+			}
 			(*(darg->nr_deleted))++;
 		}
 	}
@@ -2265,14 +2271,15 @@ static void delete_vdi_work(struct work *work)
 	inode = malloc(sizeof(*inode));
 	if (!inode) {
 		sd_err("failed to allocate memory");
-		dw->succeed = false;
+		dw->result = SD_RES_NO_MEM;
 		return;
 	}
 
 	ret = sd_read_object(oid, (void *)inode, hlen, 0);
 	if (ret != SD_RES_SUCCESS) {
-		sd_err("cannot find VDI object");
-		dw->succeed = false;
+		sd_err("cannot find VDI object %016"PRIx64": %s", oid,
+		       sd_strerror(ret));
+		ret = SD_RES_VDI_READ;
 		goto out;
 	}
 	data_len = inode_data_len(inode);
@@ -2283,8 +2290,9 @@ static void delete_vdi_work(struct work *work)
 				     data_len - sizeof(struct sd_index_header),
 				     hlen);
 		if (ret != SD_RES_SUCCESS) {
-			sd_err("cannot read VDI object");
-			dw->succeed = false;
+			sd_err("cannot read VDI object %016"PRIx64": %s", oid,
+			       sd_strerror(ret));
+			ret = SD_RES_VDI_READ;
 			goto out;
 		}
 	}
@@ -2306,7 +2314,7 @@ static void delete_vdi_work(struct work *work)
 
 			if (vid) {
 				sd_err("vid: %"PRIx32" still has objects", vid);
-				dw->succeed = false;
+				ret = SD_RES_VDI_NOT_EMPTY;
 				goto out;
 			}
 		}
@@ -2315,8 +2323,23 @@ static void delete_vdi_work(struct work *work)
 		 * todo: generational reference counting is not supported by
 		 * hypervolume yet
 		 */
-		struct delete_arg arg = {inode, &nr_deleted};
-		sd_inode_index_walk(inode, delete_cb, &arg);
+		struct delete_arg arg = {inode, &nr_deleted, SD_RES_SUCCESS};
+
+		/*
+		 * Don't mark the VDI deleted if any of its objects is left,
+		 * nothing would remove it after that; a retry can.
+		 */
+		ret = sd_inode_index_walk(inode, delete_cb, &arg);
+		if (ret != SD_RES_SUCCESS) {
+			sd_err("cannot read the index of VDI object %016"PRIx64
+			       ": %s", oid, sd_strerror(ret));
+			ret = SD_RES_VDI_READ;
+			goto out;
+		}
+		if (arg.result != SD_RES_SUCCESS) {
+			ret = arg.result;
+			goto out;
+		}
 	}
 
 	if (vdi_is_deleted(inode))
@@ -2331,26 +2354,40 @@ static void delete_vdi_work(struct work *work)
 		size_t len = nr_grefs * sizeof(inode->gref[0]);
 		char *zero = xzalloc(len);
 
-		sd_write_object(oid, zero, len,
-				offsetof(struct sd_inode, gref[0]), false);
+		ret = sd_write_object(oid, zero, len,
+				      offsetof(struct sd_inode, gref[0]),
+				      false);
 		free(zero);
+		if (ret != SD_RES_SUCCESS) {
+			sd_err("failed to zero the references of VDI object "
+			       "%016"PRIx64": %s", oid, sd_strerror(ret));
+			ret = SD_RES_VDI_WRITE;
+			goto out;
+		}
 	}
 
 	inode->header.vdi_size = 0;
 	memset(inode->header.name, 0, sizeof(inode->header.name));
 	memset(inode->data_vdi_id, 0, data_len);
 
-	sd_write_object(oid, (void *)inode, SD_INODE_HEADER_SIZE + data_len,
-			0, false);
+	ret = sd_write_object(oid, (void *)inode,
+			      SD_INODE_HEADER_SIZE + data_len, 0, false);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("failed to mark VDI object %016"PRIx64" deleted: %s",
+		       oid, sd_strerror(ret));
+		ret = SD_RES_VDI_WRITE;
+		goto out;
+	}
 
 	/*
 	 * Not only when data objects were deleted here: the nodes drop
 	 * what they cache of the inode object on the notification, too.
 	 */
 	notify_vdi_deletion(vdi_id);
+	ret = SD_RES_SUCCESS;
 out:
 	free(inode);
-	dw->succeed = true;
+	dw->result = ret;
 }
 
 static void delete_vdi_done(struct work *work)
@@ -2358,11 +2395,11 @@ static void delete_vdi_done(struct work *work)
 	struct deletion_work *dw =
 		container_of(work, struct deletion_work, work);
 
+	if (dw->result != SD_RES_SUCCESS)
+		sd_err("deleting vdi: %x failed: %s", dw->target_vid,
+		       sd_strerror(dw->result));
+	/* start_deletion() takes the result and frees dw */
 	eventfd_xwrite(dw->finish_fd, 1);
-	if (!dw->succeed)
-		sd_err("deleting vdi: %x failed", dw->target_vid);
-	/* the deletion work is completed */
-	free(dw);
 }
 
 static int start_deletion(struct request *req, uint32_t vid)
@@ -2377,6 +2414,7 @@ static int start_deletion(struct request *req, uint32_t vid)
 	if (dw->finish_fd < 0) {
 		sd_err("cannot create an eventfd for notifying finish of"
 		       " deletion info: %m");
+		ret = SD_RES_SYSTEM_ERROR;
 		goto out;
 	}
 
@@ -2393,8 +2431,7 @@ static int start_deletion(struct request *req, uint32_t vid)
 	close(finish_fd);
 
 	rsp->vdi.vdi_id = vid;
-
-	return ret;
+	ret = dw->result;
 out:
 	free(dw);
 
