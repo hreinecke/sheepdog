@@ -2170,6 +2170,19 @@ static void etcd_handle_leave(struct etcd_ctx *ctx,
 		return;
 	}
 	rb_init_node(&node->rb);
+	if (!etcd_node_cmp(&leaving, &this_node) &&
+	    this_node.status != STATUS_LEAVE) {
+		/*
+		 * Removed from the cluster without having asked to leave
+		 * (see etcd_leave()): the master found the keys of this
+		 * node gone, as its lease had expired while it was
+		 * stalled. See etcd_lease_refresh().
+		 */
+		sd_err("this node has been removed from the cluster, exiting");
+		free(node);
+		sd_kill_handler(&this_node.node);
+		return;
+	}
 	if (!etcd_node_cmp(&leaving, &this_node)) {
 		struct etcd_lock_entry *lock;
 
@@ -2891,19 +2904,20 @@ static void etcd_lease_refresh(void *arg)
 	if (ret == -EKEYEXPIRED) {
 		/*
 		 * The lease has expired before we got around to refresh
-		 * it, so etcd dropped all keys attached to it and this
-		 * node is no longer registered.  Grant a new lease and
-		 * re-upload the node record; without it any sheep
-		 * rebuilding the node list from etcd would see a member
-		 * without an address.
+		 * it -- this node must have been stalled -- so etcd dropped
+		 * all keys attached to it, and the master removes this node
+		 * from the cluster, if it hasn't already (see
+		 * etcd_handle_member_gone()). Registering again here would
+		 * at best be undone by that LEAVE, and at worst have the
+		 * other nodes take this node back into the cluster without
+		 * a join, while this node considers itself gone. Like for
+		 * an expired zookeeper session, this node is out: stop, and
+		 * rejoin properly when restarted.
 		 */
-		sd_warn("lease expired, re-registering node");
-		this_ctx->lease = 0;
-		ret = etcd_lease_grant(this_ctx);
-		if (!ret)
-			ret = etcd_node_upload();
-		if (ret < 0)
-			sd_err("failed to re-register node, error %d", ret);
+		sd_err("lease expired, this node has been removed from the "
+		       "cluster, exiting");
+		sd_kill_handler(&this_node.node);
+		return;
 	} else if (ret < 0)
 		sd_err("failed to refresh lease, error %d", ret);
 
