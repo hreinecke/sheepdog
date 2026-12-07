@@ -699,6 +699,49 @@ static int forward_write_local(struct request *req)
 }
 
 /*
+ * Whether gateway_forward_request() may write the local replica of 'req'
+ * directly on this worker thread, rather than forwarding it to ourselves
+ * over a loopback socket -- which costs a full round trip through this
+ * node's own main thread and peer work queue for every replicated write.
+ *
+ * Only for plain replicated writes, where every target gets the same data.
+ * And only while the request's epoch is still current: the peer path
+ * checks the epoch on reception (check_request_epoch()), and on a
+ * mismatch we simply keep forwarding so that check still happens. The
+ * other peer-side check, waiting for an object under recovery, has
+ * already been done for local replicas by queue_gateway_request().
+ */
+static bool can_write_local(struct request *req)
+{
+	switch (req->rq.opcode) {
+	case SD_OP_WRITE_OBJ:
+	case SD_OP_CREATE_AND_WRITE_OBJ:
+		break;
+	default:
+		return false;
+	}
+	if (is_erasure_oid(req->rq.obj.oid))
+		return false;
+	return req->rq.epoch == uatomic_read(&sys->cinfo.epoch);
+}
+
+/*
+ * Write the local replica as the forwarded request to target 'idx' would
+ * have done on reception, with the same ec_index: the object cache is
+ * keyed by ec_index even for replicated objects.
+ */
+static int write_local_replica(struct request *req, int idx)
+{
+	uint8_t ec_index = req->rq.obj.ec_index;
+	int ret;
+
+	req->rq.obj.ec_index = idx;
+	ret = forward_write_local(req);
+	req->rq.obj.ec_index = ec_index;
+	return ret;
+}
+
+/*
  * Write-cache semantics: run the local replica's write first (cheap, no
  * network round trip), then kick off the remaining replicas' writes and
  * return as soon as they've been successfully sent, without waiting for
@@ -741,7 +784,8 @@ static int gateway_forward_request(struct request *req)
 	int nr_copies = get_req_copy_number(req), nr_reqs, nr_to_send = 0;
 	struct req_iter *reqs = NULL;
 	unsigned wlen;
-	int ret;
+	int ret, local_target = -1;
+	bool write_local;
 	struct forward_info fi;
 #ifdef HAVE_RDMA
 	struct rdma_forward_info rdma_fi;
@@ -819,9 +863,17 @@ static int gateway_forward_request(struct request *req)
 		 */
 	}
 
+	write_local = can_write_local(req);
 	for (i = 0; i < nr_to_send; i++) {
 		const struct node_id *nid = &target_nodes[i]->nid;
 		struct sockfd *sfd;
+
+		/* Written below, while the remote replicas are in flight */
+		if (write_local && local_target < 0 &&
+		    node_is_local(target_nodes[i])) {
+			local_target = i;
+			continue;
+		}
 
 		hdr.data_length = reqs[i].dlen;
 		wlen = reqs[i].wlen;
@@ -861,6 +913,18 @@ static int gateway_forward_request(struct request *req)
 			break;
 		}
 		forward_info_advance(&fi, nid, sfd, reqs[i].buf);
+	}
+
+	/*
+	 * If sending failed the whole request is retried anyway, so there is
+	 * no point in writing the local replica now.
+	 */
+	if (local_target >= 0 && err_ret == SD_RES_SUCCESS) {
+		ret = write_local_replica(req, local_target);
+		if (ret != SD_RES_SUCCESS) {
+			sd_debug("local write failed: %s", sd_strerror(ret));
+			err_ret = ret;
+		}
 	}
 
 	sd_debug("nr_sent %d, err %x", fi.nr_sent, err_ret);
