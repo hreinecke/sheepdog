@@ -2161,7 +2161,12 @@ static void etcd_handle_leave(struct etcd_ctx *ctx,
 		rb_erase(&node->rb, &etcd_node_root);
 	sd_mutex_unlock(&etcd_node_mutex);
 	if (!node) {
-		sd_warn("leaving node not registered");
+		/*
+		 * Not an error: a node may be removed twice, see
+		 * etcd_handle_member_gone()
+		 */
+		sd_debug("leaving node '%s' not registered (any more)",
+			 leaving.node_id);
 		return;
 	}
 	rb_init_node(&node->rb);
@@ -2404,6 +2409,92 @@ static void etcd_handle_update_node(struct etcd_ctx *ctx,
 }
 
 /*
+ * Have the node 'node_id', whose keys have disappeared from etcd, leave
+ * the cluster: by a LEAVE event like the one etcd_leave() sends, so that
+ * every node handles it at the same point in the event sequence. Only if
+ * the node hasn't registered again in the meantime, atomically: a
+ * restarted node registers before it sends its JOIN event, so the LEAVE
+ * either goes before that JOIN, or not at all.
+ */
+static void etcd_leave_expired(struct etcd_ctx *ctx, const char *node_id)
+{
+	struct json_object *obj;
+	const char *json_str;
+	char *cmp_key;
+	int rc;
+
+	if (asprintf(&cmp_key, DEFAULT_BASE MEMBER_ZNODE "%s/addr",
+		     node_id) < 0)
+		return;
+	obj = json_object_new_object();
+	json_object_object_add(obj, "node", json_object_new_string(node_id));
+	json_object_object_add(obj, "event",
+			       json_object_new_string(etcd_event_names[EVENT_LEAVE]));
+	json_str = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
+
+	rc = etcd_kv_txn_put_if_absent(ctx, cmp_key,
+				       DEFAULT_BASE CLUSTER_ZNODE EV_ZNODE,
+				       json_str, strlen(json_str));
+	if (!rc)
+		sd_notice("node '%s' is gone from etcd, removing it from "
+			  "the cluster", node_id);
+	else if (rc == -EEXIST)
+		sd_info("node '%s' has registered again, not removing it",
+			node_id);
+	else
+		sd_err("failed to remove node '%s' from the cluster, "
+		       "error %d", node_id, rc);
+	json_object_put(obj);
+	free(cmp_key);
+}
+
+/*
+ * The keys of a node have been deleted from etcd (see
+ * etcd_member_watch_cb()). If it left the cluster, that's it. If it
+ * crashed, its lease has expired, and it has to be removed from the
+ * cluster: until then, every request to it fails and is retried forever.
+ *
+ * The master does that, for every node in the node list (see
+ * etcd_build_node_list()) whose keys are gone -- not just the one this
+ * event is about: had the master itself crashed before getting around to
+ * a node, the next one catches up on the master's own event. A node which
+ * left properly is gone from the node list already (etcd_handle_leave()).
+ * Should two nodes consider themselves master for a moment, the second
+ * LEAVE for a node is ignored (etcd_handle_leave() again).
+ */
+static void etcd_handle_member_gone(struct etcd_ctx *ctx,
+				    struct etcd_event *ev)
+{
+	struct etcd_node *node, *master = NULL;
+	char (*gone)[MAX_NODE_STR_LEN] = NULL;
+	int nr_gone = 0, i;
+
+	sd_debug("member key '%s' deleted, revision %"PRId64,
+		 ev->key, ev->mod_revision);
+
+	sd_mutex_lock(&etcd_node_mutex);
+	etcd_build_node_list(ctx, &etcd_node_root);
+	rb_for_each_entry(node, &etcd_node_root, rb) {
+		if (node->is_master)
+			master = node;
+	}
+	if (master && !etcd_node_cmp(master, &this_node)) {
+		rb_for_each_entry(node, &etcd_node_root, rb) {
+			/* order is the revision of the 'addr' key, or 0 */
+			if (node->order || !etcd_node_cmp(node, &this_node))
+				continue;
+			gone = xrealloc(gone, (nr_gone + 1) * sizeof(*gone));
+			pstrcpy(gone[nr_gone++], sizeof(*gone), node->node_id);
+		}
+	}
+	sd_mutex_unlock(&etcd_node_mutex);
+
+	for (i = 0; i < nr_gone; i++)
+		etcd_leave_expired(ctx, gone[i]);
+	free(gone);
+}
+
+/*
  * Dispatch a single event.  Must run in the main thread: the group handlers
  * called from here update main-thread-only state (current_vnode_info,
  * current_rinfo, ...), and the epoch bump in sd_leave_handler() is only
@@ -2417,6 +2508,12 @@ static void etcd_handle_event(struct etcd_ctx *ctx, struct etcd_event *ev)
 	char *key;
 	enum etcd_event_type type = EVENT_UPDATE_NODE;
 	int i;
+
+	if (!strncmp(ev->key, DEFAULT_BASE MEMBER_ZNODE,
+		     strlen(DEFAULT_BASE MEMBER_ZNODE))) {
+		etcd_handle_member_gone(ctx, ev);
+		return;
+	}
 
 	key = strrchr(ev->key, '/');
 	if (!key) {
@@ -2668,10 +2765,15 @@ static void delete_conn(void *arg)
 	etcd_conn_delete(conn);
 }
 
-static void *etcd_event_watcher(void *arg)
+/*
+ * Watch the keys below 'prefix', calling 'cb' for every change (with
+ * 'no_put', for deletions only) from the watcher thread; doesn't return.
+ */
+static void etcd_watch_loop(struct etcd_ctx *ctx, const char *prefix,
+			    void (*cb)(void *arg, struct etcd_kv *kv),
+			    bool no_put)
 {
-	struct etcd_ctx *ctx = arg;
-	struct etcd_conn_ctx *conn = NULL;;
+	struct etcd_conn_ctx *conn = NULL;
 	struct etcd_kv_event ev;
 	int64_t start_revision = 0;
 	int ret;
@@ -2685,12 +2787,12 @@ static void *etcd_event_watcher(void *arg)
 
 	memset(&ev, 0, sizeof(ev));
 	ev.ev_revision = start_revision;
-	ev.watch_cb = etcd_event_watch_cb;
+	ev.watch_cb = cb;
 	ev.watch_arg = conn->ctx;
+	ev.no_put = no_put;
 
 	for (;;) {
-		ret = etcd_kv_watch(conn, DEFAULT_BASE CLUSTER_ZNODE,
-				    &ev, pthread_self());
+		ret = etcd_kv_watch(conn, prefix, &ev, pthread_self());
 		if (ret) {
 			if (ret == -EIO || ret == -ETIME) {
 				/*
@@ -2716,8 +2818,8 @@ static void *etcd_event_watcher(void *arg)
 		}
 	}
 	if (ret) {
-		sd_warn("etcd_kv_watch failed, error %d (%s)\n",
-			ret, strerror(-ret));
+		sd_warn("etcd_kv_watch of '%s' failed, error %d (%s)\n",
+			prefix, ret, strerror(-ret));
 		sd_kill_handler(&this_node.node);
 	}
 	pthread_cleanup_pop(1);
@@ -2726,6 +2828,55 @@ static void *etcd_event_watcher(void *arg)
 	if (ret)
 		sd_err("%s", strerror(ret));
 	pthread_exit(NULL);
+}
+
+static void *etcd_event_watcher(void *arg)
+{
+	etcd_watch_loop(arg, DEFAULT_BASE CLUSTER_ZNODE,
+			etcd_event_watch_cb, false);
+	return NULL;
+}
+
+/*
+ * Called from the member watcher thread for the deletion of a member key.
+ * The keys of a node are attached to its lease, so they are deleted when
+ * the node leaves -- or when its lease expires because it crashed, which
+ * nothing else would ever tell us about. All keys of a node go at once,
+ * just look at one of them; see etcd_handle_member_gone().
+ */
+static void etcd_member_watch_cb(void *arg, struct etcd_kv *kv)
+{
+	struct etcd_event *ev;
+	const char *attr;
+
+	attr = strrchr(kv->key, '/');
+	if (!kv->deleted || !attr || strcmp(attr, "/addr"))
+		return;
+
+	ev = xzalloc(sizeof(*ev));
+	INIT_LIST_NODE(&ev->list);
+	ev->key = xstrdup(kv->key);
+	ev->value = xzalloc(1);
+	ev->mod_revision = kv->mod_revision;
+	ev->deleted = true;
+
+	sd_mutex_lock(&etcd_event_mutex);
+	list_add_tail(&ev->list, &etcd_event_list);
+	sd_mutex_unlock(&etcd_event_mutex);
+
+	eventfd_xwrite(etcd_efd, 1);
+}
+
+/*
+ * Only deletions are watched, filtered on the server: member keys are
+ * deleted only when a node leaves, so this costs next to nothing however
+ * large or busy the cluster is.
+ */
+static void *etcd_member_watcher(void *arg)
+{
+	etcd_watch_loop(arg, DEFAULT_BASE MEMBER_ZNODE,
+			etcd_member_watch_cb, true);
+	return NULL;
 }
 
 static void etcd_lease_refresh(void *arg)
@@ -2802,7 +2953,7 @@ static int etcd_join(const struct sd_node *myself,
 	int ret;
 	struct cluster_info *cinfo = opaque;
 	struct json_object *cinfo_obj;
-	static sd_thread_t watch_thr;
+	static sd_thread_t watch_thr, member_watch_thr;
 
 	this_node.node = *myself;
 	this_node.status = STATUS_JOIN;
@@ -2818,6 +2969,12 @@ static int etcd_join(const struct sd_node *myself,
 			       etcd_event_watcher, this_ctx);
 	if (ret) {
 		sd_err("failed to start etcd, error %d", ret);
+		ret = -1;
+	}
+	ret = sd_thread_create("etcd-member", &member_watch_thr,
+			       etcd_member_watcher, this_ctx);
+	if (ret) {
+		sd_err("failed to start etcd member watcher, error %d", ret);
 		ret = -1;
 	}
 
