@@ -3589,6 +3589,42 @@ static int check_vdi_family(const struct alter_acl_info *info)
  * which have been moved already are moved back, so that the family either
  * belongs to the new ACL as a whole or stays where it was.
  */
+/*
+ * Wait up to 'timeout' seconds for VDI 'vid' to be unlocked, e.g. for the
+ * NVMe targets to unregister the namespace it backs. Returns EXIT_SUCCESS
+ * once it is unlocked, EXIT_FAILURE if it stays locked.
+ */
+int wait_vdi_unlocked(uint32_t vid, unsigned int timeout)
+{
+	const unsigned int poll_ms = 100;
+	unsigned int waited_ms = 0;
+
+	for (;;) {
+		struct vdi_state *vs;
+		int count = 0;
+		bool locked = false;
+
+		vs = get_vdi_state(&count);
+		if (!vs) {
+			sd_err("Failed to get VDI state");
+			return EXIT_SYSFAIL;
+		}
+		for (int i = 0; i < count; i++) {
+			if (vs[i].vid == vid) {
+				locked = vs[i].lock_state != LOCK_STATE_UNLOCKED;
+				break;
+			}
+		}
+		free(vs);
+		if (!locked)
+			return EXIT_SUCCESS;
+		if (waited_ms >= timeout * 1000)
+			return EXIT_FAILURE;
+		usleep(poll_ms * 1000);
+		waited_ms += poll_ms;
+	}
+}
+
 int do_vdi_alter_acl(const char *vdiname, uint32_t old_acl, uint32_t new_acl)
 {
 	struct alter_acl_info info = { .name = vdiname, .acl = old_acl };

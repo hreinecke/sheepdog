@@ -1361,11 +1361,85 @@ static void disconnect_disallowed_ctrls(struct nofuse_subsystem *subsys,
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
 
+/*
+ * Make the registered namespaces of 'subsys' match the VDIs in the slots of
+ * its ACL: unregister the namespaces whose VDI was taken out of the ACL --
+ * 'dog acl remove vdi' waits for that, as it releases the lock nvmet holds
+ * on the VDI -- and register the VDIs of the ACL which are back in a slot
+ * but have no namespace, as when 'acl remove vdi' failed and restored the
+ * slot.  A VDI only gets registered if it belongs to the ACL, so a VDI
+ * which is in a slot before its ACL id is set ('acl add vdi') is left to
+ * the ACL change.
+ */
+static void sync_acl_namespaces(struct nofuse_subsystem *subsys,
+				uint32_t nr_slots)
+{
+	struct nofuse_namespace *ns;
+	uint32_t *slots = NULL, *gone = NULL;
+	int nr_gone = 0, ret;
+
+	nr_slots = MIN(nr_slots, SD_INODE_DATA_INDEX);
+	if (nr_slots) {
+		slots = xmalloc(nr_slots * sizeof(*slots));
+		ret = sd_read_object(vid_to_vdi_oid(subsys->id),
+				     (char *)slots, nr_slots * sizeof(*slots),
+				     data_vid_offset(0));
+		if (ret != SD_RES_SUCCESS) {
+			sd_err("failed to read VDIs of ACL %"PRIx32": %s",
+			       subsys->id, sd_strerror(ret));
+			free(slots);
+			return;
+		}
+	}
+
+	sd_mutex_lock(&this_ctx->ns_lock);
+	rb_for_each_entry(ns, &this_ctx->ns_root, rb) {
+		if (ns->subsys_id != subsys->id)
+			continue;
+		if (ns->nsid <= nr_slots && slots[ns->nsid - 1] == ns->vid) {
+			/* still in its slot, nothing to register */
+			slots[ns->nsid - 1] = 0;
+			continue;
+		}
+		gone = xrealloc(gone, sizeof(*gone) * (nr_gone + 1));
+		gone[nr_gone++] = ns->vid;
+	}
+	sd_mutex_unlock(&this_ctx->ns_lock);
+
+	for (int i = 0; i < nr_gone; i++) {
+		sd_info("VDI %"PRIx32" was taken out of ACL %"PRIx32
+			", unregistering its namespace", gone[i], subsys->id);
+		unregister_namespace(subsys->id, gone[i]);
+	}
+	free(gone);
+
+	for (uint32_t i = 0; i < nr_slots; i++) {
+		struct sd_inode *inode;
+
+		if (!slots[i])
+			continue;
+		inode = xmalloc(sizeof(*inode));
+		ret = sd_read_object(vid_to_vdi_oid(slots[i]), (char *)inode,
+				     SD_INODE_SIZE, 0);
+		if (ret != SD_RES_SUCCESS || !inode->header.name[0] ||
+		    vdi_is_acl(&inode->header) ||
+		    inode->header.acl_id != subsys->id) {
+			free(inode);
+			continue;
+		}
+		/* takes over inode */
+		if (register_namespace(subsys, slots[i], inode) == -EAGAIN)
+			this_ctx->rescan_subsystems = true;
+	}
+	free(slots);
+}
+
 static void process_member_event(struct nofuse_event *ev)
 {
 	struct nofuse_subsystem *subsys =
 		lookup_subsystem_by_id(ev->new_acl);
 	struct sd_inode_header *inode, *old = NULL;
+	uint32_t max_data_id_nr = 0;
 	int ret;
 
 	if (!subsys)
@@ -1377,14 +1451,17 @@ static void process_member_event(struct nofuse_event *ev)
 	if (ret != SD_RES_SUCCESS) {
 		sd_warn("Failed to read ACL %"PRIx32" metadata", subsys->id);
 	} else {
+		max_data_id_nr = inode->max_data_id_nr;
 		old = subsys->inode;
 		subsys->inode = inode;
 		inode = NULL;
 	}
 	sd_mutex_unlock(&subsys->inode_lock);
 	free(inode);
-	if (ret == SD_RES_SUCCESS)
+	if (ret == SD_RES_SUCCESS) {
 		disconnect_disallowed_ctrls(subsys, old);
+		sync_acl_namespaces(subsys, max_data_id_nr);
+	}
 	free(old);
 	put_subsystem(subsys);
 }

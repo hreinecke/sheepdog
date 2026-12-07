@@ -1124,8 +1124,12 @@ int peer_write_obj(struct request *req)
 
 	ret = sd_store->write(oid, &iocb);
 #ifdef HAVE_NVMET
+	/*
+	 * Tell nvmet about changes of the members, the deny flag or the
+	 * VDIs of an ACL; nvmet ignores the inodes of other VDIs.
+	 */
 	if (ret == SD_RES_SUCCESS &&
-	    is_metadata_vid_update(hdr))
+	    (is_metadata_vid_update(hdr) || is_inode_table_rewrite(hdr)))
 		nvmet_notify_member_change(oid_to_vid(oid));
 #endif
 	return ret;

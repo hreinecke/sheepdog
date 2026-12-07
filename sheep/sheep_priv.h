@@ -692,6 +692,19 @@ static inline bool is_metadata_vid_update(const struct sd_req *hdr)
 		metadata_vid_offset(SD_INODE_META_INDEX * 4);
 }
 
+/*
+ * A write to an inode which reaches from the header into data_vdi_id[],
+ * like the rewrite of the full inode of an ACL when 'dog acl remove vdi'
+ * takes a VDI out of it. The index updates for new data objects of a VDI
+ * start within data_vdi_id[], so they don't match.
+ */
+static inline bool is_inode_table_rewrite(const struct sd_req *hdr)
+{
+	return is_vdi_obj(hdr->obj.oid) &&
+		hdr->obj.offset < data_vid_offset(0) &&
+		hdr->obj.offset + hdr->data_length > data_vid_offset(0);
+}
+
 /* store layout migration */
 int sd_migrate_store(int from, int to);
 

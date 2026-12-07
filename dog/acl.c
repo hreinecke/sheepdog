@@ -954,12 +954,33 @@ static int acl_add(int argc, char **argv)
 	return do_generic_subcommand(acl_add_cmd, argc, argv);
 }
 
+/*
+ * How long 'acl remove vdi' waits for the NVMe targets to unregister the
+ * namespace of the VDI, in seconds
+ */
+#define ACL_UNREGISTER_TIMEOUT 30
+
+/* Write the full inode of ACL 'acl_vid' */
+static int write_acl_inode(uint32_t acl_vid, struct sd_inode *inode)
+{
+	int ret;
+
+	ret = dog_write_object(vid_to_vdi_oid(acl_vid), 0,
+			       inode, sizeof(*inode), 0,
+			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT,
+			       SD_MAX_COPIES, 0, false);
+	if (ret != SD_RES_SUCCESS)
+		sd_err("failed to update ACL inode %"PRIx64": %s",
+		       vid_to_vdi_oid(acl_vid), sd_strerror(ret));
+	return ret;
+}
+
 static int acl_remove_vdi(int argc, char **argv)
 {
 	const char *aclname = argv[optind++];
 	const char *vdiname = NULL;
 	uint32_t acl_vid, vid;
-	uint32_t old_idx = UINT32_MAX, limit, i;
+	uint32_t old_idx = UINT32_MAX, old_limit, limit, i;
 	struct sd_inode *inode = NULL;
 	int ret;
 
@@ -1001,52 +1022,59 @@ static int acl_remove_vdi(int argc, char **argv)
 		ret = EXIT_FAILURE;
 		goto out;
 	}
-	if (acl_cmd_data.force)
-		goto update_inode;
+	old_limit = inode->header.max_data_id_nr;
 
 	/*
-	 * Check (and clear) the VDI's own ACL id first: a locked VDI must not
-	 * change its ACL, and this is the only step that can fail on that
-	 * account.  Nothing in the ACL's own data_vdi_id[] is touched before
-	 * this succeeds, so a locked VDI leaves the ACL exactly as it was
-	 * instead of losing the member despite the reported failure.
+	 * Take the VDI out of the ACL's VDI table first, then clear its ACL
+	 * id: the reverse of 'acl add vdi'.  The NVMe target of every node
+	 * serves the VDIs in this table as namespaces, holding a shared lock
+	 * on each, and a locked VDI must not change its ACL.  Removing the
+	 * VDI from the table makes the targets unregister the namespace,
+	 * which drops their locks, so wait for that before changing the ACL
+	 * id.  If the VDI stays locked, e.g. by 'vdi lock', put it back into
+	 * the table, which makes the targets register it again.
 	 */
+	inode->data_vdi_id[old_idx] = 0;
+	limit = old_limit;
+	if (old_idx == limit - 1) {
+		while (limit > 0 && inode->data_vdi_id[limit - 1] == 0)
+			limit--;
+	}
+	inode->header.max_data_id_nr = limit;
+	inode->header.vdi_epoch++;
+	ret = write_acl_inode(acl_vid, inode);
+	if (ret != SD_RES_SUCCESS) {
+		ret = EXIT_FAILURE;
+		goto out;
+	}
+	if (acl_cmd_data.force)
+		goto done;
+
+	ret = wait_vdi_unlocked(vid, ACL_UNREGISTER_TIMEOUT);
+	if (ret != EXIT_SUCCESS) {
+		sd_err("VDI %s is still locked, cannot remove it from ACL "
+		       "%"PRIx32, vdiname, acl_vid);
+		goto restore;
+	}
 	ret = do_vdi_alter_acl(vdiname, acl_vid, 0);
 	if (ret != EXIT_SUCCESS) {
 		sd_err("failed to remove ACL id %"PRIx32" from VDI %s",
 		       acl_vid, vdiname);
-		ret = EXIT_FAILURE;
-		goto out;
+		goto restore;
 	}
-update_inode:
-	/* Only now update the ACL's own VDI mapping table and commit it */
-	inode->data_vdi_id[old_idx] = 0;
-	limit = inode->header.max_data_id_nr;
-	inode->header.vdi_epoch++;
-
-	if (old_idx == limit - 1) {
-		while (limit > 0 && inode->data_vdi_id[limit - 1] == 0)
-			limit--;
-
-		inode->header.max_data_id_nr = limit;
-	}
-	ret = dog_write_object(vid_to_vdi_oid(acl_vid), 0,
-			       inode, sizeof(*inode), 0,
-			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT,
-			       SD_MAX_COPIES, 0, false);
-	if (ret != SD_RES_SUCCESS) {
-		sd_err("failed to update ACL inode %"PRIx64" header: %s",
-		       vid_to_vdi_oid(acl_vid), sd_strerror(ret));
-		/* Revert VDI ACL changes */
-		if (!acl_cmd_data.force &&
-		    do_vdi_alter_acl(vdiname, 0, acl_vid) != EXIT_SUCCESS)
-			sd_err("VDI %"PRIx32" is left outside of ACL %"PRIx32,
-			       vid, acl_vid);
-		ret = EXIT_FAILURE;
-		goto out;
-	}
+done:
+	ret = EXIT_SUCCESS;
 	if (verbose)
 		print_acl_vdi_list(inode, acl_vid);
+	goto out;
+restore:
+	inode->data_vdi_id[old_idx] = vid;
+	inode->header.max_data_id_nr = old_limit;
+	inode->header.vdi_epoch++;
+	if (write_acl_inode(acl_vid, inode) != SD_RES_SUCCESS)
+		sd_err("VDI %"PRIx32" is left out of the VDIs of ACL %"PRIx32,
+		       vid, acl_vid);
+	ret = EXIT_FAILURE;
 out:
 	free(inode);
 	return ret;
