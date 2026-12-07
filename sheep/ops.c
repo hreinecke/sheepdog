@@ -1785,6 +1785,15 @@ static int cluster_inode_coherence(const struct sd_req *req,
 		 req->inode_coherence.validate ? "validate" : "invalidate",
 		 req->inode_coherence.vid, node_to_str(sender));
 
+	if (sys->node_status == SD_NODE_STATUS_COLLECTING_CINFO) {
+		/* see play_logged_vdi_ops() */
+		sd_debug("logging inode coherence update for later replay");
+		log_vdi_op_coherence(req->inode_coherence.vid,
+				     !!req->inode_coherence.validate,
+				     &sender->nid);
+		return SD_RES_SUCCESS;
+	}
+
 	return inode_coherence_update(req->inode_coherence.vid,
 			       !!req->inode_coherence.validate, &sender->nid);
 }

@@ -1137,6 +1137,14 @@ out:
 	return ret;
 }
 
+/*
+ * Apply the lock state of a VDI from a checkpoint (see
+ * create_vdi_state_checkpoint()) while joining the cluster: that is the
+ * lock state every other node has, so take it over as is, whatever kind
+ * of lock it is. Except for the ACL: that comes from the inode, which is
+ * authoritative (see vdi_alter_acl()) -- just take over the marker
+ * vdi_lock() records for a plain shared lock on a VDI without an ACL.
+ */
 void apply_vdi_lock_state(struct vdi_state *vs)
 {
 	struct vdi_state_entry *entry;
@@ -1148,11 +1156,12 @@ void apply_vdi_lock_state(struct vdi_state *vs)
 		sd_err("no vdi state entry of %"PRIx32" found", vs->vid);
 		goto out;
 	}
-	if (entry->acl != LOCK_TYPE_NORMAL) {
-		sd_err("VDI %"PRIx32" locked by ACL %"PRIx32", cannot update",
-		       vs->vid, entry->acl);
-		goto out;
-	}
+	if (vs->acl == LOCK_TYPE_SHARED && !entry->acl)
+		entry->acl = LOCK_TYPE_SHARED;
+	else if (vs->acl != entry->acl && vs->acl != LOCK_TYPE_SHARED)
+		sd_warn("VDI %"PRIx32" has ACL %"PRIx32", checkpoint has %"
+			PRIx32, vs->vid, entry->acl, vs->acl);
+
 	entry->lock_state = vs->lock_state;
 	memcpy(&entry->owner, &vs->lock_owner, sizeof(vs->lock_owner));
 
@@ -1168,104 +1177,98 @@ out:
 	sd_rw_unlock(&vdi_state_lock);
 }
 
-static void apply_vdi_lock_state_shared(struct vdi_lock_state *vs, bool lock)
-{
-	struct vdi_state_entry *entry;
-	int ret;
-
-	sd_write_lock(&vdi_state_lock);
-	entry = vdi_state_search(&vdi_state_root, vs->vid);
-	if (!entry) {
-		sd_err("no vdi state entry of %"PRIx32" found", vs->vid);
-		goto out;
-	}
-
-	if (entry->acl == LOCK_TYPE_NORMAL) {
-		sd_err("VDI %"PRIx32" has an exclusive lock, cannot update",
-		       vs->vid);
-		goto out;
-	} else if (entry->acl == vs->acl) {
-		sd_err("VDI %"PRIx32" locked by ACL %"PRIx32", cannot update",
-		       vs->vid, entry->acl);
-		goto out;
-	}
-
-	if (lock)
-		ret = add_participant(entry, vs);
-	else {
-		ret = del_participant(entry, vs);
-		if (ret != SD_RES_SUCCESS) {
-			sd_err("VDI %"PRIx32" failed to unlock, error %s",
-			       vs->vid, sd_strerror(ret));
-		}
-	}
-
-out:
-	sd_rw_unlock(&vdi_state_lock);
-}
+/*
+ * Operations on the VDI lock state which arrive while this node is joining
+ * the cluster and collecting the checkpointed state from the other nodes:
+ * they aren't part of the checkpoint, so they are logged, and replayed in
+ * order once the checkpoint has been applied (play_logged_vdi_ops()).
+ */
+enum vdi_op_type {
+	VDI_OP_LOCK,
+	VDI_OP_UNLOCK,
+	VDI_OP_COHERENCE,
+};
 
 static LIST_HEAD(logged_vdi_ops);
 
 struct vdi_op_log {
-	struct vdi_lock_state state;
-	bool lock;
+	enum vdi_op_type type;
+	struct vdi_lock_state state;	/* VDI_OP_LOCK, VDI_OP_UNLOCK */
+	bool validate;			/* VDI_OP_COHERENCE */
 
 	struct list_node list;
 };
 
-void log_vdi_op_lock(uint32_t vid, const struct node_id *sender,
-		     char *owner, uint32_t acl)
+static void log_vdi_op(enum vdi_op_type type, uint32_t vid,
+		       const struct node_id *sender, const char *owner,
+		       uint32_t acl, bool validate)
 {
 	struct vdi_op_log *op;
 
 	op = xzalloc(sizeof(*op));
-	op->lock = true;
+	op->type = type;
 	op->state.acl = acl;
 	op->state.vid = vid;
 	memcpy(&op->state.sender, sender, sizeof(*sender));
 	if (owner)
-		strcpy(op->state.owner, owner);
+		pstrcpy(op->state.owner, sizeof(op->state.owner), owner);
+	op->validate = validate;
 	INIT_LIST_NODE(&op->list);
 	list_add_tail(&op->list, &logged_vdi_ops);
+}
+
+void log_vdi_op_lock(uint32_t vid, const struct node_id *sender,
+		     char *owner, uint32_t acl)
+{
+	log_vdi_op(VDI_OP_LOCK, vid, sender, owner, acl, false);
 }
 
 void log_vdi_op_unlock(uint32_t vid, const struct node_id *sender,
 		       char *owner, uint32_t acl)
 {
-	struct vdi_op_log *op;
-
-	op = xzalloc(sizeof(*op));
-	op->lock = false;
-	op->state.acl = acl;
-	op->state.vid = vid;
-	memcpy(&op->state.sender, sender, sizeof(*sender));
-	if (owner)
-		strcpy(op->state.owner, owner);
-	INIT_LIST_NODE(&op->list);
-	list_add_tail(&op->list, &logged_vdi_ops);
+	log_vdi_op(VDI_OP_UNLOCK, vid, sender, owner, acl, false);
 }
 
+void log_vdi_op_coherence(uint32_t vid, bool validate,
+			  const struct node_id *sender)
+{
+	log_vdi_op(VDI_OP_COHERENCE, vid, sender, NULL, 0, validate);
+}
+
+/*
+ * Replay the logged operations exactly the way they would have been
+ * executed right away (see cluster_*_vdi_main() and
+ * cluster_inode_coherence()), which also applies the same rules about
+ * which kind of lock is allowed on which VDI.
+ */
 void play_logged_vdi_ops(void)
 {
-	struct vdi_op_log *op;
+	struct vdi_op_log *op, *tmp;
+	int ret = SD_RES_SUCCESS;
 
-	list_for_each_entry(op, &logged_vdi_ops, list) {
-		struct vdi_state entry;
-
-		memset(&entry, 0, sizeof(entry));
-		entry.vid = op->state.vid;
-
-		if (op->state.acl == LOCK_TYPE_NORMAL) {
-			memcpy(&entry.lock_owner, &op->state.owner,
-			       sizeof(op->state.owner));
-			if (op->lock)
-				entry.lock_state = LOCK_STATE_LOCKED;
-			else
-				entry.lock_state = LOCK_STATE_UNLOCKED;
-
-			apply_vdi_lock_state(&entry);
-		} else
-			apply_vdi_lock_state_shared(&op->state, op->lock);
+	list_for_each_entry_safe(op, tmp, &logged_vdi_ops, list) {
+		switch (op->type) {
+		case VDI_OP_LOCK:
+			ret = vdi_lock(&op->state);
+			break;
+		case VDI_OP_UNLOCK:
+			ret = vdi_unlock(&op->state);
+			break;
+		case VDI_OP_COHERENCE:
+			ret = inode_coherence_update(op->state.vid,
+						     op->validate,
+						     &op->state.sender);
+			break;
+		}
+		if (ret != SD_RES_SUCCESS)
+			sd_err("replaying %s of VDI %"PRIx32" from %s failed: %s",
+			       op->type == VDI_OP_LOCK ? "lock" :
+			       op->type == VDI_OP_UNLOCK ? "unlock" :
+			       "inode coherence update", op->state.vid,
+			       node_id_to_str(&op->state.sender, false),
+			       sd_strerror(ret));
+		list_del(&op->list);
+		free(op);
 	}
 }
 

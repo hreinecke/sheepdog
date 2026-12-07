@@ -481,6 +481,8 @@ void log_vdi_op_lock(uint32_t vid, const struct node_id *sender,
 		     char *owner, uint32_t acl);
 void log_vdi_op_unlock(uint32_t vid, const struct node_id *sender,
 		       char *owner, uint32_t acl);
+void log_vdi_op_coherence(uint32_t vid, bool validate,
+			  const struct node_id *sender);
 void play_logged_vdi_ops(void);
 bool is_refresh_required(uint32_t vid);
 void validate_myself(uint32_t vid);
