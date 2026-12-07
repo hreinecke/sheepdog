@@ -1432,7 +1432,18 @@ main_fn int inode_coherence_update(uint32_t vid, bool validate,
 		goto out;
 	}
 
-	sd_assert(entry->lock_state == LOCK_STATE_SHARED);
+	/*
+	 * Only sent for VDIs under a shared lock, but a cluster message must
+	 * not be able to take the node down: should the lock state ever
+	 * disagree between nodes, complain instead.
+	 */
+	if (entry->lock_state != LOCK_STATE_SHARED) {
+		sd_err("VID: %"PRIx32" isn't locked shared (state %d), "
+		       "ignoring inode coherence update from %s", vid,
+		       entry->lock_state, node_id_to_str(sender, false));
+		ret = SD_RES_VDI_NOT_LOCKED;
+		goto out;
+	}
 
 	if (validate) {
 		for (int i = 0; i < entry->nr_participants; i++) {
