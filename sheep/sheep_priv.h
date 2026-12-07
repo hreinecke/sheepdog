@@ -174,6 +174,12 @@ struct request {
 #endif
 };
 
+/*
+ * Well below vm.max_map_count, 65530 by default: every cached object is a
+ * mapping, besides an fd.
+ */
+#define DEFAULT_MAX_STORE_CACHE 8192
+
 struct sd_cache_stat {
 	unsigned int nr_open;
 	unsigned int nr_close;
@@ -248,6 +254,8 @@ struct system_info {
 	bool upgrade;
 	struct sd_stat stat;
 	struct sd_cache_stat cache_stat;
+	/* Objects the store keeps open and mapped at most, 0 for no limit */
+	unsigned int max_store_cache;
 };
 
 struct disk {

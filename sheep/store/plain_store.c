@@ -26,6 +26,8 @@ struct store_cache_entry {
 	 */
 	uint8_t ec_index;
 	struct rb_node node;
+	/* In store_cache_lru while in the tree, guarded by store_cache_lock */
+	struct list_node lru;
 	size_t size;
 	void *map;
 	char *path;
@@ -58,6 +60,12 @@ struct store_cache_entry {
 };
 
 static struct rb_root store_cache_root = RB_ROOT;
+/*
+ * The entries in the tree, least recently used first. Without a limit the
+ * cache would keep every object ever read or written open and mapped, see
+ * store_cache_shrink().
+ */
+static LIST_HEAD(store_cache_lru);
 static struct sd_mutex store_cache_lock = SD_MUTEX_INITIALIZER;
 
 static int store_cache_cmp(const struct store_cache_entry *a,
@@ -68,6 +76,15 @@ static int store_cache_cmp(const struct store_cache_entry *a,
 	if (cmp)
 		return cmp;
 	return intcmp(a->ec_index, b->ec_index);
+}
+
+/* Take entry out of the cache, with store_cache_lock held */
+static void store_cache_unlink(struct store_cache_entry *entry)
+{
+	rb_erase(&entry->node, &store_cache_root);
+	RB_CLEAR_NODE(&entry->node);
+	list_del(&entry->lru);
+	sys->cache_stat.nr_cache_entries--;
 }
 
 static void store_cache_cleanup(struct store_cache_entry *entry)
@@ -111,15 +128,51 @@ static struct store_cache_entry *store_cache_lookup_by_oid(uint64_t oid,
 	if (entry) {
 		sys->cache_stat.nr_cache_hits++;
 		refcount_inc(&entry->refcnt);
+		list_move_tail(&entry->lru, &store_cache_lru);
 	}
 	sd_mutex_unlock(&store_cache_lock);
 	return entry;
+}
+
+/*
+ * Evict the least recently used entries beyond sys->max_store_cache onto
+ * 'evicted', with store_cache_lock held; release them with
+ * store_cache_release() once it's dropped. Entries in use are skipped:
+ * references are only taken under store_cache_lock, so an entry only the
+ * cache holds can't be picked up meanwhile.
+ */
+static void store_cache_shrink(struct list_head *evicted)
+{
+	struct store_cache_entry *entry, *n;
+
+	if (!sys->max_store_cache)
+		return;
+	list_for_each_entry_safe(entry, n, &store_cache_lru, lru) {
+		if (sys->cache_stat.nr_cache_entries <= sys->max_store_cache)
+			break;
+		if (refcount_read(&entry->refcnt) != 1)
+			continue;
+		store_cache_unlink(entry);
+		list_add_tail(&entry->lru, evicted);
+	}
+}
+
+/* Drop the cache's reference to the entries store_cache_shrink() evicted */
+static void store_cache_release(struct list_head *evicted)
+{
+	struct store_cache_entry *entry, *n;
+
+	list_for_each_entry_safe(entry, n, evicted, lru) {
+		list_del(&entry->lru);
+		store_cache_put(entry);
+	}
 }
 
 static struct store_cache_entry *store_cache_lookup(uint64_t oid,
 						    uint8_t ec_index)
 {
 	struct store_cache_entry *entry, *new = xzalloc(sizeof(*new));
+	LIST_HEAD(evicted);
 
 	if (!new)
 		return NULL;
@@ -134,13 +187,17 @@ static struct store_cache_entry *store_cache_lookup(uint64_t oid,
 	entry = rb_insert(&store_cache_root, new, node, store_cache_cmp);
 	if (entry) {
 		sys->cache_stat.nr_cache_hits++;
+		list_move_tail(&entry->lru, &store_cache_lru);
 		free(new);
 	} else {
 		sys->cache_stat.nr_cache_entries++;
+		list_add_tail(&new->lru, &store_cache_lru);
 		entry = new;
 	}
 	refcount_inc(&entry->refcnt); /* reference for this caller */
+	store_cache_shrink(&evicted);
 	sd_mutex_unlock(&store_cache_lock);
+	store_cache_release(&evicted);
 	return entry;
 }
 
@@ -166,11 +223,8 @@ static void store_cache_remove(struct store_cache_entry *entry)
 
 	sd_mutex_lock(&store_cache_lock);
 	found = rb_search(&store_cache_root, &key, node, store_cache_cmp);
-	if (found == entry) {
-		rb_erase(&entry->node, &store_cache_root);
-		RB_CLEAR_NODE(&entry->node);
-		sys->cache_stat.nr_cache_entries--;
-	}
+	if (found == entry)
+		store_cache_unlink(entry);
 	sd_mutex_unlock(&store_cache_lock);
 
 	/*
@@ -200,11 +254,8 @@ static struct store_cache_entry *store_cache_remove_by_oid(uint64_t oid,
 
 	sd_mutex_lock(&store_cache_lock);
 	entry = rb_search(&store_cache_root, &key, node, store_cache_cmp);
-	if (entry) {
-		rb_erase(&entry->node, &store_cache_root);
-		RB_CLEAR_NODE(&entry->node);
-		sys->cache_stat.nr_cache_entries--;
-	}
+	if (entry)
+		store_cache_unlink(entry);
 	sd_mutex_unlock(&store_cache_lock);
 	return entry;
 }
@@ -537,24 +588,21 @@ static int purge_stale_dir(const char *path)
 
 int default_cleanup(void)
 {
-	struct store_cache_entry *entry;
+	struct store_cache_entry *entry, *n;
+	LIST_HEAD(evicted);
 	int ret;
 
+	/*
+	 * Empty the cache; dropping its references leaves cleanup/free to
+	 * whichever concurrent holder releases the last one.
+	 */
 	sd_mutex_lock(&store_cache_lock);
-	rb_for_each_entry(entry, &store_cache_root, node) {
-		rb_erase(&entry->node, &store_cache_root);
-		RB_CLEAR_NODE(&entry->node);
-		sys->cache_stat.nr_cache_entries--;
-		/* Drop the cache's own reference; leave cleanup/free to
-		 * whichever concurrent holder releases the last one. */
-		if (refcount_dec(&entry->refcnt) == 0) {
-			sd_mutex_unlock(&store_cache_lock);
-			store_cache_cleanup(entry);
-			free(entry);
-			sd_mutex_lock(&store_cache_lock);
-		}
+	list_for_each_entry_safe(entry, n, &store_cache_lru, lru) {
+		store_cache_unlink(entry);
+		list_add_tail(&entry->lru, &evicted);
 	}
 	sd_mutex_unlock(&store_cache_lock);
+	store_cache_release(&evicted);
 
 	ret = for_each_obj_path(purge_stale_dir);
 	if (ret != SD_RES_SUCCESS)

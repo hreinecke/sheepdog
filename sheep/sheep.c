@@ -143,12 +143,18 @@ static const char vnodes_help[] =
 "Example:\n\t$ sheep -V 128\n"
 "\tset number of vnodes\n";
 
+#define __stringify_1(x) #x
+#define __stringify(x) __stringify_1(x)
+
 static struct sd_option sheep_options[] = {
 	{'b', "bindaddr", true, "specify IP address of interface to listen on",
 	 bind_help},
 	{'c', "cluster", true,
 	 "specify the cluster driver (default: "DEFAULT_CLUSTER_DRIVER")",
 	 cluster_help},
+	{'C', "store-cache", true, "specify the maximum number of objects the "
+	 "store keeps open, 0 for no limit (default: "
+	 __stringify(DEFAULT_MAX_STORE_CACHE) ")"},
 	{'D', "directio", false, "use direct IO for backend store"},
 	{'f', "foreground", false, "make the program run in foreground"},
 	{'g', "gateway", false, "make the program run as a gateway mode"},
@@ -954,6 +960,7 @@ int main(int argc, char **argv, char **envp)
 
 	sys->cinfo.flags |= SD_CLUSTER_FLAG_AUTO_VNODES;
 	sys->node_status = SD_NODE_STATUS_INITIALIZATION;
+	sys->max_store_cache = DEFAULT_MAX_STORE_CACHE;
 
 	sys->rthrottling.max_exec_count = 0;
 	sys->rthrottling.queue_work_interval = 0;
@@ -1129,6 +1136,15 @@ int main(int argc, char **argv, char **envp)
 				exit(1);
 			}
 			nr_vnodes = 0;
+			break;
+		case 'C':
+			sys->max_store_cache = str_to_u32(optarg);
+			if (errno != 0) {
+				sd_err("Invalid store cache size '%s': must be "
+				       "an integer between 0 and %u", optarg,
+				       UINT32_MAX);
+				exit(1);
+			}
 			break;
 		case 'z':
 			zone = str_to_u32(optarg);
