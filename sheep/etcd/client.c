@@ -624,6 +624,89 @@ int etcd_kv_txn_update(struct etcd_ctx *ctx, const char *key,
 	return ret;
 }
 
+/*
+ * Put 'value' at 'key', but only if 'cmp_key' doesn't exist, atomically.
+ * Returns 0 if the value has been put, -EEXIST if 'cmp_key' exists, or a
+ * negative error.
+ */
+int etcd_kv_txn_put_if_absent(struct etcd_ctx *ctx, const char *cmp_key,
+			      const char *key, const char *value, size_t len)
+{
+	struct etcd_conn_ctx *conn;
+	struct etcd_kv_event ev;
+	struct json_object *post_obj, *comp_obj, *comp_op_obj;
+	struct json_object *succ_obj, *succ_op_obj, *put_obj;
+	struct json_object *fail_obj, *fail_op_obj, *range_obj;
+	char *encoded_cmp, *encoded_key, *encoded_value;
+	int ret;
+
+	memset(&ev, 0, sizeof(ev));
+
+	conn = etcd_conn_create(ctx);
+	if (!conn)
+		return -ENOMEM;
+
+	encoded_cmp = __b64enc(cmp_key, strlen(cmp_key));
+	encoded_key = __b64enc(key, strlen(key));
+	encoded_value = __b64enc(value, len);
+
+	post_obj = json_object_new_object();
+
+	/* A key which doesn't exist has create revision 0 */
+	comp_obj = json_object_new_array();
+	comp_op_obj = json_object_new_object();
+	json_object_object_add(comp_op_obj, "result",
+			       json_object_new_string("EQUAL"));
+	json_object_object_add(comp_op_obj, "target",
+			       json_object_new_string("CREATE"));
+	json_object_object_add(comp_op_obj, "key",
+			       json_object_new_string(encoded_cmp));
+	json_object_object_add(comp_op_obj, "create_revision",
+			       json_object_new_int64(0));
+	json_object_array_add(comp_obj, comp_op_obj);
+	json_object_object_add(post_obj, "compare", comp_obj);
+
+	succ_obj = json_object_new_array();
+	succ_op_obj = json_object_new_object();
+	put_obj = json_object_new_object();
+	json_object_object_add(put_obj, "key",
+			       json_object_new_string(encoded_key));
+	json_object_object_add(put_obj, "value",
+			       json_object_new_string(encoded_value));
+	json_object_object_add(succ_op_obj, "request_put", put_obj);
+	json_object_array_add(succ_obj, succ_op_obj);
+	json_object_object_add(post_obj, "success", succ_obj);
+
+	/*
+	 * Some operation for failure too, or the response has no
+	 * 'responses' for etcd_parse_txn_response() to parse
+	 */
+	fail_obj = json_object_new_array();
+	fail_op_obj = json_object_new_object();
+	range_obj = json_object_new_object();
+	json_object_object_add(range_obj, "key",
+			       json_object_new_string(encoded_cmp));
+	json_object_object_add(fail_op_obj, "request_range", range_obj);
+	json_object_array_add(fail_obj, fail_op_obj);
+	json_object_object_add(post_obj, "failure", fail_obj);
+
+	ret = etcd_kv_exec(conn, "/v3/kv/txn", post_obj,
+			   etcd_parse_txn_response, &ev, false);
+	if (!ret && ev.error == -EPERM)
+		ret = -EEXIST;
+	else if (!ret && ev.error < 0)
+		ret = ev.error;
+	if (ev.num_kvs)
+		etcd_kv_free(ev.kvs, ev.num_kvs);
+
+	free(encoded_cmp);
+	free(encoded_key);
+	free(encoded_value);
+	json_object_put(post_obj);
+	etcd_conn_delete(conn);
+	return ret;
+}
+
 static void parse_watch_response(struct json_object *resp, void *arg)
 {
 	struct etcd_kv_event *ev = arg;
@@ -749,6 +832,14 @@ int etcd_kv_watch(struct etcd_conn_ctx *conn, const char *key,
 			       json_object_new_string(encoded_end));
 	json_object_object_add(req_obj, "progress_notify",
 			       json_object_new_boolean(true));
+	if (ev->no_put) {
+		/* Filtered on the server: puts aren't even sent */
+		struct json_object *filters_obj = json_object_new_array();
+
+		json_object_array_add(filters_obj,
+				      json_object_new_string("NOPUT"));
+		json_object_object_add(req_obj, "filters", filters_obj);
+	}
 	if (ev->ev_revision > 0)
 		json_object_object_add(req_obj, "start_revision",
 				       json_object_new_int64(ev->ev_revision));

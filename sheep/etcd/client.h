@@ -83,6 +83,8 @@ struct etcd_kv_event {
 	int num_prev_kvs;
 	void (*watch_cb)(void *arg, struct etcd_kv *kv);
 	void *watch_arg;
+	/* only report deletions, see etcd_kv_watch() */
+	bool no_put;
 };
 
 struct etcd_ctx *etcd_init(const char *url, const char *node_name,
@@ -149,6 +151,8 @@ int etcd_kv_range(struct etcd_ctx *ctx, const char *key,
 int etcd_kv_delete_range(struct etcd_ctx *ctx, const char *key,
 			 const char *end_key);
 int etcd_kv_delete(struct etcd_ctx *ctx, const char *key);
+int etcd_kv_txn_put_if_absent(struct etcd_ctx *ctx, const char *cmp_key,
+			      const char *key, const char *value, size_t len);
 int etcd_kv_txn_update(struct etcd_ctx *ctx, const char *key,
 		       const char *old_value, const char *new_value,
 		       char *cur_value, size_t cur_value_len);
