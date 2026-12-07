@@ -122,8 +122,7 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 			ctrl_err(ep, "tag %d VDI oid %"PRIx64
 				 " off %lu size %lu write error %s",
 				 tag, oid, off, len, sd_strerror(ret));
-			return ret == SD_RES_INODE_INVALIDATED ?
-				NVME_SC_CMD_INTERRUPTED : NVME_SC_INTERNAL;
+			return sd_res_to_nvme_status(ret);
 		}
 		if (create) {
 			sd_mutex_lock(&ns->inode_lock);
@@ -156,9 +155,7 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 					 " idx %"PRIx64" failed to update inode: %s",
 					 tag, ns->vid, idx,
 					 sd_strerror(ret));
-				return ret == SD_RES_INODE_INVALIDATED ?
-					NVME_SC_CMD_INTERRUPTED :
-					NVME_SC_INTERNAL;
+				return sd_res_to_nvme_status(ret);
 			}
 		}
 
@@ -217,7 +214,7 @@ static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 					 " idx %u inode refresh failed: %s",
 					 qe->tag, qe->ns->vid, idx,
 					 sd_strerror(ret));
-				return NVME_SC_INTERNAL | NVME_SC_DNR;
+				return sd_res_to_nvme_status(ret);
 			}
 			sd_mutex_lock(&qe->ns->inode_lock);
 			data_vid = sd_inode_get_vid(qe->ns->inode, idx);
@@ -234,7 +231,7 @@ static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 			ctrl_err(ep, "tag %d VDI oid %"PRIx64
 				 " off %lu size %lu read error %s",
 				 qe->tag, oid, off, len, sd_strerror(ret));
-			return NVME_SC_INTERNAL | NVME_SC_DNR;
+			return sd_res_to_nvme_status(ret);
 		}
 		data += len;
 		pos += len;
@@ -300,7 +297,7 @@ static int ns_discard_objects(struct nofuse_queue *ep,
 		ctrl_err(ep, "dsm: failed to write inode for "
 			 "discarding idx %"PRIu32"-%"PRIu32": %s",
 			 idx, idx_end, sd_strerror(ret));
-		return NVME_SC_INTERNAL | NVME_SC_DNR;
+		return sd_res_to_nvme_status(ret);
 	}
 
 	sd_mutex_lock(&ns->inode_lock);

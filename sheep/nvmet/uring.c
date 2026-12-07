@@ -46,7 +46,7 @@ static void uring_io_finish(struct ep_qe *qe, uint64_t oid,
 		ctrl_err(qe->ep, "tag %d VDI oid %"PRIx64
 			 " off %lu size %lu I/O error %s",
 			 qe->tag, oid, off, len, sd_strerror(result));
-		qe->async_status = NVME_SC_INTERNAL | NVME_SC_DNR;
+		qe->async_status = sd_res_to_nvme_status(result);
 	}
 }
 
@@ -126,7 +126,7 @@ static void uring_refresh_done(struct nofuse_refresh_waiter *w, int result)
 	if (result != SD_RES_SUCCESS) {
 		ctrl_err(qe->ep, "tag %d VDI %"PRIx32" inode refresh failed: %s",
 			 qe->tag, qe->ns->vid, sd_strerror(result));
-		qe->async_status = NVME_SC_INTERNAL | NVME_SC_DNR;
+		qe->async_status = sd_res_to_nvme_status(result);
 		free(ctx);
 		if (refcount_dec(&qe->async_pending) == 0)
 			uring_complete(qe->ep, qe);
@@ -262,7 +262,7 @@ static void uring_inode_write_done(struct request *req)
 			 " idx %"PRIx64" failed to update inode: %s",
 			 qe->tag, qe->ns->vid, idx,
 			 sd_strerror(req->rp.result));
-		qe->async_status = NVME_SC_INTERNAL | NVME_SC_DNR;
+		qe->async_status = sd_res_to_nvme_status(req->rp.result);
 	}
  out:
 	if (refcount_dec(&qe->async_pending) == 0)

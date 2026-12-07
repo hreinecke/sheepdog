@@ -557,6 +557,26 @@ void qe_put_ns(struct ep_qe *qe);
 struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 					  uint32_t nsid);
 int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid);
+/*
+ * NVMe status for a failed sheepdog request: if this node is going
+ * away (being killed or shut down) return 'path error' as another
+ * path may well still work, 'command interrupted' if the inode
+ * metadata needs to be reloaded, or a non-retryable 'internal'
+ * error for everything else.
+ */
+static inline uint16_t sd_res_to_nvme_status(int res)
+{
+	switch (res) {
+	case SD_RES_INODE_INVALIDATED:
+		return NVME_SC_CMD_INTERRUPTED;
+	case SD_RES_KILLED:
+	case SD_RES_SHUTDOWN:
+		return NVME_SC_CTRL_PATH_ERROR;
+	default:
+		return NVME_SC_INTERNAL | NVME_SC_DNR;
+	}
+}
+
 struct nvme_dsm_range;
 int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 		      const struct nvme_dsm_range *range, int nr_ranges);
