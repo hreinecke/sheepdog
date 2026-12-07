@@ -400,8 +400,9 @@ static int handle_identify_ctrl_nvm(struct nofuse_queue *ep,
 	 * straddles two objects, and gets zeroed instead of removed. Allow
 	 * DSM_MAX_OBJECTS objects per range instead: a large discard then
 	 * only zeroes the partial objects at the ends of each piece. Not
-	 * unlimited, as the objects of a range are removed one by one
-	 * while the queue thread blocks on the discard.
+	 * unlimited, as the objects of a range are removed one by one,
+	 * with the synchronous backend (vdi.c) while the queue thread
+	 * blocks on the discard.
 	 *
 	 * This is a per-controller (not per-namespace) response, so it
 	 * assumes every namespace shares the same NVME_BLOCK_SIZE, which
@@ -1102,9 +1103,9 @@ out_fail:
 /*
  * Dataset Management (discard/TRIM): receives the host's range
  * descriptors and hands them to the namespace backend, which removes
- * whichever whole sheepdog data objects they fully cover. See the
- * comment on uring_submit_dsm() for why partial objects are left
- * alone and why removing is equivalent to zeroing for this backend.
+ * whichever whole sheepdog data objects they fully cover and zeroes the
+ * partial ones. See the comment on ns_discard_ranges() for why removing
+ * is equivalent to zeroing.
  */
 static int handle_dsm(struct nofuse_queue *ep, struct ep_qe *qe,
 		      struct nvme_command *cmd)

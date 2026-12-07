@@ -580,6 +580,8 @@ static inline uint16_t sd_res_to_nvme_status(int res)
 struct nvme_dsm_range;
 int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 		      const struct nvme_dsm_range *range, int nr_ranges);
+int ns_check_dsm_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
+			const struct nvme_dsm_range *range, int nr_ranges);
 int ana_log_entries(uint32_t subsys_id, unsigned int portid,
 		    uint8_t *log, int log_len);
 int identify_active_ns(struct nofuse_subsystem *subsys, uint32_t nsid,

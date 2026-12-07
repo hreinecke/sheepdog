@@ -362,8 +362,33 @@ static int ns_discard_extent(struct nofuse_queue *ep,
 }
 
 /*
+ * Check the 'nr_ranges' range descriptors of a Dataset Management command
+ * against the size of 'ns'. Returns an NVMe status.
+ */
+int ns_check_dsm_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
+			const struct nvme_dsm_range *range, int nr_ranges)
+{
+	uint64_t nsze = (uint64_t)ns->size / ns->blksize;
+	int i;
+
+	for (i = 0; i < nr_ranges; i++) {
+		uint64_t slba = le64toh(range[i].slba);
+		uint32_t nlb = le32toh(range[i].nlb);
+
+		if (slba > nsze || nlb > nsze - slba) {
+			ctrl_err(ep, "dsm: slba %"PRIu64" nlb %u out of range",
+				 slba, nlb);
+			return NVME_SC_LBA_RANGE | NVME_SC_DNR;
+		}
+	}
+	return NVME_SC_SUCCESS;
+}
+
+/*
  * Dataset Management (deallocate) for the 'nr_ranges' range descriptors
- * of a command, shared by both namespace backends. Returns an NVMe status.
+ * of a command, for the synchronous namespace backend (uring.c has an
+ * asynchronous implementation of the same, uring_submit_dsm()).
+ * Returns an NVMe status.
  *
  * Data objects which are covered completely get removed: a VDI reads
  * missing objects as zero, so that is equivalent to (and much cheaper
@@ -384,21 +409,13 @@ static int ns_discard_extent(struct nofuse_queue *ep,
 int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 		      const struct nvme_dsm_range *range, int nr_ranges)
 {
-	uint64_t nsze = (uint64_t)ns->size / ns->blksize;
 	uint64_t start = 0, end = 0;
 	int i, ret;
 
 	/* Validate everything first, so as not to act on half a command */
-	for (i = 0; i < nr_ranges; i++) {
-		uint64_t slba = le64toh(range[i].slba);
-		uint32_t nlb = le32toh(range[i].nlb);
-
-		if (slba > nsze || nlb > nsze - slba) {
-			ctrl_err(ep, "dsm: slba %"PRIu64" nlb %u out of range",
-				 slba, nlb);
-			return NVME_SC_LBA_RANGE | NVME_SC_DNR;
-		}
-	}
+	ret = ns_check_dsm_ranges(ep, ns, range, nr_ranges);
+	if (ret != NVME_SC_SUCCESS)
+		return ret;
 
 	for (i = 0; i < nr_ranges; i++) {
 		uint64_t s = le64toh(range[i].slba) * ns->blksize;

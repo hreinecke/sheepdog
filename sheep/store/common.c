@@ -664,9 +664,15 @@ int sd_write_object_tgt(uint64_t oid, uint64_t cow_oid,
 				 create, SD_FLAG_CMD_TGT);
 }
 
+/*
+ * 'flags' are the request flags besides SD_FLAG_CMD_WRITE: e.g.
+ * SD_FLAG_CMD_TGT to have the request fail with SD_RES_INODE_INVALIDATED
+ * if our cached inode needs a refresh first, SD_FLAG_CMD_FUA, or
+ * SD_FLAG_CMD_SYNC_RECLAIM (see sd_write_object_sync_reclaim()).
+ */
 void sd_write_object_async(uint64_t oid, uint64_t cow_oid,
 			   char *data, unsigned int datalen,
-			   uint64_t offset, bool create, bool fua,
+			   uint64_t offset, bool create, uint16_t flags,
 			   local_req_cb_t done, void *arg)
 {
 	struct sd_req hdr;
@@ -675,9 +681,7 @@ void sd_write_object_async(uint64_t oid, uint64_t cow_oid,
 		sd_init_req(&hdr, SD_OP_CREATE_AND_WRITE_OBJ);
 	else
 		sd_init_req(&hdr, SD_OP_WRITE_OBJ);
-	hdr.flags = SD_FLAG_CMD_WRITE | SD_FLAG_CMD_TGT;
-	if (fua)
-		hdr.flags |= SD_FLAG_CMD_FUA;
+	hdr.flags = SD_FLAG_CMD_WRITE | flags;
 	hdr.data_length = datalen;
 	hdr.obj.oid = oid;
 	hdr.obj.cow_oid = cow_oid;

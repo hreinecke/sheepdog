@@ -25,6 +25,17 @@
 #include "nvme.h"
 #include "ops.h"
 
+/*
+ * sd_write_object_async() flags for the writes of a namespace write
+ * command: SD_FLAG_CMD_TGT, so that a write with our cached inode
+ * invalidated fails with SD_RES_INODE_INVALIDATED (see
+ * uring_refresh_and_retry()), and FUA if the host asked for it.
+ */
+static uint16_t uring_write_flags(struct ep_qe *qe)
+{
+	return SD_FLAG_CMD_TGT | (qe->fua ? SD_FLAG_CMD_FUA : 0);
+}
+
 static void uring_complete(struct nofuse_queue *ep, struct ep_qe *qe)
 {
 	pthread_mutex_lock(&ep->io_done_lock);
@@ -160,7 +171,7 @@ static void uring_refresh_done(struct nofuse_refresh_waiter *w, int result)
 		sd_write_object_async(vid_to_vdi_oid(qe->ns->vid), 0,
 				      (char *)&qe->inode_vid_buf,
 				      sizeof(qe->inode_vid_buf),
-				      inode_off, false, qe->fua,
+				      inode_off, false, uring_write_flags(qe),
 				      uring_inode_write_done, qe);
 	} else {
 		uint64_t oid, old_oid = 0;
@@ -180,7 +191,7 @@ static void uring_refresh_done(struct nofuse_refresh_waiter *w, int result)
 		}
 		oid = vid_to_data_oid(inode_vid, ctx->idx);
 		sd_write_object_async(oid, old_oid, ctx->data, ctx->len,
-				      ctx->off, create, qe->fua,
+				      ctx->off, create, uring_write_flags(qe),
 				      uring_write_object_complete, qe);
 	}
 	free(ctx);
@@ -345,7 +356,7 @@ static void uring_write_object_complete(struct request *req)
 		sd_write_object_async(vid_to_vdi_oid(qe->ns->vid), 0,
 				      (char *)&qe->inode_vid_buf,
 				      sizeof(qe->inode_vid_buf),
-				      inode_off, false, qe->fua,
+				      inode_off, false, uring_write_flags(qe),
 				      uring_inode_write_done, qe);
 		return;
 	}
@@ -390,7 +401,7 @@ static int uring_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 		}
 		oid = vid_to_data_oid(inode_vid, idx);
 		sd_write_object_async(oid, old_oid, (char *)data, len,
-				      off, create, qe->fua,
+				      off, create, uring_write_flags(qe),
 				      uring_write_object_complete, qe);
 		data += len;
 		pos += len;
@@ -485,14 +496,402 @@ static int uring_prep_read(struct nofuse_queue *ep, struct ep_qe *qe)
 }
 
 /*
+ * Asynchronous Dataset Management (deallocate), doing the same as the
+ * synchronous ns_discard_ranges() in vdi.c (see there for the why), but
+ * without blocking the queue thread on any cluster request:
+ *
+ *  - adjacent ranges are coalesced into extents;
+ *  - the partial objects at either end of an extent get zeroes written
+ *    over the range (DSM_ZERO), which for an object still shared with a
+ *    snapshot creates a copy of our own, and so needs an inode index
+ *    update afterwards (DSM_ZERO_INDEX);
+ *  - the run of objects an extent covers completely gets its
+ *    data_vdi_id[] entries cleared in one inode write (DSM_DISCARD),
+ *    with the gateway reclaiming the dropped objects before completing
+ *    it (SD_FLAG_CMD_SYNC_RECLAIM, see ns_discard_objects() in vdi.c).
+ *
+ * Steps are issued one at a time, each from the completion callback of
+ * the previous one (on the main thread or a gateway worker), the first
+ * one from uring_submit_dsm(). Running them serially keeps the semantics
+ * of the synchronous version: the host may send overlapping ranges, or
+ * several ranges ending within the same object, and steps on the same
+ * object must not race each other. Steps with nothing to do -- zeroing
+ * an object which doesn't exist, discarding objects which are all gone
+ * already -- are skipped without a request.
+ *
+ * qe->async_pending holds a single reference while the command is in
+ * flight, for wait_for_pending_io() in queue.c; the last step drops it
+ * and hands the command back to the queue thread via uring_complete().
+ */
+enum uring_dsm_step {
+	DSM_ZERO,
+	DSM_ZERO_INDEX,
+	DSM_DISCARD,
+};
+
+struct uring_dsm_ctx {
+	struct nofuse_refresh_waiter waiter;
+	struct ep_qe *qe;
+	const struct nvme_dsm_range *range;
+	int nr_ranges;
+	/* next range descriptor to coalesce into an extent */
+	int next_range;
+	/* remaining bytes [pos, end) of the current extent */
+	uint64_t pos;
+	uint64_t end;
+	/* the step in flight, and where it ends in the extent */
+	enum uring_dsm_step step;
+	uint64_t step_end;
+	/* object index zeroed, or first one discarded */
+	uint32_t idx;
+	/* data written by the step in flight */
+	void *buf;
+	/* sd_write_object_async() doesn't copy, see qe->inode_vid_buf */
+	uint32_t vid_buf;
+	/* inode refreshes for the step in flight */
+	unsigned int retries;
+};
+
+/*
+ * Start the next extent: coalesce adjacent ranges, skipping empty ones.
+ * Returns false if there are no ranges left.
+ */
+static bool uring_dsm_next_extent(struct uring_dsm_ctx *ctx)
+{
+	struct nofuse_namespace *ns = ctx->qe->ns;
+	bool found = false;
+
+	while (ctx->next_range < ctx->nr_ranges) {
+		const struct nvme_dsm_range *r = &ctx->range[ctx->next_range];
+		uint64_t s = le64toh(r->slba) * ns->blksize;
+		uint64_t e = s + (uint64_t)le32toh(r->nlb) * ns->blksize;
+
+		if (s == e) {
+			ctx->next_range++;
+			continue;
+		}
+		if (!found) {
+			ctx->pos = s;
+			ctx->end = e;
+			found = true;
+		} else if (s == ctx->end)
+			ctx->end = e;
+		else
+			break;
+		ctx->next_range++;
+	}
+	return found;
+}
+
+static void uring_dsm_advance(struct uring_dsm_ctx *ctx, uint64_t pos)
+{
+	ctx->pos = pos;
+	ctx->retries = 0;
+}
+
+/*
+ * Issue the next step at ctx->pos which actually has something to do.
+ * Returns -EINPROGRESS once a request is in flight, or the final NVMe
+ * status of the command if there is nothing left to do.
+ */
+static int uring_dsm_issue(struct uring_dsm_ctx *ctx);
+
+static void uring_dsm_finish(struct uring_dsm_ctx *ctx, int status)
+{
+	struct ep_qe *qe = ctx->qe;
+
+	free(ctx->buf);
+	free(ctx);
+	qe->async_status = status;
+	if (refcount_dec(&qe->async_pending) == 0)
+		uring_complete(qe->ep, qe);
+}
+
+static void uring_dsm_continue(struct uring_dsm_ctx *ctx)
+{
+	int ret = uring_dsm_issue(ctx);
+
+	if (ret != -EINPROGRESS)
+		uring_dsm_finish(ctx, ret);
+}
+
+static void uring_dsm_write_index(struct uring_dsm_ctx *ctx);
+
+static void uring_dsm_refresh_done(struct nofuse_refresh_waiter *w,
+				   int result)
+{
+	struct uring_dsm_ctx *ctx =
+		container_of(w, struct uring_dsm_ctx, waiter);
+	struct ep_qe *qe = ctx->qe;
+
+	if (result != SD_RES_SUCCESS) {
+		ctrl_err(qe->ep, "tag %d VDI %"PRIx32" inode refresh failed: %s",
+			 qe->tag, qe->ns->vid, sd_strerror(result));
+		uring_dsm_finish(ctx, sd_res_to_nvme_status(result));
+		return;
+	}
+	/*
+	 * Redo the step with the refreshed inode: a zeroing step looks up
+	 * the object afresh (and is skipped if it's gone by now), a
+	 * discard skips entries cleared meanwhile.
+	 */
+	if (ctx->step == DSM_ZERO_INDEX)
+		uring_dsm_write_index(ctx);
+	else
+		uring_dsm_continue(ctx);
+}
+
+/*
+ * Our cached inode is stale: refresh it, sharing the refresh with other
+ * commands on this namespace (see uring_refresh_and_retry()), and redo
+ * the step in flight once that has completed.
+ */
+static void uring_dsm_refresh_and_retry(struct uring_dsm_ctx *ctx, int result)
+{
+	struct ep_qe *qe = ctx->qe;
+
+	if (++ctx->retries > INODE_MAX_RETRY) {
+		ctrl_err(qe->ep, "tag %d VDI %"PRIx32" dsm: giving up "
+			 "after %u inode refreshes: %s", qe->tag, qe->ns->vid,
+			 INODE_MAX_RETRY, sd_strerror(result));
+		uring_dsm_finish(ctx, sd_res_to_nvme_status(result));
+		return;
+	}
+	if (result == SD_RES_INODE_INVALIDATED && sys->all_nodes_optimized) {
+		refresh_inode_async(qe->ns);
+		uring_dsm_finish(ctx, NVME_SC_CTRL_PATH_ERROR);
+		return;
+	}
+	ctx->waiter.done = uring_dsm_refresh_done;
+	refresh_inode_async_wait(qe->ns, &ctx->waiter);
+}
+
+static void uring_dsm_discard_done(struct request *req)
+{
+	struct uring_dsm_ctx *ctx = req->local_done_arg;
+	struct ep_qe *qe = ctx->qe;
+	uint32_t idx_end = ctx->step_end / SD_DATA_OBJ_SIZE;
+	int result = req->rp.result;
+
+	free(ctx->buf);
+	ctx->buf = NULL;
+	if (result != SD_RES_SUCCESS) {
+		ctrl_err(qe->ep, "dsm: failed to write inode for "
+			 "discarding idx %"PRIu32"-%"PRIu32": %s",
+			 ctx->idx, idx_end, sd_strerror(result));
+		uring_dsm_finish(ctx, sd_res_to_nvme_status(result));
+		return;
+	}
+	/*
+	 * Only clear the cached entries now that the write has succeeded,
+	 * so that a failure leaves the cache matching the inode on disk.
+	 */
+	sd_mutex_lock(&qe->ns->inode_lock);
+	/* idx_end is exclusive, sd_inode_set_vid_range()'s is not */
+	sd_inode_set_vid_range(qe->ns->inode, ctx->idx, idx_end - 1, 0);
+	sd_mutex_unlock(&qe->ns->inode_lock);
+
+	uring_dsm_advance(ctx, ctx->step_end);
+	uring_dsm_continue(ctx);
+}
+
+static void uring_dsm_index_done(struct request *req)
+{
+	struct uring_dsm_ctx *ctx = req->local_done_arg;
+	struct ep_qe *qe = ctx->qe;
+	int result = req->rp.result;
+
+	if (result == SD_RES_INODE_INVALIDATED) {
+		ctrl_info(qe->ep, "tag %d VDI %"PRIx32
+			  " idx %"PRIx32" inode invalidated",
+			  qe->tag, qe->ns->vid, ctx->idx);
+		uring_dsm_refresh_and_retry(ctx, result);
+		return;
+	}
+	if (result != SD_RES_SUCCESS) {
+		/*
+		 * The inode on disk still refers to the snapshot's object,
+		 * and so does our cached copy: leave it alone.
+		 */
+		ctrl_err(qe->ep, "tag %d VDI %"PRIx32
+			 " idx %"PRIx32" failed to update inode: %s",
+			 qe->tag, qe->ns->vid, ctx->idx, sd_strerror(result));
+		uring_dsm_finish(ctx, sd_res_to_nvme_status(result));
+		return;
+	}
+	/* Only once confirmed, see uring_inode_write_done() */
+	sd_mutex_lock(&qe->ns->inode_lock);
+	sd_inode_set_vid(qe->ns->inode, ctx->idx, qe->ns->vid);
+	sd_mutex_unlock(&qe->ns->inode_lock);
+
+	uring_dsm_advance(ctx, ctx->step_end);
+	uring_dsm_continue(ctx);
+}
+
+/* Point data_vdi_id[ctx->idx] at the object just created by zeroing */
+static void uring_dsm_write_index(struct uring_dsm_ctx *ctx)
+{
+	struct nofuse_namespace *ns = ctx->qe->ns;
+
+	ctx->step = DSM_ZERO_INDEX;
+	ctx->vid_buf = ns->vid;
+	sd_write_object_async(vid_to_vdi_oid(ns->vid), 0,
+			      (char *)&ctx->vid_buf, sizeof(ctx->vid_buf),
+			      offsetof(struct sd_inode, data_vdi_id[ctx->idx]),
+			      false, SD_FLAG_CMD_TGT, uring_dsm_index_done, ctx);
+}
+
+static void uring_dsm_zero_done(struct request *req)
+{
+	struct uring_dsm_ctx *ctx = req->local_done_arg;
+	struct ep_qe *qe = ctx->qe;
+	int result = req->rp.result;
+
+	free(ctx->buf);
+	ctx->buf = NULL;
+	if (result == SD_RES_INODE_INVALIDATED) {
+		ctrl_info(qe->ep, "tag %d VDI %"PRIx32
+			  " idx %"PRIx32" inode invalidated",
+			  qe->tag, qe->ns->vid, ctx->idx);
+		uring_dsm_refresh_and_retry(ctx, result);
+		return;
+	}
+	if (result == SD_RES_NO_OBJ && req->rq.opcode == SD_OP_WRITE_OBJ) {
+		/*
+		 * Discarded through another node meanwhile, see
+		 * uring_write_object_complete(): the refreshed inode will
+		 * tell, and the retry then skips the object.
+		 */
+		ctrl_info(qe->ep, "tag %d VDI %"PRIx32
+			  " idx %"PRIx32" object gone, refreshing",
+			  qe->tag, qe->ns->vid, ctx->idx);
+		uring_dsm_refresh_and_retry(ctx, result);
+		return;
+	}
+	if (result != SD_RES_SUCCESS) {
+		ctrl_err(qe->ep, "tag %d VDI %"PRIx32
+			 " idx %"PRIx32" dsm: zeroing failed: %s",
+			 qe->tag, qe->ns->vid, ctx->idx, sd_strerror(result));
+		uring_dsm_finish(ctx, sd_res_to_nvme_status(result));
+		return;
+	}
+	if (req->rq.opcode == SD_OP_CREATE_AND_WRITE_OBJ) {
+		ctx->retries = 0;
+		uring_dsm_write_index(ctx);
+		return;
+	}
+	uring_dsm_advance(ctx, ctx->step_end);
+	uring_dsm_continue(ctx);
+}
+
+static int uring_dsm_issue(struct uring_dsm_ctx *ctx)
+{
+	struct nofuse_namespace *ns = ctx->qe->ns;
+
+	for (;;) {
+		uint64_t seg_end;
+		uint32_t idx, idx_end;
+
+		if (ctx->pos == ctx->end && !uring_dsm_next_extent(ctx))
+			return NVME_SC_SUCCESS;
+
+		idx = ctx->pos / SD_DATA_OBJ_SIZE;
+		if (ctx->pos % SD_DATA_OBJ_SIZE ||
+		    ctx->end - ctx->pos < SD_DATA_OBJ_SIZE) {
+			uint32_t inode_vid, data_vid;
+			uint64_t old_oid = 0;
+			bool create = false;
+
+			/* A partial object: zero it, if it exists */
+			seg_end = min(ctx->end,
+				      (uint64_t)(idx + 1) * SD_DATA_OBJ_SIZE);
+			sd_mutex_lock(&ns->inode_lock);
+			inode_vid = ns->inode->header.vdi_id;
+			data_vid = sd_inode_get_vid(ns->inode, idx);
+			sd_mutex_unlock(&ns->inode_lock);
+			if (!data_vid) {
+				uring_dsm_advance(ctx, seg_end);
+				continue;
+			}
+			if (data_vid != inode_vid) {
+				create = true;
+				old_oid = vid_to_data_oid(data_vid, idx);
+			}
+			ctx->step = DSM_ZERO;
+			ctx->step_end = seg_end;
+			ctx->idx = idx;
+			ctx->buf = xzalloc(seg_end - ctx->pos);
+			sd_write_object_async(vid_to_data_oid(inode_vid, idx),
+					      old_oid, ctx->buf,
+					      seg_end - ctx->pos,
+					      ctx->pos % SD_DATA_OBJ_SIZE,
+					      create, SD_FLAG_CMD_TGT,
+					      uring_dsm_zero_done, ctx);
+			return -EINPROGRESS;
+		}
+
+		/* Whole objects: discard those which still exist */
+		idx_end = round_down(ctx->end, SD_DATA_OBJ_SIZE) /
+			SD_DATA_OBJ_SIZE;
+		seg_end = (uint64_t)idx_end * SD_DATA_OBJ_SIZE;
+		sd_mutex_lock(&ns->inode_lock);
+		for (; idx < idx_end; idx++)
+			if (sd_inode_get_vid(ns->inode, idx))
+				break;
+		sd_mutex_unlock(&ns->inode_lock);
+		if (idx == idx_end) {
+			uring_dsm_advance(ctx, seg_end);
+			continue;
+		}
+		/*
+		 * Write from a buffer of our own, not from ns->inode, and
+		 * have the gateway reclaim the dropped objects before
+		 * completing the write: see ns_discard_objects().
+		 */
+		ctx->step = DSM_DISCARD;
+		ctx->step_end = seg_end;
+		ctx->idx = idx;
+		ctx->buf = xcalloc(idx_end - idx, sizeof(uint32_t));
+		sd_write_object_async(vid_to_vdi_oid(ns->vid), 0, ctx->buf,
+				      (idx_end - idx) * sizeof(uint32_t),
+				      offsetof(struct sd_inode,
+					       data_vdi_id[idx]),
+				      false, SD_FLAG_CMD_SYNC_RECLAIM,
+				      uring_dsm_discard_done, ctx);
+		return -EINPROGRESS;
+	}
+}
+
+/*
  * Called once a Dataset Management command's range descriptors have
- * fully arrived via R2T/H2CData (qe->ns_write, set by handle_dsm()).
- * See ns_discard_ranges().
+ * fully arrived (inline, or via R2T/H2CData). qe->data holds them until
+ * the response has been sent, so the steps above may refer to them.
  */
 static int uring_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 {
-	return ns_discard_ranges(ep, qe->ns, qe->data,
-				 qe->data_len / sizeof(struct nvme_dsm_range));
+	int nr_ranges = qe->data_len / sizeof(struct nvme_dsm_range);
+	struct uring_dsm_ctx *ctx;
+	int ret;
+
+	/* Validate everything first, so as not to act on half a command */
+	ret = ns_check_dsm_ranges(ep, qe->ns, qe->data, nr_ranges);
+	if (ret != NVME_SC_SUCCESS)
+		return ret;
+
+	ctx = xzalloc(sizeof(*ctx));
+	ctx->qe = qe;
+	ctx->range = qe->data;
+	ctx->nr_ranges = nr_ranges;
+
+	qe->async_status = NVME_SC_SUCCESS;
+	refcount_set(&qe->async_pending, 1);
+	ret = uring_dsm_issue(ctx);
+	if (ret != -EINPROGRESS) {
+		/* Nothing to do at all, so nothing in flight either */
+		refcount_set(&qe->async_pending, 0);
+		free(ctx);
+	}
+	return ret;
 }
 
 /*
