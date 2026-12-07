@@ -966,7 +966,8 @@ retry:
 	if (ret < 0)
 		goto fail;
 
-	switch (ret) {
+	/* dog_exec_req() only fails on the connection, sheep's says rsp */
+	switch (rsp->result) {
 	case SD_RES_SUCCESS:
 		break;
 	case SD_RES_BUFFER_SMALL:
@@ -975,7 +976,7 @@ retry:
 		goto retry;
 	default:
 		sd_err("failed to execute SD_OP_GET_VDI_COPIES: %s",
-		       sd_strerror(ret));
+		       sd_strerror(rsp->result));
 		goto fail;
 	}
 
