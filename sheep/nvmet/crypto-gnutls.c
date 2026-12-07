@@ -506,8 +506,9 @@ int auth_ctrl_hash(struct nofuse_queue *ep, uint8_t *response,
 		if (gnutls_hmac_init(&hmac_ctx, hmac, auth->dhchap_skey,
 				     auth->dhchap_skey_len) < 0) {
 			ret = -ENOMEM;
-			goto out_free_key;
+			goto out_free_challenge;
 		}
+		ret = 0;
 		if (gnutls_hmac(hmac_ctx, auth->dhchap_c2, shash_len) < 0)
 			ret = -ENOKEY;
 		gnutls_hmac_deinit(hmac_ctx, challenge);
