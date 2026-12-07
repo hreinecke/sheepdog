@@ -582,9 +582,9 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 			      struct sd_inode *inode)
 {
 	struct nofuse_namespace *ns, *new = NULL;
-	struct sd_vnode *vnode;
+	const struct sd_vnode *vnode;
 	uint64_t oid;
-	uint32_t nsid;
+	uint32_t nsid, ana_grpid;
 	int ret = 0;
 
 	nsid = acl_slot_nsid(subsys, vid);
@@ -601,8 +601,24 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 		return -ERANGE;
 	}
 
+	/*
+	 * The ANA group is the zone of the VDI object's first vnode. Before
+	 * this node has seen the cluster membership -- nofuse can start
+	 * before a restarted sheep has completed joining -- there are no
+	 * vnodes yet: have register_subsystems() try again on the next node
+	 * change.
+	 */
 	oid = vid_to_vdi_oid(vid);
+	sd_mutex_lock(&this_ctx->root_lock);
 	vnode = oid_to_first_vnode(oid, &this_ctx->vroot);
+	ana_grpid = vnode ? vnode->node->zone + 1 : 0;
+	sd_mutex_unlock(&this_ctx->root_lock);
+	if (!vnode) {
+		sd_info("VDI %"PRIx32" ('%s'): no cluster nodes yet, "
+			"deferring registration", vid, inode->header.name);
+		free(inode);
+		return -EAGAIN;
+	}
 
 	sd_debug("register VDI %06x ('%s') as namespace %u",
 		 vid, inode->header.name, nsid);
@@ -618,7 +634,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 	ns->readonly = false;
 	ns->enabled = true;
 	ns->registered = false;
-	ns->ana_grpid = vnode->node->zone + 1;
+	ns->ana_grpid = ana_grpid;
 	memcpy(ns->uuid, inode->header.uuid, sizeof(ns->uuid));
 	ns->inode = inode;
 	refcount_set(&ns->refcnt, 1);
@@ -1249,7 +1265,10 @@ static void process_acl_event(struct nofuse_event *ev)
 			free(inode);
 			return;
 		}
-		if (register_namespace(subsys, ev->vid, inode) < 0)
+		ret = register_namespace(subsys, ev->vid, inode);
+		if (ret == -EAGAIN)
+			this_ctx->rescan_subsystems = true;
+		else if (ret < 0)
 			sd_err("failed to register namespace %"PRIx32
 			       " with nvmet", ev->vid);
 		put_subsystem(subsys);
@@ -1592,7 +1611,8 @@ static int register_ns_root(struct nofuse_subsystem *subsys,
 		    inode->header.acl_id != subsys->id)
 			continue;
 
-		register_namespace(subsys, vid, inode);
+		if (register_namespace(subsys, vid, inode) == -EAGAIN)
+			nr_failed++;
 		inode = xmalloc(sizeof(*inode));
 	}
 	free(inode);
@@ -1601,8 +1621,10 @@ static int register_ns_root(struct nofuse_subsystem *subsys,
 
 /*
  * Register the subsystems and namespaces of all ACLs.  Inodes which can't
- * be read are skipped and rescan_subsystems is set, so the next node change
- * scans again; registering a subsystem or namespace twice is harmless.
+ * be read, or namespaces which can't be registered before the cluster
+ * membership is known, are skipped and rescan_subsystems is set, so the
+ * next node change scans again; registering a subsystem or namespace twice
+ * is harmless.
  */
 static int register_subsystems(unsigned int agid)
 {
@@ -1695,8 +1717,8 @@ static int register_subsystems(unsigned int agid)
 	free(inode);
 	this_ctx->rescan_subsystems = nr_failed > 0;
 	if (this_ctx->rescan_subsystems)
-		sd_info("%d inodes could not be read, scanning again on the"
-			" next node change", nr_failed);
+		sd_info("%d namespaces could not be registered, scanning again"
+			" on the next node change", nr_failed);
 	return 0;
 }
 
