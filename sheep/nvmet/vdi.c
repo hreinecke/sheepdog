@@ -233,6 +233,71 @@ static int vdi_prep_read(struct nofuse_queue *ep, struct ep_qe *qe)
 }
 
 /*
+ * Discard the data objects idx_start .. idx_end - 1 of namespace 'ns' for
+ * Dataset Management: clear their data_vdi_id[] entries in the VDI inode
+ * and remove the objects. Returns an NVMe status. Shared by both
+ * namespace backends.
+ *
+ * This blocks on cluster requests, which need the sheepdog main thread
+ * for their dispatch (and possibly their completion), so ns->inode_lock
+ * must not be held across them: request completion callbacks take that
+ * lock too, and they may run on the main thread -- which would then wait
+ * for us while we wait for it.
+ */
+int ns_discard_objects(struct nofuse_queue *ep, struct nofuse_namespace *ns,
+		       uint32_t idx_start, uint32_t idx_end)
+{
+	uint32_t idx = idx_start, nr_idx, *zeroes;
+	off_t inode_off;
+	int ret;
+
+	sd_mutex_lock(&ns->inode_lock);
+	for (; idx < idx_end; idx++)
+		if (sd_inode_get_vid(ns->inode, idx))
+			break;
+	sd_mutex_unlock(&ns->inode_lock);
+	if (idx == idx_end)
+		return NVME_SC_SUCCESS;
+
+	/*
+	 * Write from a buffer of our own, not from ns->inode: without the
+	 * lock held other commands may update the cached entries while the
+	 * write is in flight. And only clear the cached entries once the
+	 * write has succeeded, so that a failure leaves the cache matching
+	 * the inode on disk (see also uring_inode_write_done()).
+	 */
+	nr_idx = idx_end - idx;
+	zeroes = xcalloc(nr_idx, sizeof(*zeroes));
+	inode_off = offsetof(struct sd_inode, data_vdi_id[idx]);
+	ret = sd_write_object(vid_to_vdi_oid(ns->vid), (char *)zeroes,
+			      nr_idx * sizeof(*zeroes), inode_off, false);
+	free(zeroes);
+	if (ret != SD_RES_SUCCESS) {
+		ctrl_err(ep, "dsm: failed to write inode for "
+			 "discarding idx %"PRIu32"-%"PRIu32": %s",
+			 idx, idx_end, sd_strerror(ret));
+		return NVME_SC_INTERNAL | NVME_SC_DNR;
+	}
+
+	sd_mutex_lock(&ns->inode_lock);
+	/* idx_end is exclusive, sd_inode_set_vid_range()'s is not */
+	sd_inode_set_vid_range(ns->inode, idx, idx_end - 1, 0);
+	sd_mutex_unlock(&ns->inode_lock);
+
+	for (; idx < idx_end; idx++) {
+		uint64_t oid = vid_to_data_oid(ns->vid, idx);
+
+		ret = sd_remove_object(oid);
+		if (ret != SD_RES_SUCCESS && ret != SD_RES_NO_OBJ) {
+			ctrl_err(ep, "dsm: failed to remove object %016"PRIx64": %s",
+				 oid, sd_strerror(ret));
+			return NVME_SC_INTERNAL | NVME_SC_DNR;
+		}
+	}
+	return NVME_SC_SUCCESS;
+}
+
+/*
  * A range only ever gets discarded if it covers one or more whole
  * sheepdog data objects -- sheepdog has no way to punch a hole inside
  * an object, and a VDI already reads unwritten objects as zero
@@ -259,8 +324,6 @@ static int vdi_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 		size_t end = start + (uint64_t)nlb * qe->ns->blksize;
 		uint32_t idx = round_up(start, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
 		uint32_t idx_end = round_down(end, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
-		uint32_t nr_idx;
-		off_t inode_off;
 
 		if (slba > nsze || nlb > nsze - slba) {
 			ctrl_err(ep, "dsm: slba %"PRIu64" nlb %u out of range",
@@ -274,45 +337,9 @@ static int vdi_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 		if (idx >= idx_end)
 			continue;
 
-		/* Clean the entire range in the inode */
-		sd_mutex_lock(&qe->ns->inode_lock);
-		for (;idx < idx_end; idx++) {
-			uint32_t data_vid =
-				sd_inode_get_vid(qe->ns->inode, idx);
-			if (data_vid)
-				break;
-		}
-		if (idx == idx_end) {
-			sd_mutex_unlock(&qe->ns->inode_lock);
-			continue;
-		}
-		nr_idx = idx_end - idx;
-		/* idx_end is exclusive, sd_inode_set_vid_range()'s is not */
-		ret = sd_inode_set_vid_range(qe->ns->inode, idx, idx_end - 1, 0);
-		if (ret == SD_RES_SUCCESS) {
-			inode_off = offsetof(struct sd_inode, data_vdi_id[idx]);
-			ret = sd_write_object(vid_to_vdi_oid(qe->ns->vid),
-					      (char *)qe->ns->inode + inode_off,
-					      nr_idx * sizeof(uint32_t),
-					      inode_off, false);
-		}
-		sd_mutex_unlock(&qe->ns->inode_lock);
-		if (ret != SD_RES_SUCCESS) {
-			ctrl_err(ep, "dsm: failed to write inode for "
-				 "discarding idx %"PRIu32"-%"PRIu32": %s",
-				 idx, idx_end, sd_strerror(ret));
-			return NVME_SC_INTERNAL | NVME_SC_DNR;
-		}
-		for (; idx < idx_end; idx++) {
-			uint64_t oid = vid_to_data_oid(qe->ns->vid, idx);
-
-			ret = sd_remove_object(oid);
-			if (ret != SD_RES_SUCCESS && ret != SD_RES_NO_OBJ) {
-				ctrl_err(ep, "dsm: failed to remove object %016"PRIx64": %s",
-					 oid, sd_strerror(ret));
-				return NVME_SC_INTERNAL | NVME_SC_DNR;
-			}
-		}
+		ret = ns_discard_objects(ep, qe->ns, idx, idx_end);
+		if (ret != NVME_SC_SUCCESS)
+			return ret;
 	}
 	return NVME_SC_SUCCESS;
 }

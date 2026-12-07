@@ -239,17 +239,19 @@ static void uring_inode_write_done(struct request *req)
 	 * this namespace, and a concurrent chunk's invalidation refresh
 	 * (refresh_inode_done() in nofuse.c) overwrites the whole
 	 * data_vdi_id[] prefix from the server's view under the same
-	 * inode_lock. If we'd set
-	 * this idx's ownership here before the server actually durably
-	 * recorded it, such a refresh landing in the gap could silently
-	 * revert it back to unowned -- the index write below would still
-	 * succeed, but the in-memory cache would disagree with disk, and a
-	 * later read on this node would see stale/zeroed data instead of
-	 * what was just written (observed as mkfs.xfs CRC errors with the
-	 * io_uring backend; sheep/nvmet/vdi.c's synchronous equivalent
-	 * doesn't have this window because it holds inode_lock across the
-	 * whole optimistic-set+confirm+rollback sequence, which this async
-	 * code can't do since the confirmation is a separate callback).
+	 * inode_lock. If we'd set this idx's ownership here before the
+	 * server actually durably recorded it, such a refresh landing in
+	 * the gap could silently revert it back to unowned -- the index
+	 * write below would still succeed, but the in-memory cache would
+	 * disagree with disk, and a later read on this node would see
+	 * stale/zeroed data instead of what was just written (observed as
+	 * mkfs.xfs CRC errors with the io_uring backend). Holding
+	 * inode_lock across the index write isn't an option either: it is
+	 * a cluster request, and completion callbacks taking the lock may
+	 * run on the main thread that request needs (see
+	 * ns_discard_objects()). sheep/nvmet/vdi.c's synchronous write
+	 * path still sets the entry optimistically before
+	 * sd_inode_write_vid(), and so still has this window.
 	 */
 	sd_mutex_lock(&qe->ns->inode_lock);
 	sd_inode_set_vid(qe->ns->inode, idx,
@@ -486,8 +488,6 @@ static int uring_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 		size_t end = start + (uint64_t)nlb * qe->ns->blksize;
 		uint32_t idx = round_up(start, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
 		uint32_t idx_end = round_down(end, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
-		uint32_t nr_idx;
-		off_t inode_off;
 
 		if (slba > nsze || nlb > nsze - slba) {
 			ctrl_err(ep, "dsm: slba %"PRIu64" nlb %u out of range",
@@ -501,44 +501,9 @@ static int uring_submit_dsm(struct nofuse_queue *ep, struct ep_qe *qe)
 		if (idx >= idx_end)
 			continue;
 
-		/* Clean the entire range in the inode */
-		sd_mutex_lock(&qe->ns->inode_lock);
-		for (; idx < idx_end; idx++) {
-			uint32_t data_vid = sd_inode_get_vid(qe->ns->inode, idx);
-			if (data_vid)
-				break;
-		}
-		if (idx == idx_end) {
-			sd_mutex_unlock(&qe->ns->inode_lock);
-			continue;
-		}
-		nr_idx = idx_end - idx;
-		/* idx_end is exclusive, sd_inode_set_vid_range()'s is not */
-		ret = sd_inode_set_vid_range(qe->ns->inode, idx, idx_end - 1, 0);
-		if (ret == SD_RES_SUCCESS) {
-			inode_off = offsetof(struct sd_inode, data_vdi_id[idx]);
-			ret = sd_write_object(vid_to_vdi_oid(qe->ns->vid),
-					      (char *)qe->ns->inode + inode_off,
-					      nr_idx * sizeof(uint32_t),
-					      inode_off, false);
-		}
-		sd_mutex_unlock(&qe->ns->inode_lock);
-		if (ret != SD_RES_SUCCESS) {
-			ctrl_err(ep, "dsm: failed to write inode for "
-				 "discarding idx %"PRIu32"-%"PRIu32": %s",
-				 idx, idx_end, sd_strerror(ret));
-			return NVME_SC_INTERNAL | NVME_SC_DNR;
-		}
-		for (; idx < idx_end; idx++) {
-			uint64_t oid = vid_to_data_oid(qe->ns->vid, idx);
-
-			ret = sd_remove_object(oid);
-			if (ret != SD_RES_SUCCESS && ret != SD_RES_NO_OBJ) {
-				ctrl_err(ep, "dsm: failed to remove object %016"PRIx64": %s",
-					 oid, sd_strerror(ret));
-				return NVME_SC_INTERNAL | NVME_SC_DNR;
-			}
-		}
+		ret = ns_discard_objects(ep, qe->ns, idx, idx_end);
+		if (ret != NVME_SC_SUCCESS)
+			return ret;
 	}
 	return NVME_SC_SUCCESS;
 }

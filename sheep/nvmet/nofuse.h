@@ -543,6 +543,8 @@ void qe_put_ns(struct ep_qe *qe);
 struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 					  uint32_t nsid);
 int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid);
+int ns_discard_objects(struct nofuse_queue *ep, struct nofuse_namespace *ns,
+		       uint32_t idx_start, uint32_t idx_end);
 int ana_log_entries(uint32_t subsys_id, unsigned int portid,
 		    uint8_t *log, int log_len);
 int identify_active_ns(struct nofuse_subsystem *subsys, uint32_t nsid,
