@@ -386,7 +386,7 @@ struct recovery_throttling {
  * The VDIs of an ACL are the namespaces of an NVMe subsystem, the slot in
  * the data_vdi_id[] of the ACL is the NSID minus one, up to this NSID.
  */
-#define SD_MAX_NSID 256
+#define SD_MAX_NSID 1024
 
 #define SD_INODE_META_INDEX (OLD_MAX_CHILDREN - 8)
 
