@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -391,7 +392,8 @@ static void refresh_inode_done(struct request *req)
 
 	sd_mutex_lock(&ns->inode_lock);
 	if (result == SD_RES_SUCCESS)
-		memcpy(ns->inode, req->data, data_vid_offset(SD_INODE_DATA_INDEX));
+		memcpy(ns->inode, req->data,
+		       ns_inode_len((struct sd_inode *)req->data));
 	else
 		sd_err("VDI %"PRIx32" inode refresh failed: %s",
 		       ns->vid, sd_strerror(result));
@@ -499,6 +501,67 @@ int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid)
 	return ret;
 }
 
+/*
+ * A namespace keeps the inode of its VDI for the data_vdi_id[] lookups of
+ * its I/O. A struct sd_inode is 12MB, nearly all of it data_vdi_id[]
+ * entries beyond the end of the VDI, and every sheep keeps one for each
+ * namespace. Map it anonymously, so that only the pages written to take
+ * memory, and read and copy only the part of it the VDI uses, see
+ * ns_inode_len(). It can't be allocated to that size: the VDI can grow.
+ */
+static struct sd_inode *alloc_ns_inode(void)
+{
+	void *inode = mmap(NULL, SD_INODE_SIZE, PROT_READ | PROT_WRITE,
+			   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	if (inode == MAP_FAILED)
+		panic("Out of memory");
+	return inode;
+}
+
+static void free_ns_inode(struct sd_inode *inode)
+{
+	munmap(inode, SD_INODE_SIZE);
+}
+
+/*
+ * The length of the part of 'inode' its VDI uses: the header and the
+ * data_vdi_id[] entries, or the B-tree index, for its size. Needs the
+ * header and, for a B-tree, its sd_index_header.
+ */
+size_t ns_inode_len(struct sd_inode *inode)
+{
+	uint64_t nr;
+
+	if (sd_store_policy_is_hyper(&inode->header))
+		return SD_INODE_HEADER_SIZE +
+			sd_inode_get_meta_size(inode, SD_INODE_SIZE);
+	/*
+	 * The namespace I/O indexes data_vdi_id[] by SD_DATA_OBJ_SIZE, not
+	 * by the object size of the VDI, so cover both.
+	 */
+	nr = MAX(count_data_objs(&inode->header),
+		 DIV_ROUND_UP(inode->header.vdi_size, SD_DATA_OBJ_SIZE));
+	return data_vid_offset(MIN(nr, SD_INODE_DATA_INDEX));
+}
+
+/* Read the part of the inode of VDI 'vid' it uses into 'inode' */
+static int read_ns_inode(uint32_t vid, struct sd_inode *inode)
+{
+	uint64_t oid = vid_to_vdi_oid(vid);
+	size_t hlen = SD_INODE_HEADER_SIZE + sizeof(struct sd_index_header);
+	size_t len;
+	int ret;
+
+	ret = sd_read_object(oid, (char *)inode, hlen, 0);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
+	len = ns_inode_len(inode);
+	if (len <= hlen)
+		return SD_RES_SUCCESS;
+	return sd_read_object(oid, (char *)inode + hlen, len - hlen, hlen);
+}
+
 static void free_namespace(struct nofuse_namespace *ns)
 {
 	/*
@@ -508,7 +571,7 @@ static void free_namespace(struct nofuse_namespace *ns)
 	sd_assert(list_empty(&ns->refresh_waiters));
 	sd_assert(list_empty(&ns->refresh_next_waiters));
 	put_subsystem(ns->subsys);
-	free(ns->inode);
+	free_ns_inode(ns->inode);
 	sd_destroy_mutex(&ns->inode_lock);
 	free(ns);
 }
@@ -577,27 +640,39 @@ static uint32_t acl_slot_nsid(struct nofuse_subsystem *subsys, uint32_t vid)
 	return nsid;
 }
 
-/* Takes over inode */
-static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
-			      struct sd_inode *inode)
+/*
+ * Register VDI 'vid' of the ACL of 'subsys' as a namespace. Returns
+ * -EAGAIN if it should be tried again on the next node change.
+ */
+static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 {
 	struct nofuse_namespace *ns, *new = NULL;
 	const struct sd_vnode *vnode;
+	struct sd_inode *inode;
 	uint64_t oid;
 	uint32_t nsid, ana_grpid;
 	int ret = 0;
+
+	inode = alloc_ns_inode();
+	ret = read_ns_inode(vid, inode);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("failed to read inode of VDI %"PRIx32": %s", vid,
+		       sd_strerror(ret));
+		free_ns_inode(inode);
+		return -EAGAIN;
+	}
 
 	nsid = acl_slot_nsid(subsys, vid);
 	if (!nsid) {
 		sd_err("VDI %"PRIx32" ('%s') not listed in ACL %"PRIx32,
 		       vid, inode->header.name, subsys->id);
-		free(inode);
+		free_ns_inode(inode);
 		return -ENOENT;
 	}
 	if (nsid > MAX_NSID) {
 		sd_err("VDI %"PRIx32" ('%s') has NSID %u, the maximum is %u",
 		       vid, inode->header.name, nsid, MAX_NSID);
-		free(inode);
+		free_ns_inode(inode);
 		return -ERANGE;
 	}
 
@@ -616,7 +691,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid,
 	if (!vnode) {
 		sd_info("VDI %"PRIx32" ('%s'): no cluster nodes yet, "
 			"deferring registration", vid, inode->header.name);
-		free(inode);
+		free_ns_inode(inode);
 		return -EAGAIN;
 	}
 
@@ -1247,25 +1322,15 @@ static void process_acl_event(struct nofuse_event *ev)
 {
 	if (ev->new_acl) {
 		struct nofuse_subsystem *subsys;
-		struct sd_inode *inode = xmalloc(sizeof(*inode));
 		int ret;
 
-		ret = sd_read_object(vid_to_vdi_oid(ev->vid), (char *)inode,
-				     sizeof(*inode), 0);
-		if (ret != SD_RES_SUCCESS) {
-			sd_err("failed to read inode of VDI %"PRIx32
-			       " for nvmet: %s", ev->vid, sd_strerror(ret));
-			free(inode);
-			return;
-		}
 		subsys = lookup_subsystem_by_id(ev->new_acl);
 		if (!subsys) {
 			sd_warn("subsystem %"PRIx32" not registered",
 				ev->new_acl);
-			free(inode);
 			return;
 		}
-		ret = register_namespace(subsys, ev->vid, inode);
+		ret = register_namespace(subsys, ev->vid);
 		if (ret == -EAGAIN)
 			this_ctx->rescan_subsystems = true;
 		else if (ret < 0)
@@ -1375,6 +1440,7 @@ static void sync_acl_namespaces(struct nofuse_subsystem *subsys,
 				uint32_t nr_slots)
 {
 	struct nofuse_namespace *ns;
+	struct sd_inode_header *hdr;
 	uint32_t *slots = NULL, *gone = NULL;
 	int nr_gone = 0, ret;
 
@@ -1413,24 +1479,19 @@ static void sync_acl_namespaces(struct nofuse_subsystem *subsys,
 	}
 	free(gone);
 
+	hdr = xmalloc(sizeof(*hdr));
 	for (uint32_t i = 0; i < nr_slots; i++) {
-		struct sd_inode *inode;
-
 		if (!slots[i])
 			continue;
-		inode = xmalloc(sizeof(*inode));
-		ret = sd_read_object(vid_to_vdi_oid(slots[i]), (char *)inode,
-				     SD_INODE_SIZE, 0);
-		if (ret != SD_RES_SUCCESS || !inode->header.name[0] ||
-		    vdi_is_acl(&inode->header) ||
-		    inode->header.acl_id != subsys->id) {
-			free(inode);
+		ret = sd_read_object(vid_to_vdi_oid(slots[i]), (char *)hdr,
+				     sizeof(*hdr), 0);
+		if (ret != SD_RES_SUCCESS || !hdr->name[0] ||
+		    vdi_is_acl(hdr) || hdr->acl_id != subsys->id)
 			continue;
-		}
-		/* takes over inode */
-		if (register_namespace(subsys, slots[i], inode) == -EAGAIN)
+		if (register_namespace(subsys, slots[i]) == -EAGAIN)
 			this_ctx->rescan_subsystems = true;
 	}
+	free(hdr);
 	free(slots);
 }
 
@@ -1661,7 +1722,7 @@ static int register_ns_root(struct nofuse_subsystem *subsys,
 			    unsigned long *vdi_deleted)
 {
 	unsigned long vid;
-	struct sd_inode *inode = xmalloc(sizeof(*inode));
+	struct sd_inode_header *hdr = xmalloc(sizeof(*hdr));
 	int nr_failed = 0;
 
 	FOR_EACH_VDI(vid, vdi_inuse) {
@@ -1672,8 +1733,7 @@ static int register_ns_root(struct nofuse_subsystem *subsys,
 			continue;
 
 		oid = vid_to_vdi_oid(vid);
-		ret = sd_read_object(oid, (char *)inode,
-				     SD_INODE_SIZE, 0);
+		ret = sd_read_object(oid, (char *)hdr, sizeof(*hdr), 0);
 		if (ret != SD_RES_SUCCESS) {
 			sd_debug("Failed to read inode header");
 			nr_failed++;
@@ -1681,18 +1741,16 @@ static int register_ns_root(struct nofuse_subsystem *subsys,
 		}
 
 		/* this VDI has been deleted, and no need to handle it */
-		if (!strlen(inode->header.name))
+		if (!strlen(hdr->name))
 			continue;
 		/* We are only interested in VDIs which belong to this ACL */
-		if (vdi_is_acl(&inode->header) ||
-		    inode->header.acl_id != subsys->id)
+		if (vdi_is_acl(hdr) || hdr->acl_id != subsys->id)
 			continue;
 
-		if (register_namespace(subsys, vid, inode) == -EAGAIN)
+		if (register_namespace(subsys, vid) == -EAGAIN)
 			nr_failed++;
-		inode = xmalloc(sizeof(*inode));
 	}
-	free(inode);
+	free(hdr);
 	return nr_failed;
 }
 

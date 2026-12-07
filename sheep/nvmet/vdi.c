@@ -45,7 +45,7 @@ static int vdi_refresh_inode(struct nofuse_namespace *ns)
 	ret = sd_read_object(vid_to_vdi_oid(ns->vid), buf, refresh_len, 0);
 	if (ret == SD_RES_SUCCESS) {
 		sd_mutex_lock(&ns->inode_lock);
-		memcpy(ns->inode, buf, refresh_len);
+		memcpy(ns->inode, buf, ns_inode_len((struct sd_inode *)buf));
 		sd_mutex_unlock(&ns->inode_lock);
 	}
 	free(buf);

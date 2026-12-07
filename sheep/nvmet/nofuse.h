@@ -549,6 +549,7 @@ int stop_port(struct nofuse_port *port);
 int add_ana_group(int portid, int ana_grpid, int ana_state);
 int del_ana_group(int portid, int ana_grpid);
 
+size_t ns_inode_len(struct sd_inode *inode);
 void refresh_inode_async(struct nofuse_namespace *ns);
 void refresh_inode_async_wait(struct nofuse_namespace *ns,
 			      struct nofuse_refresh_waiter *w);
