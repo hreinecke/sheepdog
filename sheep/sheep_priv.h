@@ -144,6 +144,12 @@ struct request {
 	 * signalling local_req_efd, and frees req itself afterwards.
 	 * Used by exec_local_req_cb() to submit a local request without
 	 * blocking the calling thread until it completes.
+	 *
+	 * local_done may run on the main thread or, for gateway requests
+	 * with a final result, directly on the gateway worker which
+	 * processed the request (local_gateway_work()) -- so it must not
+	 * touch main-thread-only state, and callbacks of different
+	 * requests may run concurrently.
 	 */
 	local_req_cb_t local_done;
 	void *local_done_arg;

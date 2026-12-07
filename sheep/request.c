@@ -409,6 +409,87 @@ static bool has_enough_zones(struct request *req)
 	return req->vinfo->nr_zones >= get_vdi_copy_number(oid_to_vid(oid));
 }
 
+static void free_local_request(struct request *req);
+static inline void stat_request_end(struct request *req);
+
+/*
+ * Complete a local request submitted with exec_local_req_cb(), once the
+ * last reference to it is gone. Doesn't need the main thread: local_done
+ * callbacks may run on any thread (see exec_local_req_cb()).
+ */
+static void finish_local_request(struct request *req)
+{
+	req->local_done(req);
+	free_local_request(req);
+}
+
+/*
+ * Results which gateway_op_done() acts upon -- retrying the request, or
+ * leaving the cluster on a local EIO -- and which therefore have to be
+ * handled on the main thread. Keep in sync with gateway_op_done().
+ */
+static bool gateway_result_needs_main(int result)
+{
+	switch (result) {
+	case SD_RES_OLD_NODE_VER:
+	case SD_RES_NEW_NODE_VER:
+	case SD_RES_NETWORK_ERROR:
+	case SD_RES_WAIT_FOR_JOIN:
+	case SD_RES_WAIT_FOR_FORMAT:
+	case SD_RES_KILLED:
+	case SD_RES_EIO:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Main thread part of local_gateway_work(), for results needing it */
+static void local_gateway_op_done(struct work *work)
+{
+	struct request *req = container_of(work, struct request, work);
+
+	/*
+	 * The work was queued as async, so the work queue left the done
+	 * accounting to us. Do it before gateway_op_done() possibly frees
+	 * or requeues the request, which queues the work afresh.
+	 */
+	finish_work_done(work);
+	req->work.async = false;
+	gateway_op_done(work);
+}
+
+/*
+ * Gateway work for local requests submitted with exec_local_req_cb(): for
+ * a final result, complete the request right here on the worker, instead
+ * of bouncing it through the main thread just to call its local_done
+ * callback -- one main thread wake-up and hand-off less for every
+ * request. Results gateway_op_done() has to act upon still go through
+ * the main thread (local_gateway_op_done()).
+ *
+ * The work is queued as async (see struct work): for a final result we
+ * skip finish_work_fn(), which would only queue the work for its done
+ * callback on the main thread, and do the done accounting ourselves.
+ */
+static void local_gateway_work(struct work *work)
+{
+	struct request *req = container_of(work, struct request, work);
+
+	do_process_work(work);
+
+	if (gateway_result_needs_main(req->rp.result)) {
+		finish_work_fn(work);
+		return;
+	}
+
+	/* Before completing the request, which frees the work */
+	finish_work_done(work);
+	if (refcount_dec(&req->refcnt) > 0)
+		return;
+	stat_request_end(req);
+	finish_local_request(req);
+}
+
 static void queue_gateway_request(struct request *req)
 {
 	struct sd_req *hdr = &req->rq;
@@ -433,8 +514,15 @@ static void queue_gateway_request(struct request *req)
 		goto end_request;
 	}
 
-	req->work.fn = do_process_work;
-	req->work.done = gateway_op_done;
+	if (req->local && req->local_done) {
+		req->work.fn = local_gateway_work;
+		req->work.done = local_gateway_op_done;
+		req->work.async = true;
+	} else {
+		req->work.fn = do_process_work;
+		req->work.done = gateway_op_done;
+		req->work.async = false;
+	}
 
 	if (hdr->opcode == SD_OP_REMOVE_OBJ)
 		queue_work(sys->remove_wqueue, &req->work);
@@ -458,60 +546,65 @@ static void queue_local_request(struct request *req)
 	queue_work(sys->io_wqueue, &req->work);
 }
 
-static main_fn inline void stat_request_begin(struct request *req)
+/*
+ * The request statistics are updated with atomic operations: gateway
+ * requests submitted by exec_local_req_cb() can complete on a gateway
+ * worker (see local_gateway_work()), concurrently with the main thread.
+ */
+static inline void stat_request_begin(struct request *req)
 {
 	struct sd_req *hdr = &req->rq;
 
 	req->stat = true;
 
 	if (is_peer_op(req->op)) {
-		sys->stat.r.peer_total_nr++;
-		sys->stat.r.peer_active_nr++;
+		uatomic_inc(&sys->stat.r.peer_total_nr);
+		uatomic_inc(&sys->stat.r.peer_active_nr);
 		if (hdr->flags & SD_FLAG_CMD_WRITE)
-			sys->stat.r.peer_total_rx += hdr->data_length;
+			uatomic_add(&sys->stat.r.peer_total_rx, hdr->data_length);
 		else
-			sys->stat.r.peer_total_tx += hdr->data_length;
+			uatomic_add(&sys->stat.r.peer_total_tx, hdr->data_length);
 
 		switch (hdr->opcode) {
 		case SD_OP_READ_PEER:
-			sys->stat.r.peer_total_read_nr++;
+			uatomic_inc(&sys->stat.r.peer_total_read_nr);
 			break;
 		case SD_OP_WRITE_PEER:
 		case SD_OP_CREATE_AND_WRITE_PEER:
-			sys->stat.r.peer_total_write_nr++;
+			uatomic_inc(&sys->stat.r.peer_total_write_nr);
 			break;
 		case SD_OP_REMOVE_PEER:
-			sys->stat.r.peer_total_remove_nr++;
+			uatomic_inc(&sys->stat.r.peer_total_remove_nr);
 			break;
 		}
 	} else if (is_gateway_op(req->op)) {
-		sys->stat.r.gway_total_nr++;
-		sys->stat.r.gway_active_nr++;
+		uatomic_inc(&sys->stat.r.gway_total_nr);
+		uatomic_inc(&sys->stat.r.gway_active_nr);
 		if (hdr->flags & SD_FLAG_CMD_WRITE)
-			sys->stat.r.gway_total_rx += hdr->data_length;
+			uatomic_add(&sys->stat.r.gway_total_rx, hdr->data_length);
 		else
-			sys->stat.r.gway_total_tx += hdr->data_length;
+			uatomic_add(&sys->stat.r.gway_total_tx, hdr->data_length);
 
 		switch (hdr->opcode) {
 		case SD_OP_READ_OBJ:
-			sys->stat.r.gway_total_read_nr++;
+			uatomic_inc(&sys->stat.r.gway_total_read_nr);
 			break;
 		case SD_OP_WRITE_OBJ:
 		case SD_OP_CREATE_AND_WRITE_OBJ:
-			sys->stat.r.gway_total_write_nr++;
+			uatomic_inc(&sys->stat.r.gway_total_write_nr);
 			break;
 		case SD_OP_DISCARD_OBJ:
-			sys->stat.r.gway_total_remove_nr++;
+			uatomic_inc(&sys->stat.r.gway_total_remove_nr);
 			break;
 		}
 	} else if (hdr->opcode == SD_OP_FLUSH_VDI) {
-		sys->stat.r.gway_total_nr++;
-		sys->stat.r.gway_active_nr++;
-		sys->stat.r.gway_total_flush_nr++;
+		uatomic_inc(&sys->stat.r.gway_total_nr);
+		uatomic_inc(&sys->stat.r.gway_active_nr);
+		uatomic_inc(&sys->stat.r.gway_total_flush_nr);
 	}
 }
 
-static main_fn inline void stat_request_end(struct request *req)
+static inline void stat_request_end(struct request *req)
 {
 	struct sd_req *hdr = &req->rq;
 
@@ -519,11 +612,11 @@ static main_fn inline void stat_request_end(struct request *req)
 		return;
 
 	if (is_peer_op(req->op))
-		sys->stat.r.peer_active_nr--;
+		uatomic_dec(&sys->stat.r.peer_active_nr);
 	else if (is_gateway_op(req->op))
-		sys->stat.r.gway_active_nr--;
+		uatomic_dec(&sys->stat.r.gway_active_nr);
 	else if (hdr->opcode == SD_OP_FLUSH_VDI)
-		sys->stat.r.gway_active_nr--;
+		uatomic_dec(&sys->stat.r.gway_active_nr);
 }
 
 void queue_request(struct request *req)
@@ -868,10 +961,9 @@ main_fn void put_request(struct request *req)
 	stat_request_end(req);
 
 	if (req->local) {
-		if (req->local_done) {
-			req->local_done(req);
-			free_local_request(req);
-		} else
+		if (req->local_done)
+			finish_local_request(req);
+		else
 			eventfd_xwrite(req->local_req_efd, 1);
 	} else {
 		if (ci->conn.dead) {

@@ -380,7 +380,7 @@ static int register_vdi(struct nofuse_namespace *ns, bool unregister)
 
 static void issue_refresh_read(struct nofuse_namespace *ns);
 
-/* Runs on the sheepdog main thread (put_request()). */
+/* Request completion callback, see exec_local_req_cb() */
 static void refresh_inode_done(struct request *req)
 {
 	struct nofuse_namespace *ns = req->local_done_arg;

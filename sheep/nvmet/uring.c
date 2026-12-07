@@ -7,8 +7,10 @@
  * (already-asynchronous) local request pipeline via
  * sd_read_object_async()/sd_write_object_async(), so no thread ever
  * blocks waiting for the cluster round-trip. Completions arrive on
- * the sheepdog main thread and are handed to the connection's own
- * io_uring loop (queue.c:queue_thread(), running on ep->pthread) via
+ * the sheepdog main thread or, mostly, directly on the gateway worker
+ * which processed the request (see local_gateway_work() in
+ * sheep/request.c), possibly several of them concurrently, and are
+ * handed to the connection's own io_uring loop (queue.c:queue_thread(), running on ep->pthread) via
  * ep->io_evtfd, so that ep/qes_map state continues to be touched
  * only from ep->pthread.
  *
@@ -48,7 +50,7 @@ static void uring_io_finish(struct ep_qe *qe, uint64_t oid,
 	}
 }
 
-/* Runs on the sheepdog main thread (put_request()). */
+/* Request completion callback, see the comment at the top of this file. */
 static void uring_io_done(struct request *req)
 {
 	struct ep_qe *qe = req->local_done_arg;
@@ -112,8 +114,7 @@ static void uring_inode_write_done(struct request *req);
 static void uring_write_object_complete(struct request *req);
 
 /*
- * Runs on the sheepdog main thread (refresh_inode_done() in nofuse.c),
- * once the shared namespace inode refresh this chunk was waiting for
+ * Runs from refresh_inode_done() in nofuse.c, once the shared namespace inode refresh this chunk was waiting for
  * has completed and qe->ns->inode has been updated.
  */
 static void uring_refresh_done(struct nofuse_refresh_waiter *w, int result)
@@ -209,8 +210,7 @@ static void uring_refresh_and_retry(struct ep_qe *qe, uint64_t idx, off_t off,
 }
 
 /*
- * Runs on the sheepdog main thread (put_request()), once the async
- * inode-index write kicked off by uring_write_object_complete() below
+ * Request completion callback, once the async inode-index write kicked off by uring_write_object_complete() below
  * has finished.
  */
 static void uring_inode_write_done(struct request *req)
@@ -268,12 +268,13 @@ static void uring_inode_write_done(struct request *req)
 }
 
 /*
- * Runs on the sheepdog main thread (put_request()). sd_inode_write_vid()
- * (like sd_write_object()) calls the blocking, worker-thread-only
- * exec_local_req(), which would deadlock the single-threaded main
- * reactor if called from here -- so the inode-index update has to go
- * through sd_write_object_async() like everything else in this file,
- * not through sd_inode_write_vid().
+ * Request completion callback, run on the main thread or a gateway
+ * worker. sd_inode_write_vid() (like sd_write_object()) calls the
+ * blocking exec_local_req(), which would deadlock the single-threaded
+ * main reactor if called from there, and tie up a gateway worker
+ * waiting for the main thread otherwise -- so the inode-index update
+ * has to go through sd_write_object_async() like everything else in
+ * this file, not through sd_inode_write_vid().
  */
 static void uring_write_object_complete(struct request *req)
 {

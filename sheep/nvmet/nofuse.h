@@ -330,9 +330,10 @@ struct nofuse_namespace {
 
 /*
  * Someone waiting for an inode refresh of a namespace to complete,
- * see refresh_inode_async_wait(). ->done() runs on the sheepdog main
- * thread, without inode_lock held, with the result of the refresh
- * read; ns->inode has already been updated on success.
+ * see refresh_inode_async_wait(). ->done() runs from the completion
+ * of the refresh read (on the main thread or a gateway worker, see
+ * exec_local_req_cb()), without inode_lock held, with the result of the
+ * refresh read; ns->inode has already been updated on success.
  */
 struct nofuse_refresh_waiter {
 	struct list_node node;
