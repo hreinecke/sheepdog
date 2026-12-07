@@ -52,12 +52,15 @@ static int vdi_refresh_inode(struct nofuse_namespace *ns)
 	return ret;
 }
 
-static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
+/*
+ * Write 'data_len' bytes at byte offset 'pos' of 'ns' synchronously,
+ * creating (or copying on write) data objects as needed. 'tag' is only
+ * for messages. Returns an NVMe status.
+ */
+static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
+			 int tag, uint8_t *data, size_t data_len, off_t pos)
 {
 	int ret;
-	uint8_t *data = qe->data;
-	size_t data_len = qe->data_len;
-	off_t pos = qe->data_pos;
 
 	while (data_len) {
 		uint64_t idx = pos / SD_DATA_OBJ_SIZE;
@@ -72,18 +75,18 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 			old_oid = 0;
 			create = false;
 
-			sd_mutex_lock(&qe->ns->inode_lock);
-			inode_vid = qe->ns->inode->header.vdi_id;
-			data_vid = sd_inode_get_vid(qe->ns->inode, idx);
+			sd_mutex_lock(&ns->inode_lock);
+			inode_vid = ns->inode->header.vdi_id;
+			data_vid = sd_inode_get_vid(ns->inode, idx);
 			is_writeable = (inode_vid == data_vid);
-			sd_mutex_unlock(&qe->ns->inode_lock);
+			sd_mutex_unlock(&ns->inode_lock);
 			if (!data_vid)
 				create = true;
 			else if (!is_writeable) {
 				create = true;
 				old_oid = vid_to_data_oid(data_vid, idx);
 			}
-			oid = vid_to_data_oid(qe->ns->vid, idx);
+			oid = vid_to_data_oid(ns->vid, idx);
 			ret = sd_write_object_tgt(oid, old_oid, (char *)data,
 						  len, off, create);
 			if (ret == SD_RES_NO_OBJ && !create) {
@@ -95,8 +98,8 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 				 */
 				ctrl_info(ep, "tag %d VDI %"PRIx32" idx %"PRIx64
 					  " object gone, refreshing",
-					  qe->tag, qe->ns->vid, idx);
-				ret = vdi_refresh_inode(qe->ns);
+					  tag, ns->vid, idx);
+				ret = vdi_refresh_inode(ns);
 				if (ret != SD_RES_SUCCESS)
 					break;
 				ret = SD_RES_NO_OBJ;
@@ -105,53 +108,53 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 			if (ret != SD_RES_INODE_INVALIDATED)
 				break;
 			if (sys->all_nodes_optimized) {
-				refresh_inode_async(qe->ns);
+				refresh_inode_async(ns);
 				return NVME_SC_CTRL_PATH_ERROR;
 			}
 			ctrl_info(ep, "tag %d VDI %"PRIx32" idx %"PRIx64
 				  " inode invalidated",
-				  qe->tag, qe->ns->vid, idx);
-			ret = vdi_refresh_inode(qe->ns);
+				  tag, ns->vid, idx);
+			ret = vdi_refresh_inode(ns);
 			if (ret != SD_RES_SUCCESS)
 				break;
 		}
 		if (ret != SD_RES_SUCCESS) {
 			ctrl_err(ep, "tag %d VDI oid %"PRIx64
 				 " off %lu size %lu write error %s",
-				 qe->tag, oid, off, len, sd_strerror(ret));
+				 tag, oid, off, len, sd_strerror(ret));
 			return ret == SD_RES_INODE_INVALIDATED ?
 				NVME_SC_CMD_INTERRUPTED : NVME_SC_INTERNAL;
 		}
 		if (create) {
-			sd_mutex_lock(&qe->ns->inode_lock);
-			sd_inode_set_vid(qe->ns->inode, idx, inode_vid);
-			sd_mutex_unlock(&qe->ns->inode_lock);
+			sd_mutex_lock(&ns->inode_lock);
+			sd_inode_set_vid(ns->inode, idx, inode_vid);
+			sd_mutex_unlock(&ns->inode_lock);
 			for (retry = 0; retry < INODE_MAX_RETRY; retry++) {
-				ret = sd_inode_write_vid(qe->ns->inode, idx,
-							 qe->ns->vid,
-							 qe->ns->vid,
+				ret = sd_inode_write_vid(ns->inode, idx,
+							 ns->vid,
+							 ns->vid,
 							 SD_FLAG_CMD_TGT,
 							 false, false);
 				if (ret != SD_RES_INODE_INVALIDATED)
 					break;
 				ctrl_info(ep, "tag %d VDI %"PRIx32
 					  " idx %"PRIx64" inode invalidated",
-					  qe->tag, qe->ns->vid, idx);
+					  tag, ns->vid, idx);
 				if (sys->all_nodes_optimized) {
-					refresh_inode_async(qe->ns);
+					refresh_inode_async(ns);
 					return NVME_SC_CTRL_PATH_ERROR;
 				}
-				ret = vdi_refresh_inode(qe->ns);
+				ret = vdi_refresh_inode(ns);
 				if (ret != SD_RES_SUCCESS)
 					break;
 			}
 			if (ret != SD_RES_SUCCESS) {
-				sd_mutex_lock(&qe->ns->inode_lock);
-				sd_inode_set_vid(qe->ns->inode, idx, 0);
-				sd_mutex_unlock(&qe->ns->inode_lock);
+				sd_mutex_lock(&ns->inode_lock);
+				sd_inode_set_vid(ns->inode, idx, 0);
+				sd_mutex_unlock(&ns->inode_lock);
 				ctrl_err(ep, "tag %d VDI %"PRIx32
 					 " idx %"PRIx64" failed to update inode: %s",
-					 qe->tag, qe->ns->vid, idx,
+					 tag, ns->vid, idx,
 					 sd_strerror(ret));
 				return ret == SD_RES_INODE_INVALIDATED ?
 					NVME_SC_CMD_INTERRUPTED :
@@ -164,6 +167,12 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 		data_len -= len;
 	}
 	return NVME_SC_SUCCESS;
+}
+
+static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
+{
+	return ns_write_sync(ep, qe->ns, qe->tag, qe->data, qe->data_len,
+			     qe->data_pos);
 }
 
 static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
@@ -301,40 +310,79 @@ static int ns_discard_objects(struct nofuse_queue *ep,
 	return NVME_SC_SUCCESS;
 }
 
-/* Discard the whole data objects within bytes [start, end) of 'ns' */
+/*
+ * Zero bytes [start, end) of 'ns', which lie within a single data object.
+ * Nothing to do if the object doesn't exist, as it reads as zero anyway.
+ */
+static int ns_zero_partial(struct nofuse_queue *ep,
+			   struct nofuse_namespace *ns,
+			   uint64_t start, uint64_t end)
+{
+	uint32_t data_vid;
+	uint8_t *zeroes;
+	int ret;
+
+	sd_mutex_lock(&ns->inode_lock);
+	data_vid = sd_inode_get_vid(ns->inode, start / SD_DATA_OBJ_SIZE);
+	sd_mutex_unlock(&ns->inode_lock);
+	if (!data_vid)
+		return NVME_SC_SUCCESS;
+
+	zeroes = xcalloc(1, end - start);
+	ret = ns_write_sync(ep, ns, -1, zeroes, end - start, start);
+	free(zeroes);
+	return ret;
+}
+
+/*
+ * Deallocate bytes [start, end) of 'ns': discard the data objects covered
+ * completely, and zero the partial ones at either end, as we advertise
+ * deallocated blocks to read as zero (DLFEAT, see handle_identify_ns()).
+ */
 static int ns_discard_extent(struct nofuse_queue *ep,
 			     struct nofuse_namespace *ns,
 			     uint64_t start, uint64_t end)
 {
-	uint32_t idx = round_up(start, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
-	uint32_t idx_end = round_down(end, SD_DATA_OBJ_SIZE) / SD_DATA_OBJ_SIZE;
+	uint64_t head_end = min(end, round_up(start, SD_DATA_OBJ_SIZE));
+	uint64_t tail_start = max(head_end, round_down(end, SD_DATA_OBJ_SIZE));
+	uint32_t idx = head_end / SD_DATA_OBJ_SIZE;
+	uint32_t idx_end = tail_start / SD_DATA_OBJ_SIZE;
+	int ret;
 
-	/* An extent within a single object has idx > idx_end */
-	if (idx >= idx_end)
-		return NVME_SC_SUCCESS;
-	return ns_discard_objects(ep, ns, idx, idx_end);
+	if (start < head_end) {
+		ret = ns_zero_partial(ep, ns, start, head_end);
+		if (ret != NVME_SC_SUCCESS)
+			return ret;
+	}
+	if (idx < idx_end) {
+		ret = ns_discard_objects(ep, ns, idx, idx_end);
+		if (ret != NVME_SC_SUCCESS)
+			return ret;
+	}
+	if (tail_start < end)
+		return ns_zero_partial(ep, ns, tail_start, end);
+	return NVME_SC_SUCCESS;
 }
 
 /*
  * Dataset Management (deallocate) for the 'nr_ranges' range descriptors
  * of a command, shared by both namespace backends. Returns an NVMe status.
  *
- * Only data objects which are covered completely get discarded: sheepdog
- * has no way to punch a hole inside an object, and a VDI already reads
- * unwritten objects as zero, so removing a fully covered object is
- * exactly equivalent to (and cheaper than) writing zeroes over it. Any
- * partial object at either end is left untouched: discard is advisory, so
- * silently keeping that data is always a valid response -- rejecting the
- * whole command outright (as opposed to just not acting on the part we
- * can't) is not, and reliably produces I/O errors on the host.
+ * Data objects which are covered completely get removed: a VDI reads
+ * missing objects as zero, so that is equivalent to (and much cheaper
+ * than) writing zeroes over them. Sheepdog has no way to punch a hole
+ * inside an object, though, so the partial objects at either end get
+ * zeroes written over the range instead: we advertise deallocated blocks
+ * to read as zero (DLFEAT). Rejecting unaligned ranges is no option: the
+ * spec doesn't allow it, and the host would see I/O errors.
  *
  * Hosts don't necessarily align ranges to objects, whatever NPDG/NPDA say:
  * Linux, for one, ignores those, uses the logical block size as discard
  * granularity, and splits a large discard into pieces of DMRSL at
  * arbitrary block boundaries (see handle_identify_ctrl_nvm()). So
  * coalesce adjacent ranges first -- such pieces often arrive merged into
- * one command -- lest an object split across two of them never gets
- * discarded.
+ * one command -- lest an object split across two of them gets zeroed in
+ * two halves instead of removed.
  */
 int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 		      const struct nvme_dsm_range *range, int nr_ranges)

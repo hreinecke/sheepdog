@@ -388,17 +388,18 @@ static int handle_identify_ctrl_nvm(struct nofuse_queue *ep,
 
 	/*
 	 * DMRL is a direct (not 0's based) range count; 255 is the
-	 * largest an 8-bit field can hold, and uring_submit_dsm() imposes
+	 * largest an 8-bit field can hold, and ns_discard_ranges() imposes
 	 * no smaller restriction.
 	 *
 	 * DMRSL is in logical blocks. Only whole objects get discarded
-	 * (ns_discard_ranges()), but one object's worth is not enough:
+	 * (ns_discard_ranges()), the partial ones at either end of a range
+	 * get zeroes written instead. But one object's worth is not enough:
 	 * hosts needn't align ranges to objects -- Linux ignores NPDG/NPDA
 	 * and splits discards into DMRSL-sized pieces at arbitrary block
 	 * boundaries, so with a one-object limit nearly every piece
-	 * straddles two objects and nothing gets discarded at all. Allow
+	 * straddles two objects, and gets zeroed instead of removed. Allow
 	 * DSM_MAX_OBJECTS objects per range instead: a large discard then
-	 * loses at most the partial objects at the ends of each piece. Not
+	 * only zeroes the partial objects at the ends of each piece. Not
 	 * unlimited, as the objects of a range are removed one by one
 	 * while the queue thread blocks on the discard.
 	 *
@@ -476,12 +477,11 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 		id.nsattr = 1;
 
 	/*
-	 * The namespace is backed by sheepdog data objects (uring_submit_dsm()
-	 * only ever discards whole ones), so advertise that granularity as
-	 * the preferred/only useful deallocate unit -- otherwise the host
-	 * defaults discard_granularity to the logical block size, which
-	 * makes every discard request unaligned to what we can actually act
-	 * on. NPDG/NPDA are 0's based, in logical blocks.
+	 * The namespace is backed by sheepdog data objects, which only get
+	 * removed when a deallocate covers them completely (partial ones are
+	 * zeroed, see ns_discard_ranges()), so advertise that granularity as
+	 * the preferred deallocate unit. Linux ignores it, but other hosts
+	 * may not. NPDG/NPDA are 0's based, in logical blocks.
 	 */
 	id.nsfeat |= NVME_NS_FEAT_THIN | NVME_NS_FEAT_IO_OPT;
 	id.npdg = htole16(SD_DATA_OBJ_SIZE / ns->blksize - 1);
@@ -489,7 +489,10 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 	id.nows = htole16(SD_DATA_OBJ_SIZE / ns->blksize);
 	id.noiob = id.nows;
 
-	/* Deallocated logical blocks read back as all-zero. */
+	/*
+	 * Deallocated logical blocks read back as all-zero: removed objects
+	 * read as zero, and ns_discard_ranges() zeroes partial ones.
+	 */
 	id.dlfeat = 0x1;
 	put_namespace(ns);
 
