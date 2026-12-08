@@ -84,6 +84,46 @@ static void uring_io_done(struct request *req)
 		uring_complete(qe->ep, qe);
 }
 
+/*
+ * Request completion callback for reading a chunk of a namespace, which
+ * always reads our own data object for it first, whatever our cached
+ * inode says: that might be outdated by a data object another node has
+ * created since. Our cached inode only learns about that once we have
+ * processed the invalidation the other node sent (or rather, once the
+ * refresh read it makes us do has completed), but the host may well
+ * read the data back through us before: the other node completes the
+ * write as soon as it has processed the invalidation itself (observed
+ * as zeroes read back right after the first write to an object).
+ *
+ * Whereas the data object of a write which has completed exists by now:
+ * it is created before the inode is updated. So if our own data object
+ * doesn't exist, this chunk hasn't been written to through this VDI,
+ * and it reads as zeroes -- or from the object of the parent of a clone
+ * our cached inode refers to instead. That one is still current: the
+ * only update to such an entry is replacing it with our own.
+ */
+static void uring_read_own_done(struct request *req)
+{
+	struct ep_qe *qe = req->local_done_arg;
+	uint64_t oid = req->rq.obj.oid;
+	uint64_t idx = data_oid_to_idx(oid);
+	uint32_t data_vid;
+
+	if (req->rp.result == SD_RES_NO_OBJ) {
+		sd_mutex_lock(&qe->ns->inode_lock);
+		data_vid = sd_inode_get_vid(qe->ns->inode, idx);
+		sd_mutex_unlock(&qe->ns->inode_lock);
+		if (data_vid && data_vid != oid_to_vid(oid)) {
+			sd_read_object_async(vid_to_data_oid(data_vid, idx),
+					     req->data, req->data_length,
+					     req->rq.obj.offset,
+					     uring_io_done, qe);
+			return;
+		}
+	}
+	uring_io_done(req);
+}
+
 static void uring_write_retry_done(struct request *req)
 {
 	struct ep_qe *qe = req->local_done_arg;
@@ -118,7 +158,6 @@ struct uring_refresh_ctx {
 	char *data;
 	size_t len;
 	bool is_inode_write;
-	bool is_read;
 };
 
 static void uring_inode_write_done(struct request *req);
@@ -141,26 +180,6 @@ static void uring_refresh_done(struct nofuse_refresh_waiter *w, int result)
 		free(ctx);
 		if (refcount_dec(&qe->async_pending) == 0)
 			uring_complete(qe->ep, qe);
-		return;
-	}
-
-	if (ctx->is_read) {
-		uint32_t data_vid;
-
-		sd_mutex_lock(&qe->ns->inode_lock);
-		data_vid = sd_inode_get_vid(qe->ns->inode, ctx->idx);
-		sd_mutex_unlock(&qe->ns->inode_lock);
-		if (data_vid) {
-			uint64_t oid = vid_to_data_oid(data_vid, ctx->idx);
-
-			sd_read_object_async(oid, ctx->data, ctx->len,
-					     ctx->off, uring_io_done, qe);
-		} else {
-			memset(ctx->data, 0, ctx->len);
-			if (refcount_dec(&qe->async_pending) == 0)
-				uring_complete(qe->ep, qe);
-		}
-		free(ctx);
 		return;
 	}
 
@@ -198,8 +217,7 @@ static void uring_refresh_done(struct nofuse_refresh_waiter *w, int result)
 }
 
 static void uring_refresh_and_retry(struct ep_qe *qe, uint64_t idx, off_t off,
-				    char *data, size_t len, bool is_inode_write,
-				    bool is_read)
+				    char *data, size_t len, bool is_inode_write)
 {
 	struct uring_refresh_ctx *ctx = xmalloc(sizeof(*ctx));
 
@@ -210,7 +228,6 @@ static void uring_refresh_and_retry(struct ep_qe *qe, uint64_t idx, off_t off,
 	ctx->data = data;
 	ctx->len = len;
 	ctx->is_inode_write = is_inode_write;
-	ctx->is_read = is_read;
 
 	/*
 	 * Shares a single full inode refresh with every other chunk on
@@ -240,7 +257,7 @@ static void uring_inode_write_done(struct request *req)
 			qe->async_status = NVME_SC_CTRL_PATH_ERROR;
 			goto out;
 		}
-		uring_refresh_and_retry(qe, idx, 0, NULL, 0, true, false);
+		uring_refresh_and_retry(qe, idx, 0, NULL, 0, true);
 		return;
 	}
 	/*
@@ -304,8 +321,7 @@ static void uring_write_object_complete(struct request *req)
 			goto out_done;
 		}
 		uring_refresh_and_retry(qe, idx, req->rq.obj.offset,
-					req->data, req->data_length, false,
-					false);
+					req->data, req->data_length, false);
 		return;
 	}
 	if (req->rp.result == SD_RES_NO_OBJ &&
@@ -326,8 +342,7 @@ static void uring_write_object_complete(struct request *req)
 			  " idx %"PRIx64" object gone, refreshing",
 			  qe->tag, qe->ns->vid, idx);
 		uring_refresh_and_retry(qe, idx, req->rq.obj.offset,
-					req->data, req->data_length, false,
-					false);
+					req->data, req->data_length, false);
 		return;
 	}
 	if (req->rp.result != SD_RES_SUCCESS) {
@@ -420,13 +435,11 @@ static int uring_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 		return NVME_SC_SUCCESS;
 
 	/*
-	 * One reference per chunk, plus one held by this loop: chunks
-	 * completed synchronously below (sparse, or failed with a path
-	 * error) just drop theirs, and the loop's own reference keeps the
-	 * asynchronous ones from completing the command before every
-	 * chunk has been accounted for. Only once nothing is in flight
-	 * may we return a final status -- the caller then sends the
-	 * response and releases the tag, freeing qe->data.
+	 * One reference per chunk, plus one held by this loop, which keeps
+	 * chunks completing early from completing the command before every
+	 * chunk has been submitted. Only once nothing is in flight may we
+	 * return a final status -- the caller then sends the response and
+	 * releases the tag, freeing qe->data.
 	 */
 	refcount_set(&qe->async_pending,
 		     (pos + data_len - 1) / SD_DATA_OBJ_SIZE -
@@ -437,42 +450,15 @@ static int uring_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 		uint32_t idx = pos / SD_DATA_OBJ_SIZE;
 		off_t off = pos % SD_DATA_OBJ_SIZE;
 		size_t len = min(data_len, SD_DATA_OBJ_SIZE - off);
-		uint64_t oid;
-		uint32_t data_vid;
+		uint32_t inode_vid;
 
+		/* See uring_read_own_done() */
 		sd_mutex_lock(&qe->ns->inode_lock);
-		data_vid = sd_inode_get_vid(qe->ns->inode, idx);
+		inode_vid = qe->ns->inode->header.vdi_id;
 		sd_mutex_unlock(&qe->ns->inode_lock);
-		if (data_vid) {
-			oid = vid_to_data_oid(data_vid, idx);
-			sd_read_object_async(oid, (char *)data, len,
-					     off, uring_io_done, qe);
-		} else if (is_refresh_required(qe->ns->vid)) {
-			/*
-			 * Our cached inode is known stale (we're marked
-			 * invalidated): idx might actually have been created
-			 * since we last synced, so trusting "unowned" here
-			 * could hand back zeros for data that really exists.
-			 * Refresh and recheck before deciding. Reads that
-			 * aren't marked stale skip this (common sparse-read
-			 * fast path, no round trip) since in that case our
-			 * cache genuinely has no reason to be wrong.
-			 */
-			if (sys->all_nodes_optimized) {
-				refresh_inode_async(qe->ns);
-				uatomic_cmpxchg(&qe->async_status,
-						NVME_SC_SUCCESS,
-						NVME_SC_CTRL_PATH_ERROR);
-				refcount_dec(&qe->async_pending);
-			} else {
-				uring_refresh_and_retry(qe, idx, off,
-							(char *)data, len,
-							false, true);
-			}
-		} else {
-			memset(data, 0, len);
-			refcount_dec(&qe->async_pending);
-		}
+		sd_read_object_async(vid_to_data_oid(inode_vid, idx),
+				     (char *)data, len, off,
+				     uring_read_own_done, qe);
 		data += len;
 		pos += len;
 		data_len -= len;

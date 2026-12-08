@@ -298,8 +298,13 @@ static int gateway_replication_read(struct request *req)
 		if (ret == SD_RES_SUCCESS)
 			goto out;
 
-		sd_err("local read %016"PRIx64" failed, %s", oid,
-		       sd_strerror(ret));
+		/* Just a sparse object, normally, see uring_read_own_done() */
+		if (ret == SD_RES_NO_OBJ)
+			sd_debug("local read %016"PRIx64" failed, %s", oid,
+				 sd_strerror(ret));
+		else
+			sd_err("local read %016"PRIx64" failed, %s", oid,
+			       sd_strerror(ret));
 		break;
 	}
 

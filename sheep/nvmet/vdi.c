@@ -172,6 +172,20 @@ static int vdi_submit_write(struct nofuse_queue *ep, struct ep_qe *qe)
 			     qe->data_pos);
 }
 
+/* Like sd_read_object(), but quietly, as SD_RES_NO_OBJ isn't an error here */
+static int vdi_read_object(uint64_t oid, char *data, unsigned int len,
+			   uint64_t offset)
+{
+	struct sd_req hdr;
+
+	sd_init_req(&hdr, SD_OP_READ_OBJ);
+	hdr.data_length = len;
+	hdr.obj.oid = oid;
+	hdr.obj.offset = offset;
+
+	return exec_local_req(&hdr, data);
+}
+
 static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 {
 	uint8_t *data = qe->data;
@@ -183,47 +197,30 @@ static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 		unsigned int idx = pos / SD_DATA_OBJ_SIZE;
 		off_t off = pos % SD_DATA_OBJ_SIZE;
 		size_t len = min(data_len, SD_DATA_OBJ_SIZE - off);
-		uint64_t oid = vid_to_data_oid(qe->ns->vid, idx);
-		uint32_t data_vid;
+		uint32_t inode_vid, data_vid;
+		uint64_t oid;
 
+		/*
+		 * Our own data object first, whatever our cached inode
+		 * says, then the one of the parent of a clone it refers to,
+		 * if any -- see uring_read_own_done() in uring.c for why.
+		 */
 		sd_mutex_lock(&qe->ns->inode_lock);
-		data_vid = sd_inode_get_vid(qe->ns->inode, idx);
+		inode_vid = qe->ns->inode->header.vdi_id;
 		sd_mutex_unlock(&qe->ns->inode_lock);
-		if (!data_vid && is_refresh_required(qe->ns->vid)) {
-			/*
-			 * Our cached inode is known stale (we're marked
-			 * invalidated): idx might have been created since we
-			 * last synced, so trusting "unowned" here could hand
-			 * back zeros for data that really exists. Refresh
-			 * and recheck before deciding -- see uring.c's
-			 * equivalent fix for the full story (observed as
-			 * mkfs.xfs CRC errors with no I/O error anywhere).
-			 */
-			ctrl_info(ep, "tag %d VDI %"PRIx32
-				  " idx %u inode invalidated, %s",
-				  qe->tag, qe->ns->vid, idx,
-				  sys->all_nodes_optimized ?
-				  "aborting" : "refreshing");
-			if (sys->all_nodes_optimized) {
-				refresh_inode_async(qe->ns);
-				return NVME_SC_CTRL_PATH_ERROR;
-			}
-			ret = vdi_refresh_inode(qe->ns);
-			if (ret != SD_RES_SUCCESS) {
-				ctrl_err(ep, "tag %d VDI %"PRIx32
-					 " idx %u inode refresh failed: %s",
-					 qe->tag, qe->ns->vid, idx,
-					 sd_strerror(ret));
-				return sd_res_to_nvme_status(ret);
-			}
+		oid = vid_to_data_oid(inode_vid, idx);
+		ret = vdi_read_object(oid, (char *)data, len, off);
+		if (ret == SD_RES_NO_OBJ) {
 			sd_mutex_lock(&qe->ns->inode_lock);
 			data_vid = sd_inode_get_vid(qe->ns->inode, idx);
 			sd_mutex_unlock(&qe->ns->inode_lock);
+			if (data_vid && data_vid != inode_vid) {
+				oid = vid_to_data_oid(data_vid, idx);
+				ret = vdi_read_object(oid, (char *)data, len,
+						      off);
+			}
 		}
-		if (data_vid) {
-			oid = vid_to_data_oid(data_vid, idx);
-			ret = sd_read_object(oid, (char *)data, len, off);
-		} else {
+		if (ret == SD_RES_NO_OBJ) {
 			memset(data, 0, len);
 			ret = SD_RES_SUCCESS;
 		}
