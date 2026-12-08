@@ -700,6 +700,17 @@ static int handle_identify(struct nofuse_queue *ep, struct ep_qe *qe,
 		}
 		ctrl_err(ep, "unsupported identify ctrl csi %u", csi);
 		return NVME_SC_BAD_ATTRIBUTES | NVME_SC_DNR;
+	case NVME_ID_CNS_NS_ACTIVE_LIST_CS:
+		if (csi == 0) {
+			id_len = handle_identify_ns_active_list(ep, nsid,
+								qe->data,
+								qe->data_len);
+			if (id_len < 0)
+				return NVME_SC_INTERNAL;
+			break;
+		}
+		ctrl_err(ep, "unsupported identify ctrl csi %u", csi);
+		return NVME_SC_BAD_ATTRIBUTES | NVME_SC_DNR;
 	case NVME_ID_CNS_NS_CS_INDEP:
 		id_len = handle_identify_cs_indep_ns(ep, nsid,
 						     qe->data, qe->data_len);
