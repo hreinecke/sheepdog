@@ -3001,7 +3001,7 @@ static int etcd_join(const struct sd_node *myself,
 		if (ret == -EEXIST)
 			sd_err("Previous etcd key exist, shoot myself. Please "
 			       "wait for %d seconds to join me again.",
-			       DIV_ROUND_UP(etcd_timeout, 1000));
+			       etcd_timeout);
 		exit(1);
 	}
 	cinfo_obj = json_object_new_object();
