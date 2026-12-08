@@ -520,8 +520,13 @@ static void queue_gateway_request(struct request *req)
 	struct sd_req *hdr = &req->rq;
 
 	sd_debug("%s %016" PRIx64, op_name(req->op), hdr->obj.oid);
-	if (is_access_local(req, hdr->obj.oid))
-		req->local_oid = hdr->obj.oid;
+	/*
+	 * Decide afresh on every attempt: a requeued request may have been
+	 * local under the epoch it was first queued in, but not any more.
+	 * Waiting for recovery of an object this node doesn't hold would
+	 * have it recovered here, see oid_in_recovery().
+	 */
+	req->local_oid = is_access_local(req, hdr->obj.oid) ? hdr->obj.oid : 0;
 
 	if (req->local_oid)
 		if (request_in_recovery(req))

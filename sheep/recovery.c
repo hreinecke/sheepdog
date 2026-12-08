@@ -804,6 +804,19 @@ static void direct_queue_recovery_work(uint64_t oid)
 	queue_work(sys->recovery_wqueue, &rw->work);
 }
 
+/* Whether this node holds a copy of oid in the given configuration */
+static bool oid_held_locally(struct vnode_info *vinfo, uint64_t oid)
+{
+	const struct sd_vnode *obj_vnodes[SD_MAX_COPIES];
+	int nr_copies = get_obj_copy_number(oid, vinfo->nr_zones);
+
+	oid_to_vnodes(oid, &vinfo->vroot, nr_copies, obj_vnodes);
+	for (int i = 0; i < nr_copies; i++)
+		if (obj_vnodes[i] && vnode_is_local(obj_vnodes[i]))
+			return true;
+	return false;
+}
+
 main_fn bool oid_in_recovery(uint64_t oid)
 {
 	struct recovery_info *rinfo = main_thread_get(current_rinfo);
@@ -813,6 +826,19 @@ main_fn bool oid_in_recovery(uint64_t oid)
 		return false;
 
 	cur = rinfo->cur_vinfo;
+
+	/*
+	 * Nothing to recover if this node doesn't hold the object (any more).
+	 * Recovering it anyway would link a stale copy of it back in place
+	 * (from this node's own stale directory, if it held the object at
+	 * the previous epoch): the copy wouldn't get any writes, and would
+	 * be taken for an up to date one once this node holds the object
+	 * again.
+	 */
+	if (!oid_held_locally(cur, oid)) {
+		sd_debug("%016" PRIx64 " is not held by this node", oid);
+		return false;
+	}
 	if (sd_store->exist(oid, local_ec_index(cur, oid))) {
 		sd_debug("the object %016" PRIx64 " is already recovered", oid);
 		return false;
