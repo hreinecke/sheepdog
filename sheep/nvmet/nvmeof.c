@@ -1178,15 +1178,17 @@ out_fail:
  * the host this controller has a volatile write cache -- true when
  * sheep runs with nosync, ie writes land in the page cache of every
  * replica without O_SYNC. Writes still only complete once every replica
- * has acknowledged them, so the cache is coherent: what flush would have
- * to do is force the replicas' page caches out to disk. It currently
- * doesn't (see commit "sheep/nvmet: do not call 'sync' on flush"), it
- * just completes.
+ * has acknowledged them, so the cache is coherent: flush only has to force
+ * the page cache out to disk, which store_sync() does for this node's
+ * object store. Without a volatile write cache every write is synchronous
+ * already, and there is nothing to flush.
  *
- * The response still goes the long way, through a work item on
- * sys->nvmet_flush_wqueue, so that syncing can be plugged in as the
- * work's ->fn() without blocking the queue thread. ->done() runs on the
- * main thread (see lib/work.c), not on this qe's ep->pthread, and
+ * store_sync() can block for a long time under sustained write load, so
+ * it runs as the ->fn() of a work item on sys->nvmet_flush_wqueue (a
+ * dedicated worker thread, see its doc comment in sheep_priv.h), not on
+ * the queue thread. Without anything to sync the response still takes
+ * the same way, through ->done(), to keep a single path. ->done() runs
+ * on the main thread (see lib/work.c), not on this qe's ep->pthread, and
  * uring.c's doc comment documents the invariant that ep/qes_map state
  * must only be touched from ep->pthread. So ->done() can't send the
  * response itself; it hands qe back to ep->pthread via queue_defer_qe(),
@@ -1197,6 +1199,11 @@ struct flush_work {
 	struct work work;
 	struct ep_qe *qe;
 };
+
+static void flush_work_fn(struct work *work)
+{
+	store_sync();
+}
 
 static void flush_work_done(struct work *work)
 {
@@ -1212,6 +1219,8 @@ static void flush_complete(void *data)
 	struct flush_work *fw = xzalloc(sizeof(*fw));
 
 	fw->qe = data;
+	if (fw->qe->ep->ctrl->subsys->wce)
+		fw->work.fn = flush_work_fn;
 	fw->work.done = flush_work_done;
 	queue_work(sys->nvmet_flush_wqueue, &fw->work);
 }
