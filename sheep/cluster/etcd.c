@@ -1953,7 +1953,8 @@ static struct etcd_lock_entry *etcd_lock_create(uint32_t lock_id,
 	snprintf(lock->key, MAX_NODE_STR_LEN,
 		 DEFAULT_BASE CLUSTER_ZNODE LOCK_ZNODE "%u/%u",
 		 lock_id, lock_tag);
-	sem_init(&lock->wait_wakeup, 0, 1);
+	/* Posted by etcd_lock_wakeup() once the lock is ours */
+	sem_init(&lock->wait_wakeup, 0, 0);
 	lock->current = false;
 	sd_mutex_lock(&etcd_lock_mutex);
 
@@ -1969,44 +1970,56 @@ static struct etcd_lock_entry *etcd_lock_create(uint32_t lock_id,
 	return lock;
 }
 
+/*
+ * Whether the claim 'lock' is the oldest one for its lock id, ie whether
+ * this node holds the lock now. Claims are ordered by the create revision
+ * of their keys: the lock tags are random, so ordering by key would let a
+ * later claim overtake the one holding the lock.
+ */
+static bool etcd_lock_is_first(struct etcd_ctx *ctx,
+			       struct etcd_lock_entry *lock)
+{
+	struct etcd_kv *kvs, *first = NULL;
+	char prefix[MAX_NODE_STR_LEN];
+	bool ret;
+	int i, num_kvs;
+
+	snprintf(prefix, sizeof(prefix),
+		 DEFAULT_BASE CLUSTER_ZNODE LOCK_ZNODE "%u/", lock->lock_id);
+	num_kvs = etcd_kv_range(ctx, prefix, &kvs);
+	if (num_kvs <= 0) {
+		if (num_kvs < 0)
+			sd_err("failed to look up claims of lock %u, error %d",
+			       lock->lock_id, num_kvs);
+		return false;
+	}
+	for (i = 0; i < num_kvs; i++) {
+		if (!first || kvs[i].create_revision < first->create_revision)
+			first = &kvs[i];
+	}
+	ret = !strcmp(first->key, lock->key);
+	etcd_kv_free(kvs, num_kvs);
+	return ret;
+}
+
+/*
+ * Called from the watcher thread for every change of the lock claims:
+ * hand the locks this node is waiting for to their claimants once their
+ * claim is the oldest one; the claim of the previous holder is gone then.
+ */
 static void etcd_lock_wakeup(struct etcd_ctx *ctx, bool deleted)
 {
-	struct etcd_kv *kvs;
-	char key[256] = {};
-	int ret, num_kvs;
-	struct etcd_lock_entry l, *lock;
+	struct etcd_lock_entry *lock;
 
-	strcpy(key, DEFAULT_BASE CLUSTER_ZNODE LOCK_ZNODE);
-	ret = etcd_kv_range(this_ctx, key, &kvs);
-	if (ret <= 0) {
-		if (ret < 0)
-			sd_err("failed to lookup lock range, error %d", ret);
-		return;
-	}
-	num_kvs = ret;
-	/* Check the first entry in the lock claimant list */
-	ret = sscanf(kvs[0].key + strlen(key), "%u/%u",
-		     &l.lock_id, &l.lock_tag);
-	if (ret != 2) {
-		sd_err("parsing error on lock '%s'", kvs[0].key);
-		goto out;
-	}
 	sd_mutex_lock(&etcd_lock_mutex);
-	lock = rb_search(&etcd_lock_tree, &l, rb, lock_cmp);
-	if (lock && !lock->current) {
-		/* We are the current owner */
+	rb_for_each_entry(lock, &etcd_lock_tree, rb) {
+		if (lock->current || !etcd_lock_is_first(ctx, lock))
+			continue;
 		lock->current = true;
-		sd_debug("wakeup lock '%u/%u'",
-			 lock->lock_id, lock->lock_tag);
+		sd_debug("wakeup lock '%u/%u'", lock->lock_id, lock->lock_tag);
 		sem_post(&lock->wait_wakeup);
-	} else {
-		sd_debug("ignoring %s lock '%u/%u'",
-			 lock ? "local" : "remote",
-			 l.lock_id, l.lock_tag);
 	}
 	sd_mutex_unlock(&etcd_lock_mutex);
-out:
-	etcd_kv_free(kvs, num_kvs);
 }
 
 static int etcd_notify(void *msg, size_t msg_len)
@@ -2735,10 +2748,15 @@ static void etcd_event_watch_cb(void *arg, struct etcd_kv *kv)
 
 static uint32_t etcd_lock(uint32_t lock_id)
 {
-	uint32_t lock_tag = random();
-	struct etcd_lock_entry *lock =
-		etcd_lock_create(lock_id, lock_tag);
+	struct etcd_lock_entry *lock;
+	uint32_t lock_tag;
 	int ret;
+
+	/* A lock tag of 0 means failure */
+	do {
+		lock_tag = random();
+	} while (!lock_tag);
+	lock = etcd_lock_create(lock_id, lock_tag);
 
 	if (!lock) {
 		sd_err("failed to acquire lock entry for '%u'", lock_id);
