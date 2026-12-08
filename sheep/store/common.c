@@ -613,10 +613,13 @@ static int __sd_write_object(uint64_t oid, uint64_t cow_oid,
 	else
 		sd_init_req(&hdr, SD_OP_WRITE_OBJ);
 	hdr.flags = SD_FLAG_CMD_WRITE | flags;
+	/* See sd_write_object_async() */
+	if (create && cow_oid)
+		hdr.flags |= SD_FLAG_CMD_COW;
 	hdr.data_length = datalen;
 
 	hdr.obj.oid = oid;
-	hdr.obj.cow_oid = oid;
+	hdr.obj.cow_oid = cow_oid;
 	hdr.obj.offset = offset;
 
 	ret = exec_local_req(&hdr, data);
@@ -665,6 +668,9 @@ int sd_write_object_tgt(uint64_t oid, uint64_t cow_oid,
 }
 
 /*
+ * Creating 'oid' with a 'cow_oid' copies the data of 'cow_oid' (the
+ * object of the parent of a clone) into what isn't written of 'oid'.
+ *
  * 'flags' are the request flags besides SD_FLAG_CMD_WRITE: e.g.
  * SD_FLAG_CMD_TGT to have the request fail with SD_RES_INODE_INVALIDATED
  * if our cached inode needs a refresh first, SD_FLAG_CMD_FUA, or
@@ -682,6 +688,12 @@ void sd_write_object_async(uint64_t oid, uint64_t cow_oid,
 	else
 		sd_init_req(&hdr, SD_OP_WRITE_OBJ);
 	hdr.flags = SD_FLAG_CMD_WRITE | flags;
+	/*
+	 * Without SD_FLAG_CMD_COW, gateway_create_and_write_obj() ignores
+	 * cow_oid, and the rest of the object reads as zeroes.
+	 */
+	if (create && cow_oid)
+		hdr.flags |= SD_FLAG_CMD_COW;
 	hdr.data_length = datalen;
 	hdr.obj.oid = oid;
 	hdr.obj.cow_oid = cow_oid;
