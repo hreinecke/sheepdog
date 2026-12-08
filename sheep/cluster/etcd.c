@@ -2183,6 +2183,12 @@ static void etcd_handle_leave(struct etcd_ctx *ctx,
 		sd_kill_handler(&this_node.node);
 		return;
 	}
+	/*
+	 * A node which left won't unblock the cluster any more: drop its
+	 * block requests, or the ones of the other nodes would wait behind
+	 * them forever.
+	 */
+	block_event_list_del(&leaving);
 	if (!etcd_node_cmp(&leaving, &this_node)) {
 		struct etcd_lock_entry *lock;
 
@@ -2351,6 +2357,19 @@ static void etcd_handle_unblock(struct etcd_ctx *ctx,
 	if (!list_empty(&etcd_block_list) &&
 	    (block = list_first_entry(&etcd_block_list,
 				      typeof(*block), list))) {
+		if (strcmp(block->node_id, unblock.node_id)) {
+			/*
+			 * Only the node at the head can unblock the
+			 * cluster. A node which left with a block request
+			 * still running might send its UNBLOCK after its
+			 * LEAVE removed the request, see etcd_handle_leave().
+			 */
+			sd_warn("UNBLOCK from %s, but %s is blocking, "
+				"ignoring", unblock.node_id, block->node_id);
+			sd_mutex_unlock(&etcd_block_mutex);
+			free(msg);
+			return;
+		}
 		list_del(&block->list);
 		node = etcd_get_node_from_list(block->node_id);
 		if (!node)
