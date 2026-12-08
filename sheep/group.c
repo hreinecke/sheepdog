@@ -46,40 +46,6 @@ static struct vnode_info *current_vnode_info;
 static main_thread(struct list_head *) pending_block_list;
 static main_thread(struct list_head *) pending_notify_list;
 
-/*
- * The current members of the cluster, as a copy the worker threads may look at.
- *
- * current_vnode_info is owned by the main thread, but do_get_vdis() runs in a
- * worker and walks the node list which was handed to it when it was queued.
- * A node can leave while that work is queued or running, and the worker has to
- * be able to tell a node which is simply gone from one which is broken.
- */
-static struct sd_rw_lock cluster_nodes_lock = SD_RW_LOCK_INITIALIZER;
-static struct rb_root cluster_nodes = RB_ROOT;
-
-static main_fn void update_cluster_nodes(const struct rb_root *nroot)
-{
-	struct rb_root nodes = RB_ROOT;
-
-	rb_copy(nroot, struct sd_node, rb, &nodes, node_cmp);
-
-	sd_write_lock(&cluster_nodes_lock);
-	rb_destroy(&cluster_nodes, struct sd_node, rb);
-	cluster_nodes = nodes;
-	sd_rw_unlock(&cluster_nodes_lock);
-}
-
-static bool node_is_member(struct sd_node *node)
-{
-	bool member;
-
-	sd_read_lock(&cluster_nodes_lock);
-	member = rb_search(&cluster_nodes, node, rb, node_cmp) != NULL;
-	sd_rw_unlock(&cluster_nodes_lock);
-
-	return member;
-}
-
 bool wildcard_recovery;
 
 static const char *sd_status_names[] = {
@@ -229,6 +195,25 @@ static main_fn struct vnode_info *set_vnode_info(struct vnode_info *new)
 	call_rcu(&vr->rcu, put_vnode_info_rcu);
 
 	return grab_vnode_info(old);
+}
+
+/*
+ * Whether the node is a current member of the cluster.
+ *
+ * do_get_vdis() runs in a worker and walks the node list which was handed to
+ * it when it was queued.  A node can leave while that work is queued or
+ * running, and the worker has to be able to tell a node which is simply gone
+ * from one which is broken.
+ */
+static bool node_is_member(const struct sd_node *node)
+{
+	struct vnode_info *vinfo = get_vnode_info();
+	bool member;
+
+	member = vinfo && rb_search(&vinfo->nroot, node, rb, node_cmp);
+	put_vnode_info(vinfo);
+
+	return member;
 }
 
 static void recalculate_vnodes(struct rb_root *nroot)
@@ -1226,7 +1211,6 @@ static void update_cluster_info(const struct cluster_info *cinfo,
 	 * of this function in order to release old_vnode_info.
 	 */
 	old_vnode_info = set_vnode_info(alloc_vnode_info(nroot));
-	update_cluster_nodes(nroot);
 
 	if (node_is_local(joined)) {
 		sockfd_cache_add_group(nroot);
@@ -1290,7 +1274,7 @@ static void update_cluster_info(const struct cluster_info *cinfo,
 
 	put_vnode_info(old_vnode_info);
 #ifdef HAVE_NVMET
-	nvmet_notify_node_change();
+	nvmet_notify_node_change(joined, true);
 #endif
 }
 
@@ -1781,7 +1765,6 @@ main_fn void sd_leave_handler(const struct sd_node *left,
 		sys->this_node.nr_vnodes = 0;
 
 	old_vnode_info = set_vnode_info(alloc_vnode_info(nroot));
-	update_cluster_nodes(nroot);
 	if (sys_get_status() == SD_STATUS_OK) {
 		if (is_gateway_only_cluster(nroot)) {
 			sd_info("only gateway nodes are remaining, exiting");
@@ -1801,7 +1784,7 @@ main_fn void sd_leave_handler(const struct sd_node *left,
 
 	remove_node_from_participants(&left->nid);
 #ifdef HAVE_NVMET
-	nvmet_notify_node_change();
+	nvmet_notify_node_change(left, false);
 #endif
 }
 

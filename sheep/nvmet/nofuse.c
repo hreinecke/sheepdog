@@ -46,9 +46,6 @@ bool cmd_debug = true;
 bool port_debug = true;
 
 struct nofuse_context {
-	struct rb_root vroot;
-	struct rb_root nroot;
-	struct sd_mutex root_lock;
 	struct rb_root ns_root;
 	struct sd_mutex ns_lock;
 	struct rb_root subsys_root;
@@ -59,8 +56,6 @@ struct nofuse_context {
 	struct sd_mutex event_lock;
 	int tls_keyring;
 	unsigned int portid;
-	int nr_nodes;
-	int nr_zones;
 	uatomic_bool in_recovery;
 	/*
 	 * Set while register_subsystems() could not read all ACL and
@@ -103,6 +98,9 @@ enum nofuse_event_type {
 struct nofuse_event {
 	struct list_node node;
 	enum nofuse_event_type type;
+	/* NOFUSE_EVENT_NODE_CHANGE: the node which joined or left */
+	struct sd_node sd_node;
+	bool joined;
 	uint32_t vid;
 	uint32_t old_acl;
 	uint32_t new_acl;
@@ -222,13 +220,25 @@ struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 	return ns;
 }
 
-static void update_disc_ports(struct nofuse_context *ctx)
+/*
+ * The number of zones, which is the number of ANA groups as the ANA group of
+ * a namespace is the zone of the first vnode of its VDI object.
+ */
+static int cluster_nr_zones(void)
+{
+	struct vnode_info *vinfo = get_vnode_info();
+	int nr_zones = vinfo ? vinfo->nr_zones : 0;
+
+	put_vnode_info(vinfo);
+	return nr_zones;
+}
+
+static void update_disc_ports(void)
 {
 	unsigned long gen = uatomic_add_return(&genctr, 1);
 	struct nofuse_subsystem *disc_subsys;
 
-	sd_debug("discovery log generation %lu: %d remote ports",
-		 gen, ctx->nr_nodes);
+	sd_debug("discovery log generation %lu", gen);
 
 	/* ACL VDI IDs are never 0, so the discovery subsystem uses ID 0 */
 	disc_subsys = lookup_subsystem_by_id(0);
@@ -236,84 +246,6 @@ static void update_disc_ports(struct nofuse_context *ctx)
 		raise_disc_changed_aen(disc_subsys);
 		put_subsystem(disc_subsys);
 	}
-}
-
-static int lookup_nodes(struct nofuse_context *ctx)
-{
-	int ret, port_changed = 0;
-	unsigned int size, nr_nodes = 0;
-	struct rb_root nodes;
-	struct sd_node *buf = NULL;
-	struct sd_node *ent;
-	struct sd_req req;
-	struct sd_rsp *rsp = (struct sd_rsp *)&req;
-	struct nofuse_subsystem *subsys;
-
-	size = sizeof(*ent) * SD_MAX_NODES;
-	buf = xzalloc(size);
-	sd_init_req(&req, SD_OP_GET_NODE_LIST);
-	req.data_length = size;
-
-	ret = sheep_exec_req(&sys->this_node.nid, &req, buf);
-	if (ret < 0) {
-		sd_err("Failed to execute GET_NODE_LIST: %s", strerror(-ret));
-		goto out;
-	}
-
-	if (ret != SD_RES_SUCCESS) {
-		sd_err("Failed to get node list: %s",
-		       sd_strerror(ret));
-		ret = -ECOMM;
-		goto out;
-	}
-
-	size = rsp->data_length;
-	if (size / sizeof(*ent) == 0)
-		sd_warn("There are no active sheep daemons");
-
-	sd_mutex_lock(&ctx->root_lock);
-	INIT_RB_ROOT(&nodes);
-	nodes.rb_node = ctx->nroot.rb_node;
-	INIT_RB_ROOT(&ctx->nroot);
-	for (int i = 0; i < size / sizeof(*ent); i++) {
-		struct sd_node *n = xmalloc(sizeof*n), *o;
-
-		*n = buf[i];
-		o = rb_search(&nodes, n, rb, node_cmp);
-		if (o) {
-			rb_erase(&o->rb, &nodes);
-			free(n);
-			n = o;
-		} else {
-			sd_mutex_lock(&ctx->subsys_lock);
-			rb_for_each_entry(subsys, &ctx->subsys_root, rb) {
-				raise_ana_changed_aen(subsys);
-			}
-			sd_mutex_unlock(&ctx->subsys_lock);
-			if (n->nid.io_port)
-				port_changed++;
-		}
-		rb_insert(&ctx->nroot, n, rb, node_cmp);
-		nr_nodes++;
-	}
-	rb_for_each_entry(ent, &nodes, rb) {
-		if (ent->nid.io_port)
-			port_changed++;
-	}
-	rb_destroy(&nodes, struct sd_vnode, rb);
-	rb_destroy(&ctx->vroot, struct sd_vnode, rb);
-	if (sys->cinfo.flags & SD_CLUSTER_FLAG_DISKMODE)
-		disks_to_vnodes(&ctx->nroot, &ctx->vroot);
-	else
-		nodes_to_vnodes(&ctx->nroot, &ctx->vroot);
-	ctx->nr_nodes = nr_nodes;
-	sd_mutex_unlock(&ctx->root_lock);
-	if (port_changed)
-		update_disc_ports(ctx);
-
-out:
-	free(buf);
-	return ret < 0 ? ret : nr_nodes;
 }
 
 static int register_vdi(struct nofuse_namespace *ns, bool unregister)
@@ -647,6 +579,7 @@ static uint32_t acl_slot_nsid(struct nofuse_subsystem *subsys, uint32_t vid)
 static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 {
 	struct nofuse_namespace *ns, *new = NULL;
+	struct vnode_info *vinfo;
 	const struct sd_vnode *vnode;
 	struct sd_inode *inode;
 	uint64_t oid;
@@ -684,10 +617,10 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 	 * change.
 	 */
 	oid = vid_to_vdi_oid(vid);
-	sd_mutex_lock(&this_ctx->root_lock);
-	vnode = oid_to_first_vnode(oid, &this_ctx->vroot);
+	vinfo = get_vnode_info();
+	vnode = vinfo ? oid_to_first_vnode(oid, &vinfo->vroot) : NULL;
 	ana_grpid = vnode ? vnode->node->zone + 1 : 0;
-	sd_mutex_unlock(&this_ctx->root_lock);
+	put_vnode_info(vinfo);
 	if (!vnode) {
 		sd_info("VDI %"PRIx32" ('%s'): no cluster nodes yet, "
 			"deferring registration", vid, inode->header.name);
@@ -733,8 +666,8 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 		} else {
 			/*
 			 * Can happen during start up: register_subsystems()'s
-			 * one-time local scan can run before lookup_nodes()
-			 * has seen the full cluster membership, computing
+			 * one-time local scan can run before this sheep has
+			 * seen the full cluster membership, computing
 			 * ana_grpid from an incomplete vnode ring. A later
 			 * re-registration (via the ACL_CHANGE event, once
 			 * membership has converged) must still take effect,
@@ -804,7 +737,7 @@ static int unregister_namespace(uint32_t subsys_id, uint32_t vid)
  * Fill in the ANA group descriptors for 'subsys_id' as seen from 'portid',
  * walking the live namespace list. A port always reports itself as optimized
  * for the ANA group matching its own portid (ports and ANA groups share the
- * same id space, see lookup_nodes()) and non-optimized for every other
+ * same id space, see nofuse_main()) and non-optimized for every other
  * group a namespace happens to be in. If 'optimized' is set all portids
  * report as optimized.
  * We don't really change the ANA configuration on the fly, so chgcnt
@@ -816,10 +749,10 @@ int ana_log_entries(uint32_t subsys_id, unsigned int portid,
 	struct nvme_ana_rsp_hdr *hdr = (struct nvme_ana_rsp_hdr *)log;
 	uint8_t *grp_ptr = (uint8_t *)hdr->entries;
 	struct nofuse_namespace *ns;
-	int ngrps = 0;
+	int ngrps = 0, nr_zones = cluster_nr_zones();
 
 	sd_mutex_lock(&this_ctx->ns_lock);
-	for (int grpid = 1; grpid <= this_ctx->nr_zones; grpid++) {
+	for (int grpid = 1; grpid <= nr_zones; grpid++) {
 		struct nvme_ana_group_desc *desc =
 			(struct nvme_ana_group_desc *)grp_ptr;
 		size_t avail = log_len - (grp_ptr - log);
@@ -1037,11 +970,13 @@ static size_t format_port_disc_log(const struct node_id *nid, uint16_t portid,
 size_t format_host_disc_log(const char *hostnqn,
 			    uint8_t *log, size_t log_len)
 {
+	struct vnode_info *vinfo = get_vnode_info();
 	struct sd_node *node;
 	size_t cur = 0;
 
-	sd_mutex_lock(&this_ctx->root_lock);
-	rb_for_each_entry(node, &this_ctx->nroot, rb) {
+	if (!vinfo)
+		return 0;
+	rb_for_each_entry(node, &vinfo->nroot, rb) {
 		const struct node_id *nid = &node->nid;
 
 		if (!nid->io_port)
@@ -1050,7 +985,7 @@ size_t format_host_disc_log(const char *hostnqn,
 					    hostnqn, log ? log + cur : NULL,
 					    log ? log_len - cur : 0);
 	}
-	sd_mutex_unlock(&this_ctx->root_lock);
+	put_vnode_info(vinfo);
 	return cur;
 }
 
@@ -1251,7 +1186,7 @@ void nvmet_notify_acl_change(uint32_t vid, uint32_t old_acl, uint32_t new_acl)
 		free(ev);
 }
 
-void nvmet_notify_node_change(void)
+void nvmet_notify_node_change(const struct sd_node *node, bool joined)
 {
 	struct nofuse_event *ev;
 
@@ -1260,6 +1195,8 @@ void nvmet_notify_node_change(void)
 
 	ev = xmalloc(sizeof(*ev));
 	ev->type = NOFUSE_EVENT_NODE_CHANGE;
+	ev->sd_node = *node;
+	ev->joined = joined;
 
 	if (nofuse_queue_event(ev) < 0)
 		free(ev);
@@ -1368,14 +1305,24 @@ static int register_subsystems(unsigned int agid);
 static void process_node_event(struct nofuse_event *ev)
 {
 	struct nofuse_subsystem *subsys;
-	int nr_nodes;
+	int nr_zones;
 
-	nr_nodes = lookup_nodes(this_ctx);
-	if (nr_nodes < 0) {
-		sd_err("failed to lookup nodes");
-		return;
+	sd_debug("node %s %s", node_to_str(&ev->sd_node),
+		 ev->joined ? "joined" : "left");
+
+	/*
+	 * The vnodes moved, and with them the first vnode of VDI objects,
+	 * which determines the ANA group of a namespace.
+	 */
+	sd_mutex_lock(&this_ctx->subsys_lock);
+	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+		raise_ana_changed_aen(subsys);
 	}
-	sd_debug("cluster has %d nodes", nr_nodes);
+	sd_mutex_unlock(&this_ctx->subsys_lock);
+
+	/* Only nodes running nvmet have a port in the discovery log */
+	if (ev->sd_node.nid.io_port)
+		update_disc_ports();
 
 	if (this_ctx->rescan_subsystems) {
 		sd_debug("rescanning for subsystems");
@@ -1383,14 +1330,11 @@ static void process_node_event(struct nofuse_event *ev)
 			sd_err("failed to register ACL VDIs");
 	}
 
-	sd_mutex_lock(&this_ctx->root_lock);
-	this_ctx->nr_zones = get_zones_nr_from(&this_ctx->nroot);
-	sd_mutex_unlock(&this_ctx->root_lock);
-
+	nr_zones = cluster_nr_zones();
 	sd_mutex_lock(&this_ctx->subsys_lock);
 	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
-		if (this_ctx->nr_zones > 0)
-			change_subsys_cntlid(subsys, this_ctx->nr_zones);
+		if (nr_zones > 0)
+			change_subsys_cntlid(subsys, nr_zones);
 	}
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 }
@@ -1619,6 +1563,7 @@ static void process_nofuse_event(struct nofuse_event *ev)
 int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 {
 	struct nofuse_subsystem *new, *subsys;
+	int nr_zones;
 
 	if (!this_ctx) {
 		sd_warn("%s: ignoring for subsystem '%s', nvmet not running",
@@ -1656,11 +1601,9 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 	refcount_inc(&subsys->refcnt);
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 
-	sd_mutex_lock(&this_ctx->root_lock);
-	this_ctx->nr_zones = get_zones_nr_from(&this_ctx->nroot);
-	sd_mutex_unlock(&this_ctx->root_lock);
-	if (this_ctx->nr_zones > 0)
-		change_subsys_cntlid(subsys, this_ctx->nr_zones);
+	nr_zones = cluster_nr_zones();
+	if (nr_zones > 0)
+		change_subsys_cntlid(subsys, nr_zones);
 	put_subsystem(subsys);
 
 	uatomic_inc(&genctr);
@@ -1877,10 +1820,6 @@ static void nofuse_cleanup(void *arg)
 		close(ctx->event_evtfd);
 	sd_destroy_mutex(&ctx->event_lock);
 
-	sd_mutex_lock(&ctx->root_lock);
-	rb_destroy(&ctx->nroot, struct sd_vnode, rb);
-	rb_destroy(&ctx->vroot, struct sd_node, rb);
-	sd_mutex_unlock(&ctx->root_lock);
 	/*
 	 * Drop the tree references rather than freeing outright: an inode
 	 * refresh read still in flight holds its own namespace reference
@@ -1944,12 +1883,6 @@ static void *nofuse_main(void *arg)
 	 * that we are done; it frees the context once it has joined us.
 	 */
 	pthread_cleanup_push(nofuse_main_exit, arg);
-
-	ret = lookup_nodes(ctx);
-	if (ret < 0) {
-		sd_err("failed to get node list");
-		goto out_pop;
-	}
 
 	ctx->tls_keyring = tls_global_init();
 
@@ -2054,7 +1987,6 @@ out_close:
 		stop_port(port);
 		del_port(port);
 	}
-out_pop:
 	pthread_cleanup_pop(1);
 	return NULL;
 }
@@ -2088,9 +2020,6 @@ int nofuse_init(void)
 		nofuse_stop(NULL);
 		return -1;
 	}
-	INIT_RB_ROOT(&ctx->nroot);
-	INIT_RB_ROOT(&ctx->vroot);
-	sd_init_mutex(&ctx->root_lock);
 	INIT_RB_ROOT(&ctx->ns_root);
 	sd_init_mutex(&ctx->ns_lock);
 	INIT_RB_ROOT(&ctx->subsys_root);
@@ -2142,7 +2071,7 @@ void nofuse_exit(void)
 
 	/*
 	 * nofuse_main() might be blocked in a request to this very sheep
-	 * (eg lookup_nodes() or sd_read_object() while processing an event),
+	 * (eg sd_read_object() while processing an event),
 	 * and those requests are served by the main event loop, ie by us.
 	 * Keep the event loop running until the thread is done, otherwise
 	 * we would deadlock in the join below.  With the sheep being killed
