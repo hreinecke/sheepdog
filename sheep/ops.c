@@ -1165,6 +1165,21 @@ int peer_create_and_write_obj(struct request *req)
 	iocb.copy_policy = hdr->obj.copy_policy;
 	iocb.offset = hdr->obj.offset;
 	iocb.fua = iocb_fua(hdr);
+	if (hdr->flags & SD_FLAG_CMD_COW) {
+		/* A bogus range from a peer must not crash this sheep */
+		if (hdr->obj.cow_offset < hdr->obj.offset ||
+		    (uint64_t)hdr->obj.cow_offset + hdr->obj.cow_length >
+		    (uint64_t)hdr->obj.offset + hdr->data_length) {
+			sd_err("bogus copy on write range of %016"PRIx64
+			       ": offset %"PRIu32", length %"PRIu32,
+			       hdr->obj.oid, hdr->obj.cow_offset,
+			       hdr->obj.cow_length);
+			return SD_RES_INVALID_PARMS;
+		}
+		iocb.cow = true;
+		iocb.cow_offset = hdr->obj.cow_offset;
+		iocb.cow_length = hdr->obj.cow_length;
+	}
 
 	return sd_store->create_and_write(hdr->obj.oid, &iocb);
 }

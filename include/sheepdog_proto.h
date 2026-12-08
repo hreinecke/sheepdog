@@ -151,7 +151,18 @@ struct sd_req {
 	union {
 		struct {
 			uint64_t	oid;
-			uint64_t	cow_oid;
+			union {
+				uint64_t	cow_oid;
+				/*
+				 * Creating an object copy on write in a peer
+				 * request (SD_FLAG_CMD_COW): the range of the
+				 * object the creator actually wrote
+				 */
+				struct {
+					uint32_t	cow_offset;
+					uint32_t	cow_length;
+				};
+			};
 			uint8_t		copies;
 			uint8_t		copy_policy;
 			uint8_t		ec_index;

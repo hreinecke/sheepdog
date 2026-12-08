@@ -295,6 +295,15 @@ struct siocb {
 	 * iocb_fua())
 	 */
 	bool fua;
+	/*
+	 * Creating an object copy on write (SD_FLAG_CMD_COW): the range of
+	 * the object actually written, the rest of the data is the one of
+	 * the parent. Only that range gets written if the object exists
+	 * already (see default_create_and_write()).
+	 */
+	bool cow;
+	uint32_t cow_offset;
+	uint32_t cow_length;
 };
 
 /* This structure is used to pass parameters to vdi_* functions. */

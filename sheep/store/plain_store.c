@@ -864,6 +864,26 @@ int default_read(uint64_t oid, const struct siocb *iocb)
  * and fall through to a plain write into the now-existing object
  * instead of recreating it.
  */
+/*
+ * Creating an object which exists already, through another node or
+ * another request of ours: only write what was written to it, not the
+ * data of the parent of a clone it was to be created from (see struct
+ * siocb), lest that overwrites data the other creator wrote.
+ */
+static int default_write_existing(struct store_cache_entry *entry,
+				  const struct siocb *iocb)
+{
+	struct siocb wiocb = *iocb;
+
+	if (iocb->cow) {
+		wiocb.buf = (char *)iocb->buf +
+			(iocb->cow_offset - iocb->offset);
+		wiocb.offset = iocb->cow_offset;
+		wiocb.length = iocb->cow_length;
+	}
+	return __default_write(entry, &wiocb);
+}
+
 int default_create_and_write(uint64_t oid, const struct siocb *iocb)
 {
 	struct store_cache_entry *entry = store_cache_lookup(oid,
@@ -902,7 +922,7 @@ int default_create_and_write(uint64_t oid, const struct siocb *iocb)
 	}
 
 	if (md_exist(oid, iocb->ec_index, entry->path)) {
-		ret = __default_write(entry, iocb);
+		ret = default_write_existing(entry, iocb);
 		goto out_unlock;
 	}
 
@@ -979,7 +999,7 @@ int default_create_and_write(uint64_t oid, const struct siocb *iocb)
 	if (md_exist(oid, iocb->ec_index, entry->path)) {
 		if (unlink(tmp_path) != 0)
 			sd_err("failed to unlink %s: %m", tmp_path);
-		ret = __default_write(entry, iocb);
+		ret = default_write_existing(entry, iocb);
 		goto out_free;
 	}
 

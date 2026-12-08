@@ -969,9 +969,13 @@ static int gateway_handle_cow(struct request *req)
 {
 	uint64_t oid = req->rq.obj.oid;
 	size_t len = get_objsize(oid, get_vdi_object_size(oid_to_vid(oid)));
-	struct sd_req *req_hdr = &req->rq;
+	struct sd_req *req_hdr = &req->rq, orig_hdr = req->rq;
+	void *orig_data = req->data;
 	char *buf = NULL;
 	int ret;
+
+	if ((uint64_t)req_hdr->obj.offset + req_hdr->data_length > len)
+		return SD_RES_INVALID_PARMS;
 
 	ret = posix_memalign((void **)&buf, getpagesize(), len);
 	if(unlikely(ret)) {
@@ -988,9 +992,32 @@ static int gateway_handle_cow(struct request *req)
 	}
 
 	memcpy(buf + req_hdr->obj.offset, req->data, req_hdr->data_length);
-	/* true to CREATE */
-	ret = sd_write_object_fwd(oid, buf, len, 0, true,
-				  req_hdr->flags & SD_FLAG_CMD_FUA);
+
+	if (is_erasure_oid(oid)) {
+		/* true to CREATE */
+		ret = sd_write_object_fwd(oid, buf, len, 0, true,
+					  req_hdr->flags & SD_FLAG_CMD_FUA);
+		goto out;
+	}
+
+	/*
+	 * Have the replicas create the object from the whole of buf, but
+	 * write just the range written into it should it exist already,
+	 * created through another node meanwhile, or with an outdated
+	 * inode which still refers to the parent: buf would overwrite the
+	 * data written there with the parent's (see
+	 * default_create_and_write()). The strips of an erasure coded
+	 * object don't map to that range, though.
+	 */
+	req_hdr->obj.cow_offset = orig_hdr.obj.offset;
+	req_hdr->obj.cow_length = orig_hdr.data_length;
+	req_hdr->obj.offset = 0;
+	req_hdr->data_length = len;
+	req->data = buf;
+	ret = gateway_forward_request(req);
+	/* Restore the request, which gets retried as is on failure */
+	*req_hdr = orig_hdr;
+	req->data = orig_data;
 out:
 	free(buf);
 	return ret;
