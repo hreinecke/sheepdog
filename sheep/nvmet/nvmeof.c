@@ -1176,47 +1176,22 @@ out_fail:
 /*
  * subsys->wce (-> id.vwc advertised in handle_identify_ctrl()) tells
  * the host this controller has a volatile write cache -- true when
- * sheep runs with nosync. That's actually two separate durability gaps
- * flush has to close:
+ * sheep runs with nosync, ie writes land in the page cache of every
+ * replica without O_SYNC. Writes still only complete once every replica
+ * has acknowledged them, so the cache is coherent: what flush would have
+ * to do is force the replicas' page caches out to disk. It currently
+ * doesn't (see commit "sheep/nvmet: do not call 'sync' on flush"), it
+ * just completes.
  *
- *  - locally, nosync means writes land in the page cache without an
- *    fsync, so the data isn't on disk until something forces it out.
- *  - cluster-wide, nosync also turns on gateway.c's write-cache
- *    replication (use_write_cache(), same sys->nosync gate): a WRITE_OBJ
- *    can already have returned success to this command's caller while
- *    one or more replicas' acks are still in flight
- *    (forward_write_async()). store_sync() only covers the first gap --
- *    it says nothing about peer nodes that haven't acked yet.
- *
- * So flush first waits for every currently in-flight replica ack to
- * drain (gateway_write_cache_flush()), then syncs this node's own object
- * store disks (store_sync(), sheep/store/common.c -- deliberately not a
- * bare sync(2): that would also wait on every other filesystem on the
- * host, including, in an NVMe-oF loopback setup, the client filesystem
- * mounted on top of a VDI this very node is exporting, which hung
- * indefinitely in practice), before completing. Because that can block
- * on network I/O and disk I/O, it doesn't complete synchronously like
- * read/write/dsm's data path would suggest: flush_complete() runs later
- * (inline if nothing was pending) and sends the response itself instead
- * of going through handle_request()'s out_rsp path.
- *
- * flush_complete() itself can run on the shared io_uring event-loop
- * thread (see async_write_ack_done()'s doc comment -- this is called the
- * same way). store_sync() can still block for a long time under
- * sustained write load; doing it there would stall completions for every
- * other queue on the target, not just this one. So the actual
- * store_sync() runs as work on sys->nvmet_flush_wqueue (a dedicated
- * worker thread, deliberately not sys->io_wqueue -- see its doc comment
- * in sheep_priv.h for why sharing that queue would starve flush under
- * sustained write load instead of just waiting out its own store_sync()),
- * and ->done() runs back on sheepdog's single shared main thread (see
- * lib/work.c) -- neither of which is this qe's own ep->pthread. uring.c's doc comment
- * documents the invariant that ep/qes_map state must only be touched
- * from ep->pthread, so ->done() can't send the response itself; it hands
- * qe back to ep->pthread via queue_defer_qe() (same mechanism uring.c
- * uses for its own async completions), and handle_flush_complete() --
- * called from queue.c's queue_drain_io_done() on ep->pthread -- actually
- * sends it.
+ * The response still goes the long way, through a work item on
+ * sys->nvmet_flush_wqueue, so that syncing can be plugged in as the
+ * work's ->fn() without blocking the queue thread. ->done() runs on the
+ * main thread (see lib/work.c), not on this qe's ep->pthread, and
+ * uring.c's doc comment documents the invariant that ep/qes_map state
+ * must only be touched from ep->pthread. So ->done() can't send the
+ * response itself; it hands qe back to ep->pthread via queue_defer_qe(),
+ * and handle_flush_complete() -- called from queue.c's
+ * queue_drain_io_done() on ep->pthread -- actually sends it.
  */
 struct flush_work {
 	struct work work;
@@ -1274,7 +1249,7 @@ static int handle_flush(struct nofuse_queue *ep, struct ep_qe *qe,
 	/* queue_drain_io_done() (queue.c) dispatches on this. */
 	qe->opcode = nvme_cmd_flush;
 
-	gateway_write_cache_flush(flush_complete, qe);
+	flush_complete(qe);
 
 	return 0;
 }

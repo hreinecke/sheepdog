@@ -630,18 +630,10 @@ static int create_work_queues(void)
 		sys->net_wqueue = create_work_queue("net", WQ_DYNAMIC);
 	}
 	/*
-	 * Always fixed, never WQ_DYNAMIC: gateway work can leave an
-	 * io_uring aio_read() pending past the end of its work item (the
-	 * write-cache path's async replica-ack read, see
-	 * forward_write_async() in gateway.c) -- a WQ_DYNAMIC worker
-	 * exiting to shrink the pool while that read is still outstanding
-	 * makes the kernel cancel it (io_uring tears down a pending poll
-	 * for an exiting task), surfacing as spurious
-	 * "failed to read async replica ack, Operation canceled" errors
-	 * and needlessly discarded pooled connections. Sized the same as
-	 * WQ_DYNAMIC's own growth ceiling when not explicitly configured,
-	 * so this isn't a resource-usage regression for deployments that
-	 * don't hit that ceiling.
+	 * Fixed rather than WQ_DYNAMIC: the write cache's asynchronous replica
+	 * acks, which outlived their gateway work items, used to require that.
+	 * They are gone; kept as it is not to change the threading behaviour.
+	 * Sized like WQ_DYNAMIC's own growth ceiling when not configured.
 	 */
 	if (wq_gway_threads) {
 		sd_info("# of threads in gway workqueue: %d", wq_gway_threads);
