@@ -482,26 +482,30 @@ static void print_acl_list(uint32_t vid, const char *name, const char *tag,
 			struct sd_inode *vdi_inode;
 			uint32_t vdi_vid = i->data_vdi_id[j];
 
-			/* Print empty entries, too */
-			if (!vdi_vid) {
-				struct json_object *vdi_obj =
-					json_object_new_object();
-				json_object_array_add(vdi_info.obj, vdi_obj);
-				continue;
-			}
-
 			vdi_inode = xzalloc(SD_INODE_HEADER_SIZE);
-			if (dog_read_object(vid_to_vdi_oid(vdi_vid),
+			/*
+			 * Like acl_slot_in_use(), a slot whose VDI is gone or
+			 * isn't in this ACL is empty: 'acl add vdi' fills the
+			 * slot before it sets the ACL of the VDI, and dying
+			 * in between leaves the slot behind.
+			 */
+			if (vdi_vid &&
+			    dog_read_object(vid_to_vdi_oid(vdi_vid),
 					    vdi_inode, SD_INODE_HEADER_SIZE,
-					    0, true) == SD_RES_SUCCESS) {
+					    0, true) != SD_RES_SUCCESS)
+				sd_err("Failed to read inode of VDI %"PRIx32,
+				       vdi_vid);
+			if (strlen(vdi_inode->header.name) &&
+			    vdi_inode->header.acl_id == vid)
 				print_acl_list(vdi_vid,
 					       vdi_inode->header.name,
 					       vdi_inode->header.tag,
 					       0, 0, vdi_inode,
 					       &vdi_info);
-			} else
-				sd_err("Failed to read inode of VDI %"PRIx32,
-				       vdi_vid);
+			else
+				/* An empty entry keeps the NSIDs in place */
+				json_object_array_add(vdi_info.obj,
+					json_object_new_object());
 			free(vdi_inode);
 		}
 		for (j = 0; j < sizeof(i->header.metadata);
@@ -629,6 +633,30 @@ static int acl_list(int argc, char **argv)
 }
 
 /*
+ * Whether slot 'idx' of the ACL holds a VDI.  'dog vdi delete' leaves
+ * the slot of a deleted VDI in place, so a slot naming a VDI which is
+ * gone or no longer in this ACL is free.
+ */
+static bool acl_slot_in_use(const struct sd_inode *inode, uint32_t acl_vid,
+			    uint32_t idx)
+{
+	struct sd_inode_header *hdr;
+	uint32_t vid = inode->data_vdi_id[idx];
+	bool in_use = false;
+
+	if (idx >= inode->header.max_data_id_nr || !vid)
+		return false;
+
+	hdr = xzalloc(SD_INODE_HEADER_SIZE);
+	if (dog_read_object(vid_to_vdi_oid(vid), hdr, SD_INODE_HEADER_SIZE,
+			    0, true) == SD_RES_SUCCESS)
+		in_use = strlen(hdr->name) &&
+			hdr->acl_id == acl_vid;
+	free(hdr);
+	return in_use;
+}
+
+/*
  * Print the VDIs guarded by an ACL, straight out of its own mapping table.
  * 'acl remove vdi' leaves holes behind, so walk the table up to max_data_id_nr
  * rather than stopping at the first empty slot.  Requires a full inode.
@@ -643,7 +671,7 @@ static void print_acl_vdi_list(const struct sd_inode *inode, uint32_t acl_vid)
 	for (uint32_t i = 0; i < inode->header.max_data_id_nr; i++) {
 		uint32_t vid = inode->data_vdi_id[i];
 
-		if (!vid)
+		if (!acl_slot_in_use(inode, acl_vid, i))
 			continue;
 
 		if (json_output) {
@@ -698,30 +726,6 @@ static void print_acl_member_list(const struct sd_inode *inode,
 		json_object_put(out_obj);
 	} else if (raw_output)
 		printf("\n");
-}
-
-/*
- * Whether slot 'idx' of the ACL holds a VDI.  'dog vdi delete' leaves
- * the slot of a deleted VDI in place, so a slot naming a VDI which is
- * gone or no longer in this ACL is free.
- */
-static bool acl_slot_in_use(const struct sd_inode *inode, uint32_t acl_vid,
-			    uint32_t idx)
-{
-	struct sd_inode_header *hdr;
-	uint32_t vid = inode->data_vdi_id[idx];
-	bool in_use = false;
-
-	if (idx >= inode->header.max_data_id_nr || !vid)
-		return false;
-
-	hdr = xzalloc(SD_INODE_HEADER_SIZE);
-	if (dog_read_object(vid_to_vdi_oid(vid), hdr, SD_INODE_HEADER_SIZE,
-			    0, true) == SD_RES_SUCCESS)
-		in_use = strlen(hdr->name) &&
-			hdr->acl_id == acl_vid;
-	free(hdr);
-	return in_use;
 }
 
 /* Write max_data_id_nr and vdi_epoch of the ACL */
