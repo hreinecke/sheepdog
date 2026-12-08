@@ -935,30 +935,25 @@ static int etcd_json_to_cinfo(struct json_object *obj,
 	return num_val;
 }
 
-static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
+/*
+ * Read the members registered in etcd as of revision 'rev' (0 for the
+ * current ones) into 'root', adding the ones which aren't in there yet.
+ * The order of a node is the create revision of its 'addr' key.  Nodes
+ * without an address are dropped.
+ */
+static int etcd_load_members(struct etcd_ctx *ctx, int64_t rev,
+			     struct rb_root *root)
 {
-	size_t num_kvs, nr_nodes = 0;
-	struct etcd_node *node = NULL;
+	static const uint8_t empty_addr[16];
 	char base[MAX_NODE_STR_LEN];
+	struct etcd_node *node;
 	struct etcd_kv *kvs;
-	struct etcd_node *master = NULL, *fallback = NULL;
-	int node_size = sizeof(*node);
-	int i, rc;
-
-	/*
-	 * The order is recalculated from etcd on every call; nodes which
-	 * are no longer registered in etcd keep order 0 and are not
-	 * eligible for master or fallback.  Using an order which is local
-	 * to this sheep (eg the order in which we first saw the nodes) is
-	 * not an option: sheep which saw a different history would elect
-	 * different masters, and each would wait for the other one to
-	 * accept the joining nodes.
-	 */
-	rb_for_each_entry(node, root, rb)
-		node->order = 0;
+	int num_kvs, i, rc;
 
 	strcpy(base, DEFAULT_BASE MEMBER_ZNODE);
-	num_kvs = etcd_kv_range(ctx, base, &kvs);
+	num_kvs = etcd_kv_range_rev(ctx, base, rev, &kvs);
+	if (num_kvs < 0)
+		return num_kvs;
 	for (i = 0; i < num_kvs; i++) {
 		struct etcd_kv *kv = &kvs[i];
 		struct etcd_node node_key;
@@ -970,7 +965,7 @@ static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
 		*a = '\0';
 		node = rb_search(root, &node_key, rb, etcd_node_cmp);
 		if (!node) {
-			node = xzalloc(node_size);
+			node = xzalloc(sizeof(*node));
 			node->ctx = ctx;
 			strcpy(node->node_id, node_key.node_id);
 			if (rb_insert(root, node, rb, etcd_node_cmp)) {
@@ -987,9 +982,9 @@ static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
 			return rc;
 		}
 	}
-	rb_for_each_entry(node, root, rb) {
-		static const uint8_t empty_addr[16];
+	etcd_kv_free(kvs, num_kvs);
 
+	rb_for_each_entry(node, root, rb) {
 		/*
 		 * When the lease of a node expires all of its attributes
 		 * are dropped and only 'status' is left behind, as that
@@ -1004,8 +999,34 @@ static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
 				node->node_id);
 			rb_erase(&node->rb, root);
 			free(node);
-			continue;
 		}
+	}
+	return 0;
+}
+
+static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
+{
+	size_t nr_nodes = 0;
+	struct etcd_node *node = NULL;
+	struct etcd_node *master = NULL, *fallback = NULL;
+	int rc;
+
+	/*
+	 * The order is recalculated from etcd on every call; nodes which
+	 * are no longer registered in etcd keep order 0 and are not
+	 * eligible for master or fallback.  Using an order which is local
+	 * to this sheep (eg the order in which we first saw the nodes) is
+	 * not an option: sheep which saw a different history would elect
+	 * different masters, and each would wait for the other one to
+	 * accept the joining nodes.
+	 */
+	rb_for_each_entry(node, root, rb)
+		node->order = 0;
+
+	rc = etcd_load_members(ctx, 0, root);
+	if (rc < 0)
+		return rc;
+	rb_for_each_entry(node, root, rb) {
 		if (!node->order)
 			continue;
 		if (!master || node->order < master->order) {
@@ -1025,7 +1046,6 @@ static int etcd_build_node_list(struct etcd_ctx *ctx, struct rb_root *root)
 		nr_nodes++;
 	}
 	sd_debug("%zu nodes", nr_nodes);
-	etcd_kv_free(kvs, num_kvs);
 	return nr_nodes;
 }
 
@@ -2234,13 +2254,54 @@ static void etcd_handle_leave(struct etcd_ctx *ctx,
 	free(node);
 }
 
-static void etcd_handle_accept(struct etcd_ctx *ctx,
-			       struct json_object *obj)
+/*
+ * Build the members of the cluster after the node 'joining' was accepted:
+ * the nodes in 'accept' state as of the revision of the ACCEPT event.
+ *
+ * The current registrations won't do.  Each sheep handles the event at a
+ * different time, so they would disagree on the nodes which registered or
+ * were accepted in between, and each would log a different epoch.  Worse,
+ * the attributes of a node are separate keys, so a node in the middle of
+ * registering itself shows up with no vnodes and no space.
+ *
+ * Returns true if 'members' holds them, to be freed with rb_destroy(),
+ * or false if the revision is gone (compacted) and the current members
+ * have to be used instead.
+ */
+static bool etcd_accepted_members(struct etcd_ctx *ctx, int64_t rev,
+				  const struct etcd_node *joining,
+				  struct rb_root *members)
 {
-	struct rb_root sd_root;
+	struct etcd_node *node;
+
+	INIT_RB_ROOT(members);
+	if (!rev || etcd_load_members(ctx, rev, members) < 0) {
+		sd_warn("cannot read the members at revision %" PRId64
+			", using the current ones", rev);
+		rb_destroy(members, struct etcd_node, rb);
+		return false;
+	}
+	rb_for_each_entry(node, members, rb) {
+		if (node->status == STATUS_ACCEPT ||
+		    !etcd_node_cmp(node, joining))
+			continue;
+		sd_debug("etcd node '%s' in status '%s' at revision %" PRId64
+			 ", not a member", node->node_id,
+			 etcd_status_names[node->status], rev);
+		rb_erase(&node->rb, members);
+		free(node);
+	}
+	return true;
+}
+
+static void etcd_handle_accept(struct etcd_ctx *ctx,
+			       struct json_object *obj, int64_t rev)
+{
+	struct rb_root sd_root, members;
 	struct etcd_node *node, key, *joining;
 	struct cluster_info cinfo;
 	int nr_nodes = 0, ret;
+	bool snapshot;
 
 	key.ctx = ctx;
 	key.status = STATUS_ACCEPT;
@@ -2265,8 +2326,10 @@ static void etcd_handle_accept(struct etcd_ctx *ctx,
 		return;
 	}
 
+	snapshot = etcd_accepted_members(ctx, rev, joining, &members);
+
 	INIT_RB_ROOT(&sd_root);
-	rb_for_each_entry(node, &etcd_node_root, rb) {
+	rb_for_each_entry(node, snapshot ? &members : &etcd_node_root, rb) {
 		if (rb_insert(&sd_root, &node->node, rb, node_cmp)) {
 			sd_warn("duplicate node '%s' (%s), skipping",
 				node->node_id, node_to_str(&node->node));
@@ -2294,6 +2357,8 @@ static void etcd_handle_accept(struct etcd_ctx *ctx,
 		 joining->node_id, nr_nodes, cinfo.status);
 
 	sd_accept_handler(&joining->node, &sd_root, nr_nodes, &cinfo);
+	if (snapshot)
+		rb_destroy(&members, struct etcd_node, rb);
 }
 
 static void etcd_kick_block_event(void)
@@ -2640,7 +2705,7 @@ static void etcd_handle_event(struct etcd_ctx *ctx, struct etcd_event *ev)
 		etcd_handle_join(ctx, obj);
 		break;
 	case EVENT_ACCEPT:
-		etcd_handle_accept(ctx, obj);
+		etcd_handle_accept(ctx, obj, ev->mod_revision);
 		break;
 	case EVENT_LEAVE:
 		etcd_handle_leave(ctx, obj);

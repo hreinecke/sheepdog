@@ -307,8 +307,12 @@ out_free:
 	return ret;
 }
 
-int etcd_kv_range(struct etcd_ctx *ctx, const char *key,
-		  struct etcd_kv **ret_kvs)
+/*
+ * Return all keys with the prefix 'key' as of etcd revision 'rev', or the
+ * current ones if 'rev' is 0.
+ */
+int etcd_kv_range_rev(struct etcd_ctx *ctx, const char *key, int64_t rev,
+		      struct etcd_kv **ret_kvs)
 {
 	struct etcd_conn_ctx *conn;
 	struct etcd_kv_event ev;
@@ -338,6 +342,9 @@ int etcd_kv_range(struct etcd_ctx *ctx, const char *key,
 			       json_object_new_string("ASCEND"));
 	json_object_object_add(post_obj, "sort_target",
 			       json_object_new_string("CREATE"));
+	if (rev > 0)
+		json_object_object_add(post_obj, "revision",
+				       json_object_new_int64(rev));
 
 	ret = etcd_kv_exec(conn, "/v3/kv/range", post_obj,
 			   etcd_parse_kvs_response, &ev, false);
@@ -361,6 +368,12 @@ int etcd_kv_range(struct etcd_ctx *ctx, const char *key,
 	free(range);
 	etcd_conn_delete(conn);
 	return ret;
+}
+
+int etcd_kv_range(struct etcd_ctx *ctx, const char *key,
+		  struct etcd_kv **ret_kvs)
+{
+	return etcd_kv_range_rev(ctx, key, 0, ret_kvs);
 }
 
 static void
