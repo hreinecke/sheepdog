@@ -142,6 +142,108 @@ int store_sync(void)
 	return for_each_obj_path(store_sync_one);
 }
 
+/*
+ * store_sync() for the object stores of all nodes: the replicas of an
+ * object are on other nodes than ours, mostly. The other nodes sync
+ * theirs (SD_OP_FLUSH_PEER) while we sync ours.
+ *
+ * A node failing to sync fails it: it holds replicas which might never
+ * make it to disk, and might serve reads from them still. Whereas a
+ * node we can't reach gets left out of the cluster, and its objects
+ * recovered from the replicas synced here.
+ */
+worker_fn int cluster_store_sync(void)
+{
+	struct vnode_info *vinfo = get_vnode_info();
+	struct sync_target {
+		const struct node_id *nid;
+		struct sockfd *sfd;
+	} *sent;
+	uint32_t epoch = sys_epoch();
+	struct sd_req hdr;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	struct sd_node *n;
+	int nr_sent = 0, ret;
+
+	if (!vinfo)
+		return store_sync();
+
+	sent = xcalloc(vinfo->nr_nodes, sizeof(*sent));
+	rb_for_each_entry(n, &vinfo->nroot, rb) {
+		struct sockfd *sfd;
+
+		if (node_is_local(n))
+			continue;
+#ifdef HAVE_RDMA
+		/* Synced one after the other below */
+		if (transport_type_is_rdma(n->nid.type))
+			continue;
+#endif
+		sfd = sockfd_cache_get(&n->nid);
+		if (!sfd) {
+			sd_warn("can't sync %s: not connected",
+				node_to_str(n));
+			continue;
+		}
+		sd_init_req(&hdr, SD_OP_FLUSH_PEER);
+		hdr.epoch = epoch;
+		if (send_req(sfd->fd, &hdr, NULL, 0, sheep_need_retry, epoch,
+			     MAX_RETRY_COUNT) < 0) {
+			sd_warn("can't sync %s: %m", node_to_str(n));
+			sockfd_cache_del(&n->nid, sfd);
+			continue;
+		}
+		sent[nr_sent].nid = &n->nid;
+		sent[nr_sent++].sfd = sfd;
+	}
+
+	ret = store_sync();
+
+	for (int i = 0; i < nr_sent; i++) {
+		const struct node_id *nid = sent[i].nid;
+		struct sockfd *sfd = sent[i].sfd;
+
+		if (do_read(sfd->fd, rsp, sizeof(*rsp), sheep_need_retry,
+			    epoch, MAX_RETRY_COUNT) < 0) {
+			sd_warn("can't sync %s: %m",
+				node_id_to_str(nid, false));
+			sockfd_cache_del(nid, sfd);
+			continue;
+		}
+		sockfd_cache_put(nid, sfd);
+		if (rsp->result != SD_RES_SUCCESS) {
+			sd_err("failed to sync %s: %s",
+			       node_id_to_str(nid, false),
+			       sd_strerror(rsp->result));
+			ret = rsp->result;
+		}
+	}
+
+#ifdef HAVE_RDMA
+	rb_for_each_entry(n, &vinfo->nroot, rb) {
+		int err;
+
+		if (node_is_local(n) || !transport_type_is_rdma(n->nid.type))
+			continue;
+		sd_init_req(&hdr, SD_OP_FLUSH_PEER);
+		hdr.epoch = epoch;
+		err = sheep_exec_req(&n->nid, &hdr, NULL);
+		if (err < 0)
+			sd_warn("can't sync %s: %s", node_to_str(n),
+				strerror(-err));
+		else if (err != SD_RES_SUCCESS) {
+			sd_err("failed to sync %s: %s", node_to_str(n),
+			       sd_strerror(err));
+			ret = err;
+		}
+	}
+#endif
+
+	free(sent);
+	put_vnode_info(vinfo);
+	return ret;
+}
+
 int update_epoch_log(uint32_t epoch, struct sd_node *nodes, size_t nr_nodes)
 {
 	struct json_object *obj;

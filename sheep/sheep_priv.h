@@ -237,11 +237,12 @@ struct system_info {
 	struct work_queue *md_wqueue;
 	struct work_queue *areq_wqueue;
 	/*
-	 * Dedicated to nvmet FLUSH's store_sync() offload (sheep/nvmet/
-	 * nvmeof.c) -- deliberately not io_wqueue, which queue_local_request()
-	 * also uses for every local plain object read/write: under sustained
-	 * write load that queue stays saturated, so a flush queued behind it
-	 * could wait indefinitely instead of just for its own store_sync().
+	 * Dedicated to nvmet FLUSH's cluster_store_sync() offload
+	 * (sheep/nvmet/nvmeof.c) -- deliberately not io_wqueue, which
+	 * queue_local_request() also uses for every local plain object
+	 * read/write: under sustained write load that queue stays saturated,
+	 * so a flush queued behind it could wait indefinitely instead of just
+	 * for its own sync.
 	 */
 	struct work_queue *nvmet_flush_wqueue;
 #ifdef HAVE_HTTP
@@ -396,6 +397,7 @@ int for_each_object_in_stale(int (*func)(uint64_t oid, const char *path,
 			     void *arg);
 int for_each_obj_path(int (*func)(const char *path));
 int store_sync(void);
+int cluster_store_sync(void);
 size_t get_store_objsize(uint64_t oid);
 
 extern struct list_head store_drivers;

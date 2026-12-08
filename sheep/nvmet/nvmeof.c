@@ -1179,13 +1179,13 @@ out_fail:
  * sheep runs with nosync, ie writes land in the page cache of every
  * replica without O_SYNC. Writes still only complete once every replica
  * has acknowledged them, so the cache is coherent: flush only has to force
- * the page cache out to disk, which store_sync() does for this node's
- * object store. Without a volatile write cache every write is synchronous
- * already, and there is nothing to flush.
+ * the page cache out to disk, which cluster_store_sync() does for the
+ * object stores of all nodes, failing the flush with a write fault should
+ * a node fail to. Without a volatile write cache there is nothing to flush.
  *
- * store_sync() can block for a long time under sustained write load, so
- * it runs as the ->fn() of a work item on sys->nvmet_flush_wqueue (a
- * dedicated worker thread, see its doc comment in sheep_priv.h), not on
+ * cluster_store_sync() can block for a long time under sustained write
+ * load, so it runs as the ->fn() of a work item on sys->nvmet_flush_wqueue
+ * (a dedicated worker thread, see its doc comment in sheep_priv.h), not on
  * the queue thread. Without anything to sync the response still takes
  * the same way, through ->done(), to keep a single path. ->done() runs
  * on the main thread (see lib/work.c), not on this qe's ep->pthread, and
@@ -1202,7 +1202,14 @@ struct flush_work {
 
 static void flush_work_fn(struct work *work)
 {
-	store_sync();
+	struct flush_work *fw = container_of(work, struct flush_work, work);
+	int ret;
+
+	ret = cluster_store_sync();
+	if (ret == SD_RES_EIO)
+		fw->qe->async_status = NVME_SC_WRITE_FAULT;
+	else if (ret != SD_RES_SUCCESS)
+		fw->qe->async_status = sd_res_to_nvme_status(ret);
 }
 
 static void flush_work_done(struct work *work)
@@ -1219,6 +1226,7 @@ static void flush_complete(void *data)
 	struct flush_work *fw = xzalloc(sizeof(*fw));
 
 	fw->qe = data;
+	fw->qe->async_status = NVME_SC_SUCCESS;
 	if (fw->qe->ep->ctrl->subsys->wce)
 		fw->work.fn = flush_work_fn;
 	fw->work.done = flush_work_done;
@@ -1229,7 +1237,10 @@ int handle_flush_complete(struct nofuse_queue *ep, struct ep_qe *qe)
 {
 	int ret;
 
-	set_response(&qe->resp, qe->ccid, NVME_SC_SUCCESS);
+	if (qe->async_status != NVME_SC_SUCCESS)
+		ctrl_err(ep, "flush: tag %#x failed, status %#x",
+			 qe->tag, qe->async_status);
+	set_response(&qe->resp, qe->ccid, qe->async_status);
 	ret = ep->ops->send_rsp(ep, qe, &qe->resp);
 	if (ret < 0)
 		ctrl_err(ep, "flush: tag %#x send_rsp failed with error %d",

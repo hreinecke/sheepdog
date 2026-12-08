@@ -1184,6 +1184,12 @@ int peer_create_and_write_obj(struct request *req)
 	return sd_store->create_and_write(hdr->obj.oid, &iocb);
 }
 
+/* See cluster_store_sync() */
+static int peer_flush(struct request *req)
+{
+	return store_sync();
+}
+
 static int local_get_loglevel(struct request *req)
 {
 	int32_t current_level;
@@ -2367,6 +2373,12 @@ static struct sd_op_template sd_ops[] = {
 		.name = "WRITE_PEER",
 		.type = SD_OP_TYPE_PEER,
 		.process_work = peer_write_obj,
+	},
+
+	[SD_OP_FLUSH_PEER] = {
+		.name = "FLUSH_PEER",
+		.type = SD_OP_TYPE_PEER,
+		.process_work = peer_flush,
 	},
 
 	[SD_OP_REMOVE_PEER] = {
