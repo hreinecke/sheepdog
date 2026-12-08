@@ -33,7 +33,8 @@ int prepare_iocb(uint64_t oid, const struct siocb *iocb, bool create)
 	int syncflag = create ? O_SYNC : O_DSYNC;
 	int flags = syncflag | O_RDWR;
 
-	if (uatomic_is_true(&sys->use_journal) || sys->nosync == true)
+	if (uatomic_is_true(&sys->use_journal) ||
+	    (sys->nosync && !iocb->fua))
 		flags &= ~syncflag;
 
 	if (sys->backend_dio && is_data_obj(oid) && iocb_is_aligned(iocb)) {

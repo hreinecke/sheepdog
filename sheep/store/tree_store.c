@@ -480,7 +480,8 @@ int tree_create_and_write(uint64_t oid, const struct siocb *iocb)
 
 	close(fd);
 
-	if (uatomic_is_true(&sys->use_journal) || sys->nosync == true) {
+	if (uatomic_is_true(&sys->use_journal) ||
+	    (sys->nosync && !iocb->fua)) {
 		objlist_cache_insert(oid);
 		ret = SD_RES_SUCCESS;
 		goto out_free;

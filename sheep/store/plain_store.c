@@ -404,6 +404,26 @@ static int default_trim(int fd, uint64_t oid, const struct siocb *iocb,
 	return 0;
 }
 
+/*
+ * Writes to the mapping of an object don't care about O_DSYNC: write
+ * back the range written right away for a FUA write, or else just start
+ * writing it back.
+ */
+static int default_msync(struct store_cache_entry *entry, uint64_t offset,
+			 uint32_t len, bool fua)
+{
+	uint64_t start = round_down(offset, getpagesize());
+
+	if (msync((unsigned char *)entry->map + start, offset + len - start,
+		  fua ? MS_SYNC : MS_ASYNC) < 0) {
+		sd_err("failed to sync object %016"PRIx64", path=%s: %m",
+		       entry->oid, entry->path);
+		if (fua)
+			return err_to_sderr(entry->path, entry->oid, errno);
+	}
+	return SD_RES_SUCCESS;
+}
+
 static int __default_write(struct store_cache_entry *entry,
 			   const struct siocb *iocb)
 {
@@ -504,8 +524,7 @@ do_mmap:
 
 	if (entry->map != MAP_FAILED) {
 		memcpy((unsigned char *)entry->map + offset, iocb->buf, len);
-		msync((unsigned char *)entry->map + offset, len, MS_ASYNC);
-		return SD_RES_SUCCESS;
+		return default_msync(entry, offset, len, iocb->fua);
 	}
 
 	if (trim_is_supported && is_sparse_object(entry->oid)) {
@@ -522,6 +541,11 @@ do_mmap:
 		sd_err("failed to write object %016"PRIx64", path=%s, offset=%"
 		       PRId32", size=%"PRId32", result=%zd, %m", entry->oid,
 		       entry->path, iocb->offset, iocb->length, size);
+		ret = err_to_sderr(entry->path, entry->oid, errno);
+	} else if (iocb->fua && fdatasync(entry->fd) < 0) {
+		/* The cached fd might have been opened without O_DSYNC */
+		sd_err("failed to sync object %016"PRIx64", path=%s: %m",
+		       entry->oid, entry->path);
 		ret = err_to_sderr(entry->path, entry->oid, errno);
 	} else
 		ret = SD_RES_SUCCESS;
@@ -968,7 +992,8 @@ int default_create_and_write(uint64_t oid, const struct siocb *iocb)
 			sd_err("failed to unlink %s: %m", tmp_path);
 		goto out_failed;
 	}
-	if (uatomic_is_true(&sys->use_journal) || sys->nosync == true) {
+	if (uatomic_is_true(&sys->use_journal) ||
+	    (sys->nosync && !iocb->fua)) {
 		objlist_cache_insert(oid);
 		ret = SD_RES_SUCCESS;
 		goto out_unlock;

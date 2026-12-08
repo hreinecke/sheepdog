@@ -290,6 +290,11 @@ struct siocb {
 	uint8_t ec_index;
 	uint8_t copy_policy;
 	uint8_t wildcard;
+	/*
+	 * The write has to be durable on return, even with nosync (see
+	 * iocb_fua())
+	 */
+	bool fua;
 };
 
 /* This structure is used to pass parameters to vdi_* functions. */

@@ -1114,6 +1114,17 @@ out:
 	return ret;
 }
 
+/*
+ * nosync drops O_SYNC/O_DSYNC from the writes to the backend, and nvmet
+ * advertises a volatile write cache instead (subsys->wce): then the
+ * host relies on FUA for single writes to be durable on completion.
+ * Without nosync, writes don't have to be made durable explicitly.
+ */
+static bool iocb_fua(const struct sd_req *hdr)
+{
+	return sys->nosync && (hdr->flags & SD_FLAG_CMD_FUA);
+}
+
 int peer_write_obj(struct request *req)
 {
 	struct sd_req *hdr = &req->rq;
@@ -1127,6 +1138,7 @@ int peer_write_obj(struct request *req)
 	iocb.offset = hdr->obj.offset;
 	iocb.ec_index = hdr->obj.ec_index;
 	iocb.copy_policy = hdr->obj.copy_policy;
+	iocb.fua = iocb_fua(hdr);
 
 	ret = sd_store->write(oid, &iocb);
 #ifdef HAVE_NVMET
@@ -1152,6 +1164,7 @@ int peer_create_and_write_obj(struct request *req)
 	iocb.ec_index = hdr->obj.ec_index;
 	iocb.copy_policy = hdr->obj.copy_policy;
 	iocb.offset = hdr->obj.offset;
+	iocb.fua = iocb_fua(hdr);
 
 	return sd_store->create_and_write(hdr->obj.oid, &iocb);
 }
