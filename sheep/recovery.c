@@ -75,6 +75,18 @@ struct recovery_info {
 	 */
 	uint32_t nr_stalled;
 
+	/*
+	 * Number of direct recovery works (see direct_queue_recovery_work())
+	 * in flight. Unlike the pipeline's works they aren't covered by
+	 * ->done and ->next, but they use this recovery_info as well, and
+	 * write the objects they recover: the recovery must neither finish
+	 * nor be superseded before they are done, see run_next_rw() and
+	 * try_finish_recovery().
+	 */
+	uint32_t nr_direct;
+	/* finish_recovery() is due once the direct works are done */
+	bool finish_pending;
+
 	struct vnode_info *old_vinfo;
 	struct vnode_info *cur_vinfo;
 
@@ -738,6 +750,9 @@ bool node_in_recovery(void)
 	return main_thread_get(current_rinfo) != NULL;
 }
 
+static inline bool run_next_rw(void);
+static inline void finish_recovery(struct recovery_info *rinfo);
+
 static void direct_recover_object_main(struct work *work)
 {
 	struct recovery_work *rw = container_of(work, struct recovery_work,
@@ -746,22 +761,36 @@ static void direct_recover_object_main(struct work *work)
 						struct recovery_obj_work,
 						base);
 
-	struct recovery_info *rinfo;
+	struct recovery_info *rinfo = rw->rinfo;
 	uint32_t stalled;
 
 	release_recovering_oid(row->oid);
 	wakeup_requests_on_oid(row->oid);
 	free_recovery_obj_work(row);
 
+	/* Neither finished nor superseded while we were running */
+	sd_assert(rinfo == main_thread_get(current_rinfo));
+	sd_assert(rinfo->nr_direct > 0);
+	rinfo->nr_direct--;
+
+	/*
+	 * A superseding or finishing recovery may have been waiting for us.
+	 * While the object list is being prepared finish_object_list() takes
+	 * care of that, it still uses this recovery_info.
+	 */
+	if (rinfo->state != RW_PREPARE_LIST && run_next_rw())
+		return;
+	if (rinfo->finish_pending) {
+		if (!rinfo->nr_direct)
+			finish_recovery(rinfo);
+		return;
+	}
+
 	/*
 	 * Pipeline slots which ran into this object being claimed did not queue
 	 * anything, see recover_next_object().  Nobody else is going to kick
 	 * them, so refill the pipeline now that the object is free again.
 	 */
-	rinfo = main_thread_get(current_rinfo);
-	if (!rinfo)
-		return;
-
 	stalled = rinfo->nr_stalled;
 	rinfo->nr_stalled = 0;
 	for (uint32_t i = 0; i < stalled; i++) {
@@ -801,6 +830,7 @@ static void direct_queue_recovery_work(uint64_t oid)
 	rw->cur_vinfo = grab_vnode_info(rinfo->cur_vinfo);
 	rw->old_vinfo = grab_vnode_info(rinfo->old_vinfo);
 
+	rinfo->nr_direct++;
 	queue_work(sys->recovery_wqueue, &rw->work);
 }
 
@@ -941,8 +971,14 @@ static inline bool run_next_rw(void)
 	if (nrinfo == NULL)
 		return false;
 
-	/* Some objects are still in recovery. */
-	if (cur->done < cur->next) {
+	/*
+	 * Some objects are still in recovery. Wait for them: they would
+	 * write their objects after the next recovery's update_epoch()
+	 * below has moved the objects this node doesn't hold any more out
+	 * of the way -- and leave a stale copy, which this node would take
+	 * for a recovered one when it holds the object again later.
+	 */
+	if (cur->done < cur->next || cur->nr_direct) {
 		sd_debug("some threads still running, wait for completion");
 		return true;
 	}
@@ -1012,6 +1048,18 @@ static inline void finish_recovery(struct recovery_info *rinfo)
 #ifdef HAVE_NVMET
 	nvmet_notify_recovery_change(false);
 #endif
+}
+
+/* Finish the recovery, unless direct recovery works still use it */
+static void try_finish_recovery(struct recovery_info *rinfo)
+{
+	if (rinfo->nr_direct) {
+		sd_debug("waiting for %u direct recovery works",
+			 rinfo->nr_direct);
+		rinfo->finish_pending = true;
+		return;
+	}
+	finish_recovery(rinfo);
 }
 
 static void recover_next_object(struct recovery_info *rinfo)
@@ -1191,7 +1239,7 @@ static void recover_object_main(struct work *work)
 	free_recovery_obj_work(row);
 	return;
 finish_recovery:
-	finish_recovery(rinfo);
+	try_finish_recovery(rinfo);
 	free_recovery_obj_work(row);
 }
 
@@ -1221,7 +1269,7 @@ static void finish_object_list(struct work *work)
 	uint32_t nr_threads = md_nr_disks() * 2;
 
 	if (rinfo->cancel) {
-		finish_recovery(rinfo);
+		try_finish_recovery(rinfo);
 		return;
 	}
 
@@ -1235,7 +1283,7 @@ static void finish_object_list(struct work *work)
 		return;
 
 	if (!rinfo->count) {
-		finish_recovery(rinfo);
+		try_finish_recovery(rinfo);
 		return;
 	}
 
