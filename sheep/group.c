@@ -894,7 +894,12 @@ static struct vnode_info *alloc_old_vnode_info(void)
 	return old;
 }
 
-static void setup_backend_store(const struct cluster_info *cinfo)
+/*
+ * local_epoch is the latest epoch of this node before it joined the
+ * cluster, or 0 if it didn't just join.
+ */
+static void setup_backend_store(const struct cluster_info *cinfo,
+				uint32_t local_epoch)
 {
 	int ret;
 
@@ -913,11 +918,17 @@ static void setup_backend_store(const struct cluster_info *cinfo)
 
 	/*
 	 * We need to purge the stale objects for sheep joining back
-	 * after crash
+	 * after crash.  They are the objects of the last epoch this node
+	 * was part of: recovery finds them in the stale directory by that
+	 * epoch, when the object history leads it to this node.  The epoch
+	 * log of the cluster's epoch, which reconcile_epoch_log() wrote,
+	 * doesn't list this node.
 	 */
 	if (xlfind(&sys->this_node, cinfo->nodes, cinfo->nr_nodes,
 		   node_cmp) == NULL) {
-		ret = sd_store->purge_obj();
+		if (!local_epoch || local_epoch > cinfo->epoch)
+			local_epoch = get_latest_epoch();
+		ret = sd_store->purge_obj(local_epoch);
 		if (ret != SD_RES_SUCCESS)
 			panic("can't remove stale objects");
 	}
@@ -1189,7 +1200,7 @@ static bool membership_changed(const struct cluster_info *cinfo,
 static void update_cluster_info(const struct cluster_info *cinfo,
 				const struct sd_node *joined,
 				const struct rb_root *nroot,
-				size_t nr_nodes)
+				size_t nr_nodes, uint32_t local_epoch)
 {
 	struct vnode_info *old_vnode_info;
 
@@ -1197,7 +1208,7 @@ static void update_cluster_info(const struct cluster_info *cinfo,
 		 sd_status_to_string(cinfo->status), cinfo->epoch);
 
 	if (!sys->gateway_only)
-		setup_backend_store(cinfo);
+		setup_backend_store(cinfo, local_epoch);
 
 	/*
 	 * The reference count of old_vnode_info is decremented at the last
@@ -1681,7 +1692,7 @@ main_fn void sd_accept_handler(const struct sd_node *joined,
 			       const void *opaque)
 {
 	const struct cluster_info *cinfo = opaque;
-	uint32_t verify_epoch = 0;
+	uint32_t verify_epoch = 0, local_epoch = 0;
 	struct sd_node *n;
 	uint16_t flags;
 
@@ -1711,10 +1722,13 @@ main_fn void sd_accept_handler(const struct sd_node *joined,
 	if (sys_get_status() == SD_STATUS_SHUTDOWN)
 		return;
 
-	if (node_is_local(joined) && !sys->gateway_only)
+	if (node_is_local(joined) && !sys->gateway_only) {
+		/* before reconcile_epoch_log() adds the cluster's epoch */
+		local_epoch = get_latest_epoch();
 		verify_epoch = reconcile_epoch_log(cinfo);
+	}
 
-	update_cluster_info(cinfo, joined, nroot, nr_nodes);
+	update_cluster_info(cinfo, joined, nroot, nr_nodes, local_epoch);
 
 	if (node_is_local(joined)) {
 		queue_epoch_verify_work(verify_epoch);

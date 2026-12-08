@@ -832,12 +832,10 @@ int tree_get_hash(uint64_t oid, uint32_t epoch, uint8_t *sha1)
 	return ret;
 }
 
-int tree_purge_obj(void)
+/* Move all objects to the stale directory, as objects of the epoch */
+int tree_purge_obj(uint32_t epoch)
 {
-	uint32_t tgt_epoch = get_latest_epoch();
-
-	return for_each_object_in_wd(move_object_to_stale_dir, true,
-				     &tgt_epoch);
+	return for_each_object_in_wd(move_object_to_stale_dir, true, &epoch);
 }
 
 static struct store_driver tree_store = {

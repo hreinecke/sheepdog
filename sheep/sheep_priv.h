@@ -337,7 +337,7 @@ struct store_driver {
 	/* Operations in recovery */
 	int (*link)(uint64_t oid, uint32_t tgt_epoch);
 	int (*update_epoch)(uint32_t epoch);
-	int (*purge_obj)(void);
+	int (*purge_obj)(uint32_t epoch);
 	/* Operations for snapshot */
 	int (*cleanup)(void);
 };
@@ -358,7 +358,7 @@ int default_format(void);
 int default_remove_object(uint64_t oid, uint8_t ec_index);
 void default_forget_object(uint64_t oid);
 int default_get_hash(uint64_t oid, uint32_t epoch, uint8_t *sha1);
-int default_purge_obj(void);
+int default_purge_obj(uint32_t epoch);
 
 int tree_init(void);
 bool tree_exist(uint64_t oid, uint8_t ec_index);
@@ -371,7 +371,7 @@ int tree_cleanup(void);
 int tree_format(void);
 int tree_remove_object(uint64_t oid, uint8_t ec_index);
 int tree_get_hash(uint64_t oid, uint32_t epoch, uint8_t *sha1);
-int tree_purge_obj(void);
+int tree_purge_obj(uint32_t epoch);
 
 int for_each_object_in_wd(int (*func)(uint64_t, const char *, uint32_t,
 				      uint8_t, struct vnode_info *, void *),
