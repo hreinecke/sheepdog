@@ -424,6 +424,30 @@ static void finish_local_request(struct request *req)
 }
 
 /*
+ * Requests which must not be answered by a node which may have been
+ * removed from the cluster, see sys_lease_expired()
+ */
+static inline bool is_fenced_op(const struct sd_op_template *op)
+{
+	return op && (is_peer_op(op) || is_gateway_op(op));
+}
+
+/*
+ * Called right before a request is answered: whatever it did, it may
+ * have been done after this node had been removed from the cluster, so
+ * don't answer it then. Only SD_RES_KILLED is safe: the gateway of the
+ * peer retries the request (on another node, once the cluster has moved
+ * on), the nvmet target reports a path error, so the host retries on
+ * another path.
+ */
+static inline void fence_request(struct request *req)
+{
+	if (is_fenced_op(req->op) && req->rp.result != SD_RES_KILLED &&
+	    sys_lease_expired())
+		req->rp.result = SD_RES_KILLED;
+}
+
+/*
  * Results which gateway_op_done() acts upon -- retrying the request, or
  * leaving the cluster on a local EIO -- and which therefore have to be
  * handled on the main thread. Keep in sync with gateway_op_done().
@@ -487,6 +511,7 @@ static void local_gateway_work(struct work *work)
 	if (refcount_dec(&req->refcnt) > 0)
 		return;
 	stat_request_end(req);
+	fence_request(req);
 	finish_local_request(req);
 }
 
@@ -671,6 +696,11 @@ void queue_request(struct request *req)
 		break;
 	default:
 		break;
+	}
+
+	if (is_fenced_op(req->op) && sys_lease_expired()) {
+		rsp->result = SD_RES_KILLED;
+		goto done;
 	}
 
 	req->vinfo = get_vnode_info();
@@ -959,6 +989,7 @@ main_fn void put_request(struct request *req)
 		return;
 
 	stat_request_end(req);
+	fence_request(req);
 
 	if (req->local) {
 		if (req->local_done)

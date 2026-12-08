@@ -602,6 +602,15 @@ static inline uint64_t clock_get_time(void)
 	return (uint64_t)ts.tv_sec * 1000000000LL + (uint64_t)ts.tv_nsec;
 }
 
+/* Nanoseconds since some unspecified point, never jumps */
+static inline uint64_t clock_get_monotonic(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000LL + (uint64_t)ts.tv_nsec;
+}
+
 char *xstrdup(const char *s);
 uint32_t str_to_u32(const char *nptr);
 uint16_t str_to_u16(const char *nptr);

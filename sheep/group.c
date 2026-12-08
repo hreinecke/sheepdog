@@ -1751,6 +1751,57 @@ main_fn void sd_leave_handler(const struct sd_node *left,
 #endif
 }
 
+/*
+ * Lease based fencing.
+ *
+ * A cluster driver which keeps the membership of this node alive with a
+ * lease (etcd) removes the node from the cluster once that lease has
+ * expired. A node which has been stalled -- or cut off from the lease
+ * server -- for that long only learns about it when it gets to talk to
+ * the lease server again, and would happily answer I/O from its own,
+ * by now possibly stale, objects in the meantime. Writes going to peers
+ * are refused by them for the old epoch, but reads served from local
+ * objects are not.
+ *
+ * So the driver tells us whenever the lease has been renewed: 'start' is
+ * the monotonic time the renewal was *sent*, so the lease server cannot
+ * have started the new term earlier, and 'ttl' (in seconds) is the term.
+ * Until that term is over (minus a margin for clock rate differences)
+ * the node is guaranteed to be a member; afterwards sys_lease_expired()
+ * returns true and peer and gateway I/O is refused with SD_RES_KILLED
+ * (see queue_request() and fence_request()), until the lease is renewed
+ * again -- or the driver finds it has really expired and kills the node.
+ *
+ * A deadline of 0 means no lease, ie the driver doesn't use one.
+ */
+static uint64_t lease_deadline;
+static int lease_fenced;
+
+void sys_lease_renewed(uint64_t start, unsigned int ttl)
+{
+	uint64_t term = (uint64_t)ttl * 1000000000ULL;
+	uint64_t margin = MAX(term / 10, 500000000ULL);
+
+	if (term <= margin)
+		return;
+	__atomic_store_n(&lease_deadline, start + term - margin,
+			 __ATOMIC_RELEASE);
+	if (uatomic_xchg(&lease_fenced, 0))
+		sd_notice("lease renewed, serving I/O again");
+}
+
+bool sys_lease_expired(void)
+{
+	uint64_t deadline = __atomic_load_n(&lease_deadline, __ATOMIC_ACQUIRE);
+
+	if (!deadline || clock_get_monotonic() < deadline)
+		return false;
+	if (!uatomic_xchg(&lease_fenced, 1))
+		sd_err("lease not renewed in time, this node may have been "
+		       "removed from the cluster, refusing I/O");
+	return true;
+}
+
 main_fn void sd_kill_handler(const struct sd_node *killed)
 {
 	sd_debug("kill %s", node_to_str(killed));

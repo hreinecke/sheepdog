@@ -2894,14 +2894,19 @@ static void *etcd_member_watcher(void *arg)
 
 static void etcd_lease_refresh(void *arg)
 {
+	unsigned int interval = this_ctx->ttl * 500;
+	uint64_t start;
 	int ret;
 
 	if (etcd_cinfo.status == SD_STATUS_SHUTDOWN ||
 	    etcd_cinfo.status == SD_STATUS_KILLED)
 		return;
 
+	start = clock_get_monotonic();
 	ret = etcd_lease_keepalive(this_ctx);
-	if (ret == -EKEYEXPIRED) {
+	if (!ret)
+		sys_lease_renewed(start, this_ctx->ttl);
+	else if (ret == -EKEYEXPIRED) {
 		/*
 		 * The lease has expired before we got around to refresh
 		 * it -- this node must have been stalled -- so etcd dropped
@@ -2918,14 +2923,22 @@ static void etcd_lease_refresh(void *arg)
 		       "cluster, exiting");
 		sd_kill_handler(&this_node.node);
 		return;
-	} else if (ret < 0)
+	} else {
 		sd_err("failed to refresh lease, error %d", ret);
+		/*
+		 * Try again soon: waiting for another half term would
+		 * have this node refuse I/O for no good reason when the
+		 * lease server was only briefly unreachable, see
+		 * sys_lease_expired().
+		 */
+		interval = MIN(interval, 1000);
+	}
 
 	/*
 	 * Always re-arm the timer; giving up here would leave the node
 	 * running without ever refreshing its lease again.
 	 */
-	add_timer(arg, this_ctx->ttl * 500);
+	add_timer(arg, interval);
 }
 
 /*
@@ -3049,6 +3062,7 @@ static int etcd_leave(void)
 static int etcd_cluster_init(const char *option)
 {
 	char *hosts, *to, *p;
+	uint64_t start;
 	int ret = 0;
 	char *addr = NULL;
 	static struct timer t = {
@@ -3098,11 +3112,13 @@ static int etcd_cluster_init(const char *option)
 		goto out;
 	}
 
+	start = clock_get_monotonic();
 	ret = etcd_lease_grant(this_ctx);
 	if (ret < 0) {
 		sd_err("no lease granted, error %d", ret);
 		goto out;
 	}
+	sys_lease_renewed(start, this_ctx->ttl);
 	add_timer(&t, this_ctx->ttl * 500);
 	this_node.ctx = this_ctx;
 	this_node.status = STATUS_INIT;

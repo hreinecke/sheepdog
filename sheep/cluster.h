@@ -204,6 +204,8 @@ void sd_accept_handler(const struct sd_node *joined,
 void sd_leave_handler(const struct sd_node *left, const struct rb_root *nroot,
 		      size_t nr_members);
 void sd_kill_handler(const struct sd_node *killed);
+/* For drivers with leases: monotonic time the renewal was sent, term in s */
+void sys_lease_renewed(uint64_t start, unsigned int ttl);
 void sd_notify_handler(const struct sd_node *sender, void *msg, size_t msg_len);
 bool sd_block_handler(const struct sd_node *sender);
 int sd_reconnect_handler(void);
