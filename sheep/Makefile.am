@@ -92,6 +92,7 @@ sheep_SOURCES		+= rdma_server.c rdma_client.c
 endif
 
 sheep_LDADD	  	= ../lib/libsd.a ../lib/libisa.a -luuid -lpthread -lm -ljson-c \
+			  -lurcu-bp \
 			  $(libacrd_LIBS) $(corosync_LIBS) $(LIBS)
 
 if BUILD_RDMA

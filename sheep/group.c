@@ -9,6 +9,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <urcu-bp.h>
+
 #include "sheep_priv.h"
 
 struct node {
@@ -32,7 +34,15 @@ static refcnt_t nr_get_vdis_works;
 static struct sd_mutex pending_block_mutex = SD_MUTEX_INITIALIZER;
 static struct sd_mutex pending_notify_mutex = SD_MUTEX_INITIALIZER;
 
-static main_thread(struct vnode_info *) current_vnode_info;
+/*
+ * The current vnode information.
+ *
+ * Only the main thread replaces it, see set_vnode_info(), but any thread may
+ * take a reference with get_vnode_info().  The pointer itself holds one
+ * reference, which is only dropped once an RCU grace period has elapsed, so a
+ * reader which loaded the old pointer can still safely grab it.
+ */
+static struct vnode_info *current_vnode_info;
 static main_thread(struct list_head *) pending_block_list;
 static main_thread(struct list_head *) pending_notify_list;
 
@@ -143,18 +153,32 @@ struct vnode_info *grab_vnode_info(struct vnode_info *vnode_info)
 }
 
 /*
- * Get a reference to the currently active vnode information structure,
- * this must only be called from the main thread.
- * This can return NULL if cluster is not started yet.
+ * Get a reference to the currently active vnode information structure.
+ * This can be called from any thread, and returns NULL if the cluster is not
+ * started yet.
  */
-main_fn struct vnode_info *get_vnode_info(void)
+struct vnode_info *get_vnode_info(void)
 {
-	struct vnode_info *cur_vinfo = main_thread_get(current_vnode_info);
+	struct vnode_info *cur_vinfo;
 
-	if (cur_vinfo == NULL)
-		return NULL;
+	rcu_read_lock();
+	cur_vinfo = rcu_dereference(current_vnode_info);
+	if (cur_vinfo)
+		grab_vnode_info(cur_vinfo);
+	rcu_read_unlock();
 
-	return grab_vnode_info(cur_vinfo);
+	return cur_vinfo;
+}
+
+/*
+ * The current vnode information as seen by the main thread.  As the main
+ * thread is the only one replacing it, no reference is needed as long as the
+ * caller doesn't call set_vnode_info() while using it.
+ */
+static main_fn struct vnode_info *main_vnode_info(void)
+{
+	assert(is_main_thread());
+	return current_vnode_info;
 }
 
 /* Release a reference to the current vnode information. */
@@ -167,6 +191,44 @@ void put_vnode_info(struct vnode_info *vnode_info)
 			free(vnode_info);
 		}
 	}
+}
+
+struct vnode_info_rcu {
+	struct rcu_head rcu;
+	struct vnode_info *vinfo;
+};
+
+static void put_vnode_info_rcu(struct rcu_head *head)
+{
+	struct vnode_info_rcu *vr = container_of(head, struct vnode_info_rcu,
+						 rcu);
+
+	put_vnode_info(vr->vinfo);
+	free(vr);
+}
+
+/*
+ * Make 'new' the current vnode information, taking over the reference of the
+ * caller.
+ *
+ * Returns the previous vnode information with a reference the caller has to
+ * drop; the reference held by current_vnode_info itself is only dropped after
+ * a grace period, when no reader in get_vnode_info() can see it any more.
+ */
+static main_fn struct vnode_info *set_vnode_info(struct vnode_info *new)
+{
+	struct vnode_info *old = main_vnode_info();
+	struct vnode_info_rcu *vr;
+
+	rcu_assign_pointer(current_vnode_info, new);
+	if (!old)
+		return NULL;
+
+	vr = xmalloc(sizeof(*vr));
+	vr->vinfo = old;
+	call_rcu(&vr->rcu, put_vnode_info_rcu);
+
+	return grab_vnode_info(old);
 }
 
 static void recalculate_vnodes(struct rb_root *nroot)
@@ -1160,13 +1222,10 @@ static void update_cluster_info(const struct cluster_info *cinfo,
 		setup_backend_store(cinfo);
 
 	/*
-	 * We need use main_thread_get() to obtain current_vnode_info. The
-	 * reference count of old_vnode_info is decremented at the last of this
-	 * function in order to release old_vnode_info. The counter part
-	 * of this dereference is alloc_vnode_info().
+	 * The reference count of old_vnode_info is decremented at the last
+	 * of this function in order to release old_vnode_info.
 	 */
-	old_vnode_info = main_thread_get(current_vnode_info);
-	main_thread_set(current_vnode_info, alloc_vnode_info(nroot));
+	old_vnode_info = set_vnode_info(alloc_vnode_info(nroot));
 	update_cluster_nodes(nroot);
 
 	if (node_is_local(joined)) {
@@ -1174,7 +1233,7 @@ static void update_cluster_info(const struct cluster_info *cinfo,
 
 		if (0 < cinfo->epoch && cinfo->status == SD_STATUS_OK) {
 			struct vnode_info *members = grab_vnode_info(
-				main_thread_get(current_vnode_info));
+				main_vnode_info());
 
 			if (members->nr_nodes == 1) {
 				sd_debug("Currently, there are no other"
@@ -1213,11 +1272,11 @@ static void update_cluster_info(const struct cluster_info *cinfo,
 				panic("cannot log current epoch %d",
 				      sys->cinfo.epoch);
 
-			start_recovery(main_thread_get(current_vnode_info),
+			start_recovery(main_vnode_info(),
 				       old_vnode_info, true, false);
 		} else if (!was_cluster_shutdowned() || wildcard_recovery) {
-			start_recovery(main_thread_get(current_vnode_info),
-				       main_thread_get(current_vnode_info),
+			start_recovery(main_vnode_info(),
+				       main_vnode_info(),
 				       false, wildcard_recovery);
 
 			/*
@@ -1619,7 +1678,7 @@ static void queue_epoch_verify_work(uint32_t epoch)
 
 	if (epoch == 0)
 		return;
-	members = grab_vnode_info(main_thread_get(current_vnode_info));
+	members = get_vnode_info();
 	if (!members)
 		return;
 	if (members->nr_nodes <= 1) {
@@ -1721,12 +1780,7 @@ main_fn void sd_leave_handler(const struct sd_node *left,
 		/* Mark leave node as gateway only node */
 		sys->this_node.nr_vnodes = 0;
 
-	/*
-	 * Using main_thread_get() instead of get_vnode_info() is allowed
-	 * because of the same reason of update_cluster_info()
-	 */
-	old_vnode_info = main_thread_get(current_vnode_info);
-	main_thread_set(current_vnode_info, alloc_vnode_info(nroot));
+	old_vnode_info = set_vnode_info(alloc_vnode_info(nroot));
 	update_cluster_nodes(nroot);
 	if (sys_get_status() == SD_STATUS_OK) {
 		if (is_gateway_only_cluster(nroot)) {
@@ -1737,7 +1791,7 @@ main_fn void sd_leave_handler(const struct sd_node *left,
 		ret = inc_and_log_epoch();
 		if (ret != 0)
 			panic("cannot log current epoch %d", sys->cinfo.epoch);
-		start_recovery(main_thread_get(current_vnode_info),
+		start_recovery(main_vnode_info(),
 			       old_vnode_info, true, false);
 	}
 
@@ -1832,18 +1886,14 @@ static void update_node_info(struct sd_node *node)
 
 static void kick_node_recover(void)
 {
-	/*
-	 * Using main_thread_get() instead of get_vnode_info() is allowed
-	 * because of the same reason of update_cluster_info()
-	 */
-	struct vnode_info *old = main_thread_get(current_vnode_info);
+	struct vnode_info *old = main_vnode_info();
 	int ret;
 
-	main_thread_set(current_vnode_info, alloc_vnode_info(&old->nroot));
+	old = set_vnode_info(alloc_vnode_info(&old->nroot));
 	ret = inc_and_log_epoch();
 	if (ret != 0)
 		panic("cannot log current epoch %d", sys->cinfo.epoch);
-	start_recovery(main_thread_get(current_vnode_info), old, true, false);
+	start_recovery(main_vnode_info(), old, true, false);
 	put_vnode_info(old);
 }
 

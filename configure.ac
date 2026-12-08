@@ -108,7 +108,7 @@ AC_CHECK_HEADERS([arpa/inet.h fcntl.h limits.h netdb.h netinet/in.h \
 		  sys/ioctl.h sys/param.h sys/socket.h \
 		  syslog.h unistd.h sys/types.h getopt.h malloc.h ])
 
-AC_CHECK_HEADERS([urcu.h urcu/uatomic.h],,
+AC_CHECK_HEADERS([urcu.h urcu-bp.h urcu/uatomic.h],,
 	AC_MSG_ERROR(liburcu 0.6.0 or later is required))
 
 AC_CHECK_HEADERS([json-c/json.h],,
