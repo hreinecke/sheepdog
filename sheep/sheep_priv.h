@@ -578,7 +578,7 @@ struct recovery_throttling get_recovery(void);
 int sd_write_object(uint64_t oid, char *data, unsigned int datalen,
 		    uint64_t offset, bool create);
 int sd_write_object_fwd(uint64_t oid, char *data, unsigned int datalen,
-			uint64_t offset, bool create);
+			uint64_t offset, bool create, uint16_t flags);
 int sd_write_object_sync_reclaim(uint64_t oid, char *data,
 				 unsigned int datalen, uint64_t offset);
 int sd_write_object_tgt(uint64_t oid, uint64_t cow_oid,

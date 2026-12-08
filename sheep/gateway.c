@@ -897,7 +897,7 @@ int gateway_write_obj(struct request *req)
 		ret = sd_write_object_fwd(hdr->obj.oid, (char *)zeroed_refs,
 				      nr_vids * sizeof(*zeroed_refs),
 				      offsetof(struct sd_inode, gref)
-				      + start * sizeof(*zeroed_refs), false);
+				      + start * sizeof(*zeroed_refs), false, 0);
 		if (ret != SD_RES_SUCCESS) {
 			sd_err("updating reference count of inode object %016"
 			       PRIx64 " failed: %s", hdr->obj.oid,
@@ -988,7 +988,9 @@ static int gateway_handle_cow(struct request *req)
 	}
 
 	memcpy(buf + req_hdr->obj.offset, req->data, req_hdr->data_length);
-	ret = sd_write_object_fwd(oid, buf, len, 0, true); /* true to CREATE */
+	/* true to CREATE */
+	ret = sd_write_object_fwd(oid, buf, len, 0, true,
+				  req_hdr->flags & SD_FLAG_CMD_FUA);
 out:
 	free(buf);
 	return ret;

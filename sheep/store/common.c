@@ -640,11 +640,12 @@ int sd_write_object(uint64_t oid, char *data, unsigned int datalen,
 	return __sd_write_object(oid, 0, data, datalen, offset, create, 0);
 }
 
+/* 'flags' are the request flags besides SD_FLAG_CMD_FWD, e.g. SD_FLAG_CMD_FUA */
 int sd_write_object_fwd(uint64_t oid, char *data, unsigned int datalen,
-			uint64_t offset, bool create)
+			uint64_t offset, bool create, uint16_t flags)
 {
 	return __sd_write_object(oid, 0, data, datalen, offset, create,
-				 SD_FLAG_CMD_FWD);
+				 SD_FLAG_CMD_FWD | flags);
 }
 
 /*
