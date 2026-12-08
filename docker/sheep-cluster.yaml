@@ -24,7 +24,7 @@ services:
       - "127.0.0.1:8000:8000"
       - "127.0.0.1:9000:9000"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE0_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE0_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP0_IP}
@@ -56,7 +56,7 @@ services:
       - "127.0.0.1:8001:8000"
       - "127.0.0.1:9001:9001"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE1_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE1_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP1_IP}
@@ -88,7 +88,7 @@ services:
       - "127.0.0.1:8002:8000"
       - "127.0.0.1:9002:9002"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE2_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE2_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP2_IP}
@@ -120,7 +120,7 @@ services:
       - "127.0.0.1:8003:8000"
       - "127.0.0.1:9003:9003"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE3_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE3_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP3_IP}
@@ -152,7 +152,7 @@ services:
       - "127.0.0.1:8004:8000"
       - "127.0.0.1:9004:9004"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE4_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE4_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP4_IP}
@@ -184,7 +184,7 @@ services:
       - "127.0.0.1:8005:8000"
       - "127.0.0.1:9005:9005"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE5_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE5_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP5_IP}
@@ -216,7 +216,7 @@ services:
       - "127.0.0.1:8006:8000"
       - "127.0.0.1:9006:9006"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE6_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE6_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP6_IP}
@@ -248,7 +248,7 @@ services:
       - "127.0.0.1:8007:8000"
       - "127.0.0.1:9007:9007"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE7_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE7_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP7_IP}
@@ -280,7 +280,7 @@ services:
       - "127.0.0.1:8008:8000"
       - "127.0.0.1:9008:9008"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE8_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE8_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP8_IP}
@@ -312,7 +312,7 @@ services:
       - "127.0.0.1:8009:8000"
       - "127.0.0.1:9009:9009"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE9_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE9_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP9_IP}
@@ -344,7 +344,7 @@ services:
       - "127.0.0.1:8010:8000"
       - "127.0.0.1:9010:9010"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE10_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE10_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP10_IP}
@@ -376,7 +376,7 @@ services:
       - "127.0.0.1:8011:8000"
       - "127.0.0.1:9011:9011"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE11_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE11_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP11_IP}
@@ -408,7 +408,7 @@ services:
       - "127.0.0.1:8012:8000"
       - "127.0.0.1:9012:9012"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE12_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE12_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP12_IP}
@@ -440,7 +440,7 @@ services:
       - "127.0.0.1:8013:8000"
       - "127.0.0.1:9013:9013"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE13_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE13_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP13_IP}
@@ -472,7 +472,7 @@ services:
       - "127.0.0.1:8014:8000"
       - "127.0.0.1:9014:9014"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE14_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE14_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP14_IP}
@@ -504,7 +504,7 @@ services:
       - "127.0.0.1:8015:8000"
       - "127.0.0.1:9015:9015"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE15_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE15_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP15_IP}
@@ -536,7 +536,7 @@ services:
       - "127.0.0.1:8016:8000"
       - "127.0.0.1:9016:9016"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE16_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE16_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP16_IP}
@@ -568,7 +568,7 @@ services:
       - "127.0.0.1:8017:8000"
       - "127.0.0.1:9017:9017"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE17_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE17_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP17_IP}
@@ -600,7 +600,7 @@ services:
       - "127.0.0.1:8018:8000"
       - "127.0.0.1:9018:9018"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE18_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE18_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP18_IP}
@@ -632,7 +632,7 @@ services:
       - "127.0.0.1:8019:8000"
       - "127.0.0.1:9019:9019"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE19_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE19_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP19_IP}
@@ -664,7 +664,7 @@ services:
       - "127.0.0.1:8020:8000"
       - "127.0.0.1:9020:9020"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE20_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE20_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP20_IP}
@@ -696,7 +696,7 @@ services:
       - "127.0.0.1:8021:8000"
       - "127.0.0.1:9021:9021"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE21_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE21_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP21_IP}
@@ -728,7 +728,7 @@ services:
       - "127.0.0.1:8022:8000"
       - "127.0.0.1:9022:9022"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE22_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE22_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP22_IP}
@@ -760,7 +760,7 @@ services:
       - "127.0.0.1:8023:8000"
       - "127.0.0.1:9023:9023"
     environment:
-      - SHEEP_CLUSTER_DRIVER=etcd:${NODE23_IP}
+      - SHEEP_CLUSTER_DRIVER=etcd:${NODE23_IP},timeout=${SHEEP_ETCD_TTL:-10}
       - SHEEP_LOGGING=${SHEEP_LOGGING}
       - SHEEP_BASE_DIR=${SHEEP_BASE_DIR}
       - SHEEP_ADDR=${SHEEP23_IP}

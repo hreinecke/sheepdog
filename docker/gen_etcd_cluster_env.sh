@@ -31,6 +31,9 @@ echo "SHEEP_BASE_DIR=\${SHEEP_STORE}"
 echo "STORE=\${SHEEP_STORE}"
 echo "SHEEP_LOGGING=level=notice,dst=stdout"
 echo "SHEEP_TRANSPORT=tcp"
+# etcd lease TTL in seconds; the lease is refreshed every TTL/2, so a
+# crashed or stalled sheep is removed TTL/2 to TTL seconds after it stopped
+echo "SHEEP_ETCD_TTL=10"
 
 for i in $(seq ${NUM_NODES}); do
     node=$(( $i - 1 ))
