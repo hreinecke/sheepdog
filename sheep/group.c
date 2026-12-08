@@ -31,8 +31,6 @@ static struct sd_mutex wait_vdis_lock = SD_MUTEX_INITIALIZER;
 static struct sd_cond wait_vdis_cond = SD_COND_INITIALIZER;
 static refcnt_t nr_get_vdis_works;
 
-static struct sd_mutex pending_block_mutex = SD_MUTEX_INITIALIZER;
-static struct sd_mutex pending_notify_mutex = SD_MUTEX_INITIALIZER;
 
 /*
  * The current vnode information.
@@ -43,6 +41,11 @@ static struct sd_mutex pending_notify_mutex = SD_MUTEX_INITIALIZER;
  * reader which loaded the old pointer can still safely grab it.
  */
 static struct vnode_info *current_vnode_info;
+/*
+ * The local cluster requests waiting for their block or notify event, in the
+ * order they were sent; only accessed from the main thread, the cluster
+ * driver calls the event handlers from there.
+ */
 static main_thread(struct list_head *) pending_block_list;
 static main_thread(struct list_head *) pending_notify_list;
 
@@ -423,12 +426,10 @@ main_fn bool sd_block_handler(const struct sd_node *sender)
 
 	cluster_op_running = true;
 
-	sd_mutex_lock(&pending_block_mutex);
 	l = main_thread_get(pending_block_list);
 	if (!list_empty(l))
 		req = list_first_entry(l, struct request,
 				       pending_list);
-	sd_mutex_unlock(&pending_block_mutex);
 	if (!req) {
 		sd_warn("empty block list");
 		cluster_op_running = false;
@@ -457,15 +458,12 @@ main_fn void queue_cluster_request(struct request *req)
 	sd_debug("%s (%p)", op_name(req->op), req);
 
 	if (has_process_work(req->op)) {
-		sd_mutex_lock(&pending_block_mutex);
 		list_add_tail(&req->pending_list,
 			      main_thread_get(pending_block_list));
-		sd_mutex_unlock(&pending_block_mutex);
 		ret = sys->cdrv->block();
 		if (ret != SD_RES_SUCCESS) {
 			sd_err("failed to broadcast block to cluster, %s",
 			       sd_strerror(ret));
-			sd_mutex_lock(&pending_block_mutex);
 			list_for_each_entry(tmp,
 					    main_thread_get(pending_block_list),
 					    pending_list) {
@@ -474,7 +472,6 @@ main_fn void queue_cluster_request(struct request *req)
 					break;
 				}
 			}
-			sd_mutex_unlock(&pending_block_mutex);
 			goto error;
 		}
 	} else {
@@ -484,15 +481,12 @@ main_fn void queue_cluster_request(struct request *req)
 		msg = prepare_cluster_msg(req, &size);
 		msg->rsp.result = SD_RES_SUCCESS;
 
-		sd_mutex_lock(&pending_notify_mutex);
 		list_add_tail(&req->pending_list,
 			      main_thread_get(pending_notify_list));
-		sd_mutex_unlock(&pending_notify_mutex);
 		ret = sys->cdrv->notify(msg, size);
 		if (ret != SD_RES_SUCCESS) {
 			sd_err("failed to broadcast notify to cluster, %s",
 			       sd_strerror(ret));
-			sd_mutex_lock(&pending_notify_mutex);
 			list_for_each_entry(tmp,
 					    main_thread_get(pending_notify_list),
 					    pending_list) {
@@ -501,7 +495,6 @@ main_fn void queue_cluster_request(struct request *req)
 					break;
 				}
 			}
-			sd_mutex_unlock(&pending_notify_mutex);
 			goto error;
 		}
 		free(msg);
@@ -1300,24 +1293,14 @@ main_fn void sd_notify_handler(const struct sd_node *sender, void *data,
 	if (!op)
 		return;
 	if (node_is_local(sender)) {
-		if (has_process_work(op)) {
-			sd_mutex_lock(&pending_block_mutex);
+		if (has_process_work(op))
 			l = main_thread_get(pending_block_list);
-			if (!list_empty(l)) {
-				req = list_first_entry(l,  struct request,
-						       pending_list);
-				list_del(&req->pending_list);
-			}
-			sd_mutex_unlock(&pending_block_mutex);
-		} else {
-			sd_mutex_lock(&pending_notify_mutex);
+		else
 			l = main_thread_get(pending_notify_list);
-			if (!list_empty(l)) {
-				req = list_first_entry(l, struct request,
-						       pending_list);
-				list_del(&req->pending_list);
-			}
-			sd_mutex_unlock(&pending_notify_mutex);
+		if (!list_empty(l)) {
+			req = list_first_entry(l, struct request,
+					       pending_list);
+			list_del(&req->pending_list);
 		}
 	}
 
@@ -1392,40 +1375,59 @@ int send_join_request(void)
 	return sys->cdrv->join(n, &sys->cinfo, sizeof(sys->cinfo));
 }
 
-static void requeue_cluster_request(void)
+/*
+ * Finish the request at the head of a pending list by calling
+ * sd_notify_handler() for it, which takes the head of the list.
+ */
+static void finish_pending_request(struct request *req)
 {
-	struct request *req, *found = NULL;
 	struct vdi_op_message *msg;
 	size_t size;
 
-	sd_mutex_lock(&pending_notify_mutex);
-	list_for_each_entry(req, main_thread_get(pending_notify_list),
-			    pending_list) {
-		/*
-		 * ->notify() was called and succeeded but after that
-		 * this node session-timeouted and sd_notify_handler
-		 * wasn't called from notify event handler in cluster
-		 * driver. We manually call sd_notify_handler to finish
-		 * the request.
-		 */
+	msg = prepare_cluster_msg(req, &size);
+	sd_notify_handler(&sys->this_node, msg, size);
+	free(msg);
+}
+
+static main_fn void requeue_cluster_request(void)
+{
+	struct list_head *l = main_thread_get(pending_notify_list);
+	struct request *req, *n;
+	LIST_HEAD(requeue);
+	int nr = 0;
+
+	/*
+	 * ->notify() was called and succeeded but after that this node
+	 * session-timeouted and sd_notify_handler wasn't called from notify
+	 * event handler in cluster driver. We manually call sd_notify_handler
+	 * to finish the requests.
+	 *
+	 * sd_notify_handler() takes the request off the list, so we can't
+	 * walk it, and it might queue new requests, which are none of ours:
+	 * only finish the ones pending now.
+	 */
+	list_for_each_entry(req, l, pending_list)
+		nr++;
+	while (nr-- > 0 && !list_empty(l)) {
+		req = list_first_entry(l, struct request, pending_list);
 		sd_debug("finish pending notify request, op: %s",
 			 op_name(req->op));
-		msg = prepare_cluster_msg(req, &size);
-		sd_notify_handler(&sys->this_node, msg, size);
-		free(msg);
+		finish_pending_request(req);
 	}
-	sd_mutex_unlock(&pending_notify_mutex);
 
-retry:
-	sd_mutex_lock(&pending_block_mutex);
-	list_for_each_entry(req, main_thread_get(pending_block_list),
-			    pending_list) {
+	l = main_thread_get(pending_block_list);
+again:
+	list_for_each_entry_safe(req, n, l, pending_list) {
 		switch (req->status) {
 		case REQUEST_INIT:
-			/* this request has never been executed, re-queue it */
+			/*
+			 * This request has never been executed, re-queue it
+			 * once we are done with the list: re-queueing adds it
+			 * to the list again, still in REQUEST_INIT.
+			 */
 			sd_debug("requeue a block request, op: %s",
 				 op_name(req->op));
-			found = req;
+			list_move_tail(&req->pending_list, &requeue);
 			break;
 		case REQUEST_QUEUED:
 			/*
@@ -1446,26 +1448,23 @@ retry:
 			 * this node session-timeouted and sd_notify_handler
 			 * wasn't called from unblock event handler in cluster
 			 * driver. We manually call sd_notify_handler to finish
-			 * the request.
+			 * the request; it takes the head of the list, so move
+			 * the request there, and start over as the list
+			 * changed beneath us.
 			 */
 			sd_debug("finish pending block request, op: %s",
 				 op_name(req->op));
-			msg = prepare_cluster_msg(req, &size);
-			sd_notify_handler(&sys->this_node, msg, size);
-			free(msg);
-			break;
+			list_move(&req->pending_list, l);
+			finish_pending_request(req);
+			goto again;
 		default:
 			break;
 		}
-		if (found)
-			break;
 	}
-	if (found)
-		list_del(&found->pending_list);
-	sd_mutex_unlock(&pending_block_mutex);
-	if (found) {
-		queue_cluster_request(found);
-		goto retry;
+
+	list_for_each_entry_safe(req, n, &requeue, pending_list) {
+		list_del(&req->pending_list);
+		queue_cluster_request(req);
 	}
 }
 
