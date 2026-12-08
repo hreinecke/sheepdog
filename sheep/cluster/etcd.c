@@ -1316,7 +1316,7 @@ static int etcd_msg_to_json(struct vdi_op_message *msg,
 			data_obj = json_object_new_object();
 			json_object_object_add(data_obj, "vdi_id",
 					       json_object_new_int(*vdi_id));
-			json_object_object_add(req_obj, "data", data_obj);
+			json_object_object_add(obj, "data", data_obj);
 		}
 		break;
 	case SD_OP_DELETE_CACHE:
