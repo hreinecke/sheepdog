@@ -25,9 +25,6 @@
 #define RESOLVE_TIMEOUT		5000
 #define EVENT_TIMEOUT		200
 
-#define TCP_SYNCNT		7
-#define TCP_NODELAY		1
-
 #define tcp_info(e, f, x...)					\
 	if (tcp_debug) {					\
 		sd_debug("ctrl %d qid %d: " f,			\
@@ -533,6 +530,15 @@ static int tcp_wait_for_connection(struct nofuse_port *port, void **id)
 			port_err(port, "accept error %d", errno);
 		ret = -EAGAIN;
 	} else {
+		/*
+		 * Without TCP_NODELAY, a PDU sent while the previous one isn't acked yet
+		 * waits for that, which a delayed ACK holds back for up to
+		 * 40 ms: commands of a queue only ever ran in parallel once
+		 * there were enough in flight to fill segments.
+		 */
+		if (set_nodelay(fd) < 0)
+			port_err(port, "failed to set TCP_NODELAY, error %d",
+				 errno);
 		*sockfd = fd;
 		*id = sockfd;
 	}
