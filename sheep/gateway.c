@@ -276,6 +276,16 @@ out:
  *
  * Return success if any read succeed. We don't call gateway_forward_request()
  * because we only read once.
+ *
+ * But don't try the other replicas if the object doesn't exist: then the
+ * others don't have it either. Reading an object being recovered waits for
+ * that, on the local node as well as on remote ones (see
+ * queue_gateway_request() and queue_peer_request()), a node with another
+ * epoch fails it with SD_RES_OLD_NODE_VER or SD_RES_NEW_NODE_VER, and a
+ * create which fails on some replicas fails the write. So a replica lacking
+ * an object that exists would be a bug, and reads of objects which don't
+ * exist are common: nvmet reads its own object for every read, whatever
+ * the inode says (see uring_read_own_done()).
  */
 static int gateway_replication_read(struct request *req)
 {
@@ -295,16 +305,11 @@ static int gateway_replication_read(struct request *req)
 		if (!vnode_is_local(v))
 			continue;
 		ret = peer_read_obj(req);
-		if (ret == SD_RES_SUCCESS)
+		if (ret == SD_RES_SUCCESS || ret == SD_RES_NO_OBJ)
 			goto out;
 
-		/* Just a sparse object, normally, see uring_read_own_done() */
-		if (ret == SD_RES_NO_OBJ)
-			sd_debug("local read %016"PRIx64" failed, %s", oid,
-				 sd_strerror(ret));
-		else
-			sd_err("local read %016"PRIx64" failed, %s", oid,
-			       sd_strerror(ret));
+		sd_err("local read %016"PRIx64" failed, %s", oid,
+		       sd_strerror(ret));
 		break;
 	}
 
@@ -325,6 +330,8 @@ static int gateway_replication_read(struct request *req)
 		 */
 		gateway_init_fwd_hdr(&fwd_hdr, &req->rq);
 		ret = sheep_exec_req(&v->node->nid, &fwd_hdr, req->data);
+		if (ret == SD_RES_NO_OBJ)
+			break;
 		if (ret != SD_RES_SUCCESS)
 			continue;
 
