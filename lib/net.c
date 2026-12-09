@@ -355,6 +355,71 @@ int send_req(int sockfd, struct sd_req *hdr, void *data, unsigned int wlen,
 	return ret;
 }
 
+static int read_rsp(int sockfd, struct sd_rsp *rsp, void *data,
+		    uint32_t rlen, bool (*need_retry)(uint32_t epoch),
+		    uint32_t epoch, uint32_t max_count)
+{
+	struct iovec iov[2] = {
+		{ .iov_base = rsp, .iov_len = sizeof(*rsp) },
+		{ .iov_base = data, .iov_len = rlen },
+	};
+	struct msghdr msg = {
+		.msg_iov = iov,
+		.msg_iovlen = rlen ? 2 : 1,
+	};
+	uint32_t done = 0, len = sizeof(*rsp) + rlen;
+	int ret, repeat = max_count;
+
+	while (done < len) {
+		ret = recvmsg(sockfd, &msg, 0);
+		if (ret == 0) {
+			sd_debug("connection is closed (%u bytes left)",
+				 len - done);
+			errno = ENOTCONN;
+			return -1;
+		}
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			/*
+			 * Since we set timeout for read, we'll get EAGAIN
+			 * even for blocking sockfd.
+			 */
+			if (errno == EAGAIN && repeat &&
+			    (need_retry == NULL || need_retry(epoch))) {
+				repeat--;
+				continue;
+			}
+			sd_err("failed to read from socket: %d, %m", ret);
+			return -1;
+		}
+
+		done += ret;
+		if (done < sizeof(*rsp)) {
+			forward_iov(&msg, ret);
+			continue;
+		}
+
+		/* The header is complete, the rest goes to the data buffer */
+		if (rlen > rsp->data_length) {
+			rlen = rsp->data_length;
+			len = sizeof(*rsp) + rlen;
+		}
+		if (done > len) {
+			sd_err("read %u bytes beyond the response data",
+			       done - len);
+			errno = EPROTO;
+			return -1;
+		}
+		iov[1].iov_base = (char *)data + (done - sizeof(*rsp));
+		iov[1].iov_len = len - done;
+		msg.msg_iov = &iov[1];
+		msg.msg_iovlen = 1;
+	}
+
+	return 0;
+}
+
 int exec_req(int sockfd, struct sd_req *hdr, void *data,
 	     bool (*need_retry)(uint32_t epoch), uint32_t epoch,
 	     uint32_t max_count)
@@ -378,21 +443,10 @@ int exec_req(int sockfd, struct sd_req *hdr, void *data,
 	if (ret < 0)
 		return ret;
 
-	ret = do_read(sockfd, rsp, sizeof(*rsp), need_retry, epoch, max_count);
+	ret = read_rsp(sockfd, rsp, data, rlen, need_retry, epoch, max_count);
 	if (ret < 0) {
 		sd_err("failed to read a response: %m");
 		return ret;
-	}
-
-	if (rlen > rsp->data_length)
-		rlen = rsp->data_length;
-
-	if (rlen) {
-		ret = do_read(sockfd, data, rlen, need_retry, epoch, max_count);
-		if (ret < 0) {
-			sd_err("failed to read the response data: %m");
-			return ret;
-		}
 	}
 
 	return 0;
