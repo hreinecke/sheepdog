@@ -13,12 +13,15 @@
 #include <netinet/tcp.h>
 #include <gnutls/gnutls.h>
 #include <zlib.h>
-#include <keyutils.h>
 
 #include "sheep.h"
 #include "nofuse.h"
 #include "tls.h"
 #include "ops.h"
+
+#ifdef HAVE_KEYUTILS
+#include <keyutils.h>
+#endif
 
 static int gnutls_ep_write(struct nofuse_queue *ep, void *buf, size_t buf_len)
 {
@@ -138,8 +141,10 @@ static void tls_log(int level, const char *msg)
 
 int tls_global_init(void)
 {
+#ifdef HAVE_KEYUTILS
 	key_serial_t serial;
 	int ret;
+#endif
 
 	gnutls_global_init();
 
@@ -153,6 +158,7 @@ int tls_global_init(void)
 	 */
 	gnutls_global_set_log_level(2);
 
+#ifdef HAVE_KEYUTILS
 	serial = find_key_by_type_and_desc("keyring", ".nvme", 0);
 	if (serial < 0) {
 		tls_log(3, "default '.nvme' keyring not found");
@@ -164,6 +170,10 @@ int tls_global_init(void)
 		return ret;
 	}
 	return serial;
+#else
+	/* sheep looks the TLS PSKs up in the host VDIs only */
+	return 0;
+#endif
 }
 
 int tls_handshake(struct nofuse_queue *ep)

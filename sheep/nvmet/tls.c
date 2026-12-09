@@ -15,12 +15,15 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <zlib.h>
-#include <keyutils.h>
 
 #include "sheep.h"
 #include "nofuse.h"
 #include "tls.h"
 #include "ops.h"
+
+#ifdef HAVE_KEYUTILS
+#include <keyutils.h>
+#endif
 
 static unsigned char psk_cipher_sha256[2] = { 0x13, 0x01 };
 static unsigned char psk_cipher_sha384[2] = { 0x13, 0x02 };
@@ -265,8 +268,10 @@ ssize_t tls_io(struct nofuse_queue *ep, bool is_write, void *buf, size_t buf_len
 
 int tls_global_init(void)
 {
+#ifdef HAVE_KEYUTILS
 	key_serial_t serial;
 	int ret;
+#endif
 
 	SSL_library_init();
 	SSL_load_error_strings();
@@ -275,6 +280,7 @@ int tls_global_init(void)
 	OpenSSL_add_all_algorithms();
 	OpenSSL_add_all_digests();
 
+#ifdef HAVE_KEYUTILS
 	serial = find_key_by_type_and_desc("keyring", ".nvme", 0);
 	if (serial < 0) {
 		sd_err("default '.nvme' keyring not found");
@@ -286,6 +292,10 @@ int tls_global_init(void)
 		return ret;
 	}
 	return serial;
+#else
+	/* sheep looks the TLS PSKs up in the host VDIs only */
+	return 0;
+#endif
 }
 
 void tls_free_queue(struct nofuse_queue *ep)

@@ -523,7 +523,6 @@ if test "x${enable_nvmet}" = xyes; then
 	fi
 fi
 AM_CONDITIONAL(BUILD_TLS, test "x$enable_nvmet" = xyes -a \
-			  "x$have_keyutils" = xyes -a \
 			  \( "x${enable_gnutls}" = xyes -o "x$enable_openssl" = xyes \))
 AM_CONDITIONAL(BUILD_CRYPTO, test "x$enable_nvmet" = xyes -a \
 	\( "x$enable_openssl" = xyes -o "x$enable_gnutls" = xyes \))
