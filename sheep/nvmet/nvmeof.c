@@ -967,6 +967,18 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		ctrl_err(ep, "truncating log page");
 		log_len = qe->data_len;
 	}
+	/*
+	 * Return all the bytes the host asked for, zeroes beyond the end of
+	 * the log page.  Otherwise its buffer keeps whatever it had there,
+	 * like Linux nvmet before 29b8758b4700 ("nvmet: don't return memory
+	 * contents beyond valid data when reading ANA log page").  qe->data
+	 * holds data_len bytes, see the MDTS check in handle_request().
+	 */
+	if (log_len < qe->data_len) {
+		memset((uint8_t *)qe->data + log_len, 0,
+		       qe->data_len - log_len);
+		log_len = qe->data_len;
+	}
 	ret = ep->ops->rma_write(ep, qe, qe->data, qe->data_addr, log_len,
 				 qe->data_key, qe->data_mr);
 	if (ret)
