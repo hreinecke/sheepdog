@@ -867,7 +867,7 @@ static int format_ana_log(struct nofuse_queue *ep,
 	ctrl_info(ep, "ana log page entries %d offset %lu len %d",
 		  le32toh(log_hdr->ngrps), data_offset, log_len);
 	free(log_buf);
-	ep->ctrl->aen_masked &= ~~NVME_AEN_CFG_ANA_CHANGE;
+	ep->ctrl->aen_masked &= ~NVME_AEN_CFG_ANA_CHANGE;
 	return log_len;
 }
 
@@ -883,17 +883,19 @@ static int format_ns_chg_log(struct nofuse_queue *ep, void *data,
 			 data_offset, log_len);
 		log_len = 0;
 	} else {
-		log_len += data_offset;
+		log_len -= data_offset;
 		if (log_len > data_len)
 			log_len = data_len;
-		memcpy(data, ep->ctrl->ns_changed_log + data_offset, log_len);
+		/* data_offset is in bytes, ns_changed_log[] holds NSIDs */
+		memcpy(data, (uint8_t *)ep->ctrl->ns_changed_log + data_offset,
+		       log_len);
 	}
 	ctrl_info(ep, "ns changed entries %ld offset %lu len %d",
 		  log_len / sizeof(uint32_t), data_offset, log_len);
 	memset(ep->ctrl->ns_changed_log, 0, ns_changed_log_len);
 	ep->ctrl->aen_masked &= ~NVME_AEN_CFG_NS_ATTR;
 	pthread_mutex_unlock(&ep->ctrl->ctrl_mutex);
-	return data_len;
+	return log_len;
 }
 
 static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
