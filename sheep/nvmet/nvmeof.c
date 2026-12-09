@@ -313,7 +313,8 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 	if (ep->ctrl->subsys->type == NVME_NQN_NVM)
 		id.cmic |= NVME_CTRL_CMIC_ANA;
 	id.cntlid = htole16(ep->ctrl->cntlid);
-	id.lpa = (1 << 2);
+	/* the Commands Supported and Effects and the extended log pages */
+	id.lpa = (1 << 1) | (1 << 2);
 	id.sgls = htole32(1 << 0) | htole32(1 << 2) | htole32(1 << 20);
 	id.kas = ep->kato_interval / 100; /* KAS is in units of 100 msecs */
 	id.ctratt = htole32(NVME_CTRL_ATTR_HID_128_BIT |
@@ -903,6 +904,36 @@ static int format_ns_chg_log(struct nofuse_queue *ep, void *data,
 	return log_len;
 }
 
+/*
+ * Commands Supported and Effects log page: the commands handle_request()
+ * handles, like a kernel target lists its own.  Return the length of
+ * the part from 'offset' copied to 'data'.
+ */
+static int format_effects_log(uint8_t *data, uint64_t offset, int len)
+{
+	struct nvme_effects_log log;
+
+	if (offset >= sizeof(log))
+		return 0;
+	memset(&log, 0, sizeof(log));
+	log.acs[nvme_admin_get_log_page] =
+	log.acs[nvme_admin_identify] =
+	log.acs[nvme_admin_set_features] =
+	log.acs[nvme_admin_get_features] =
+	log.acs[nvme_admin_async_event] =
+	log.acs[nvme_admin_keep_alive] =
+		htole32(NVME_CMD_EFFECTS_CSUPP);
+	log.iocs[nvme_cmd_read] =
+	log.iocs[nvme_cmd_flush] =
+	log.iocs[nvme_cmd_dsm] =
+		htole32(NVME_CMD_EFFECTS_CSUPP);
+	log.iocs[nvme_cmd_write] =
+		htole32(NVME_CMD_EFFECTS_CSUPP | NVME_CMD_EFFECTS_LBCC);
+	len = MIN((uint64_t)len, sizeof(log) - offset);
+	memcpy(data, (uint8_t *)&log + offset, len);
+	return len;
+}
+
 static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 			       struct nvme_command *cmd, uint64_t addr,
 			       uint32_t len, uint32_t key)
@@ -921,6 +952,7 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		log_page = qe->data;
 		memset(log_page, 0, qe->data_len);
 		log_page[NVME_LOG_SUPPORTED] = htole32(1);
+		log_page[NVME_LOG_CMD_EFFECTS] = htole32(1);
 		if (ep->ctrl->subsys->type == NVME_NQN_NVM) {
 			log_page[NVME_LOG_SMART] = htole32(1);
 			log_page[NVME_LOG_CHANGED_NS] = htole32(1);
@@ -934,6 +966,13 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		/* SMART Log */
 		log_len = qe->data_len;
 		memset(qe->data, 0, log_len);
+		break;
+	case NVME_LOG_CMD_EFFECTS:
+		/* Commands Supported and Effects Log, of the NVM command set */
+		if (cmd->get_log_page.csi != NVME_CSI_NVM)
+			return NVME_SC_INVALID_LOG_PAGE;
+		log_len = format_effects_log(qe->data, qe->data_pos,
+					     qe->data_len);
 		break;
 	case NVME_LOG_CHANGED_NS:
 		/* Changed Namespace Log */
