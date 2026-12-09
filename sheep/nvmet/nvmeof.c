@@ -313,7 +313,20 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 	id.kas = ep->kato_interval / 100; /* KAS is in units of 100 msecs */
 	id.ctratt = htole32(NVME_CTRL_ATTR_HID_128_BIT |
 			    NVME_CTRL_ATTR_TBKAS);
-	id.ioccsz = NVME_NVM_IOSQES;
+	/*
+	 * IOCCSZ is the I/O command capsule size in 16 byte units, ie the
+	 * SQE plus whatever in-capsule data the host may send along.
+	 * TCP reads in-capsule data straight from the stream into a
+	 * per-command buffer, so allow NVMF_TCP_INLINE_DATA_SIZE there:
+	 * otherwise every write needs an R2T round trip before the host
+	 * may send its data. The RDMA receive buffers are not sized for
+	 * that, so RDMA keeps the minimal capsule.
+	 */
+	if (ep->trtype == NVMF_TRTYPE_TCP)
+		id.ioccsz = htole32((sizeof(struct nvme_command) +
+				     NVMF_TCP_INLINE_DATA_SIZE) / 16);
+	else
+		id.ioccsz = NVME_NVM_IOSQES;
 	id.iorcsz = NVME_NVM_IOCQES;
 	if (ep->ctrl->subsys->type == NVME_NQN_NVM) {
 		id.oaes = htole32(NVME_AEN_CFG_NS_ATTR |

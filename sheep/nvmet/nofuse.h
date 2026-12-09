@@ -60,6 +60,8 @@ extern struct list_head port_linked_list;
  * hold the largest transfer a host is allowed to request.
  */
 #define NVMF_MDTS_SIZE		0x10000
+/* In-capsule data the TCP transport accepts, like Linux nvmet-tcp */
+#define NVMF_TCP_INLINE_DATA_SIZE	0x4000
 
 /*
  * Logical block size advertised to hosts for every namespace. 4K matches
