@@ -1147,7 +1147,8 @@ int peer_write_obj(struct request *req)
 	 * VDIs of an ACL; nvmet ignores the inodes of other VDIs.
 	 */
 	if (ret == SD_RES_SUCCESS &&
-	    (is_metadata_vid_update(hdr) || is_inode_table_rewrite(hdr)))
+	    (is_metadata_vid_update(hdr) || is_inode_table_rewrite(hdr) ||
+	     is_vdi_epoch_update(hdr)))
 		nvmet_notify_member_change(oid_to_vid(oid));
 #endif
 	return ret;

@@ -729,6 +729,22 @@ static inline bool is_inode_table_rewrite(const struct sd_req *hdr)
 		hdr->obj.offset + hdr->data_length > data_vid_offset(0);
 }
 
+/*
+ * A write to the vdi_epoch of an inode.  Adding a VDI to an ACL or removing
+ * it writes the slot in data_vdi_id[] of the ACL first, then max_data_id_nr
+ * and vdi_epoch, so this tells that the VDIs of the ACL changed without
+ * rewriting the whole inode.
+ */
+static inline bool is_vdi_epoch_update(const struct sd_req *hdr)
+{
+	size_t start = offsetof(struct sd_inode_header, vdi_epoch);
+
+	return is_vdi_obj(hdr->obj.oid) &&
+		hdr->obj.offset <= start &&
+		hdr->obj.offset + hdr->data_length >=
+		start + sizeof(((struct sd_inode_header *)0)->vdi_epoch);
+}
+
 /* store layout migration */
 int sd_migrate_store(int from, int to);
 
