@@ -500,6 +500,8 @@ int auth_host_hash(struct nofuse_queue *ep, uint8_t *response,
 		   unsigned int shash_len);
 int auth_ctrl_hash(struct nofuse_queue *ep, uint8_t *response,
 		   unsigned int shash_len);
+int auth_generate_psk(struct nofuse_queue_auth *auth, uint8_t *psk,
+		      size_t psk_len);
 int handle_auth_send(struct nofuse_queue *ep, struct ep_qe *qe,
 		     struct nvme_command *cmd);
 int handle_auth_receive(struct nofuse_queue *ep, struct ep_qe *qe,
@@ -621,6 +623,9 @@ const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
 int read_dhchap_keys(const char *hostnqn, const char *subsysnqn,
 		     struct nofuse_queue_auth *auth);
 int get_tls_psk(const char *identity, void **key);
+void add_generated_tls_psk(const char *identity, const char *hostnqn,
+			   const char *subsysnqn, const uint8_t *key,
+			   size_t key_len);
 
 int nofuse_init(void);
 void nofuse_exit(void);

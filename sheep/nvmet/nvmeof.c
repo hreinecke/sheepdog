@@ -268,8 +268,13 @@ static int handle_connect(struct nofuse_queue *ep, struct ep_qe *qe,
 		ctrl_info(ep, "connected");
 		if (qid == 0) {
 			ep->ctrl->kato = kato / ep->kato_interval;
-			if (ep->ctrl->host_key ||
-			    ep->ctrl->ctrl_key)
+			/*
+			 * Like a kernel target, don't ask for authentication
+			 * on a queue secured with TLS, eg with the PSK secure
+			 * concatenation generated.
+			 */
+			if ((ep->ctrl->host_key || ep->ctrl->ctrl_key) &&
+			    !ep->tls_started)
 				res |= NVME_CONNECT_AUTHREQ_ATR;
 		}
 		qe->resp.result.u32 = htole32(res);

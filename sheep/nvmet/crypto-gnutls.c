@@ -555,3 +555,32 @@ out_free_key:
 	free(transformed_key);
 	return ret;
 }
+
+/*
+ * The PSK DH-HMAC-CHAP generates for secure channel concatenation,
+ * HMAC(KS, C1 || C2) with the session key KS, like
+ * nvme_auth_generate_psk() of the kernel.
+ */
+int auth_generate_psk(struct nofuse_queue_auth *auth, uint8_t *psk,
+		      size_t psk_len)
+{
+	gnutls_mac_algorithm_t mac;
+	gnutls_hmac_hd_t hmac_ctx;
+	size_t hmac_len;
+	int ret = 0;
+
+	mac = select_hmac(auth->shash_id, psk_len, &hmac_len);
+	if (mac == GNUTLS_MAC_UNKNOWN || hmac_len != psk_len ||
+	    !auth->dhchap_skey || !auth->dhchap_c1 || !auth->dhchap_c2)
+		return -EINVAL;
+	if (gnutls_hmac_init(&hmac_ctx, mac, auth->dhchap_skey,
+			     auth->dhchap_skey_len) < 0)
+		return -ENOKEY;
+	if (gnutls_hmac(hmac_ctx, auth->dhchap_c1, psk_len) < 0 ||
+	    gnutls_hmac(hmac_ctx, auth->dhchap_c2, psk_len) < 0)
+		ret = -ENOKEY;
+	gnutls_hmac_deinit(hmac_ctx, psk);
+	if (ret)
+		memset(psk, 0, psk_len);
+	return ret;
+}

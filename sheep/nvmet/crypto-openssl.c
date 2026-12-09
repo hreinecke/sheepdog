@@ -56,3 +56,9 @@ int auth_ctrl_exponential(struct nofuse_queue_auth *auth,
 {
 	return -EOPNOTSUPP;
 }
+
+int auth_generate_psk(struct nofuse_queue_auth *auth, uint8_t *psk,
+		      size_t psk_len)
+{
+	return -EOPNOTSUPP;
+}

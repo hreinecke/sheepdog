@@ -1238,8 +1238,72 @@ static int read_tls_psk(const char *identity, uint8_t *key,
 }
 
 /*
+ * The TLS PSKs secure channel concatenation generated, which the host
+ * uses right away to connect the queues of the controller with TLS: one
+ * per host and subsystem, the latest, as a reset of the controller
+ * generates a new one.  The kernel target keeps them in its keyring.
+ */
+struct generated_tls_psk {
+	struct list_node node;
+	char hostnqn[NVMF_NQN_FIELD_LEN];
+	char subsysnqn[NVMF_NQN_FIELD_LEN];
+	char *identity;
+	uint8_t key[64];
+	size_t key_len;
+};
+
+static LIST_HEAD(generated_tls_psks);
+static struct sd_mutex generated_tls_psk_lock = SD_MUTEX_INITIALIZER;
+
+void add_generated_tls_psk(const char *identity, const char *hostnqn,
+			   const char *subsysnqn, const uint8_t *key,
+			   size_t key_len)
+{
+	struct generated_tls_psk *psk, *tmp;
+
+	if (key_len > sizeof(psk->key))
+		return;
+	sd_mutex_lock(&generated_tls_psk_lock);
+	list_for_each_entry_safe(psk, tmp, &generated_tls_psks, node) {
+		if (!strcmp(psk->hostnqn, hostnqn) &&
+		    !strcmp(psk->subsysnqn, subsysnqn)) {
+			list_del(&psk->node);
+			free(psk->identity);
+			free(psk);
+		}
+	}
+	psk = xzalloc(sizeof(*psk));
+	pstrcpy(psk->hostnqn, sizeof(psk->hostnqn), hostnqn);
+	pstrcpy(psk->subsysnqn, sizeof(psk->subsysnqn), subsysnqn);
+	psk->identity = xstrdup(identity);
+	memcpy(psk->key, key, key_len);
+	psk->key_len = key_len;
+	list_add_tail(&psk->node, &generated_tls_psks);
+	sd_mutex_unlock(&generated_tls_psk_lock);
+}
+
+static int read_generated_tls_psk(const char *identity, void **key)
+{
+	struct generated_tls_psk *psk;
+	int len = 0;
+
+	sd_mutex_lock(&generated_tls_psk_lock);
+	list_for_each_entry(psk, &generated_tls_psks, node) {
+		if (!strcmp(psk->identity, identity)) {
+			*key = xmalloc(psk->key_len);
+			memcpy(*key, psk->key, psk->key_len);
+			len = psk->key_len;
+			break;
+		}
+	}
+	sd_mutex_unlock(&generated_tls_psk_lock);
+	return len;
+}
+
+/*
  * Look up the TLS PSK with 'identity' for a TLS handshake: first among the
- * ones 'dog nvme psk import' stored, then in the '.nvme' keyring.  Set
+ * generated ones, then the ones 'dog nvme psk import' stored, then in the
+ * '.nvme' keyring.  Set
  * *key to a copy, which the caller frees, and return its length, or return
  * 0 if there is none.
  */
@@ -1249,6 +1313,9 @@ int get_tls_psk(const char *identity, void **key)
 	int len;
 
 	*key = NULL;
+	len = read_generated_tls_psk(identity, key);
+	if (len > 0)
+		return len;
 	len = read_tls_psk(identity, buf, sizeof(buf));
 	if (len > 0) {
 		*key = xmalloc(len);

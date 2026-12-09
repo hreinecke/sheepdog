@@ -124,8 +124,21 @@ static uint8_t auth_negotiate(struct nofuse_queue *ep, struct ep_qe *qe,
 	auth->dhchap_tid = le16toh(data->t_id);
 	auth->sc_c = data->sc_c;
 	if (data->sc_c != NVME_AUTH_SECP_NOSC) {
-		/* No secure concatenaion for now */
-		return NVME_AUTH_DHCHAP_FAILURE_CONCAT_MISMATCH;
+		/* Secure concatenation can only be enabled on the admin queue */
+		if (ep->qid)
+			return NVME_AUTH_DHCHAP_FAILURE_CONCAT_MISMATCH;
+		switch (data->sc_c) {
+		case NVME_AUTH_SECP_NEWTLSPSK:
+			if (ep->tls_started)
+				return NVME_AUTH_DHCHAP_FAILURE_CONCAT_MISMATCH;
+			break;
+		case NVME_AUTH_SECP_REPLACETLSPSK:
+			if (!ep->tls_started)
+				return NVME_AUTH_DHCHAP_FAILURE_CONCAT_MISMATCH;
+			break;
+		default:
+			return NVME_AUTH_DHCHAP_FAILURE_CONCAT_MISMATCH;
+		}
 	}
 
 	if (data->napd != 1)
@@ -230,7 +243,51 @@ static uint8_t auth_negotiate(struct nofuse_queue *ep, struct ep_qe *qe,
 	}
 	ctrl_info(ep, "selected DH group %s (%d)",
 		  auth_dhgroup_name(auth->dh_gid), auth->dh_gid);
+	/* The generated PSK is derived from the DH session key */
+	if (auth->sc_c != NVME_AUTH_SECP_NOSC &&
+	    auth->dh_gid == NVME_AUTH_DHGROUP_NULL) {
+		ctrl_info(ep, "secure concatenation needs a DH group");
+		return NVME_AUTH_DHCHAP_FAILURE_DHGROUP_UNUSABLE;
+	}
 	return 0;
+}
+
+/*
+ * Generate the TLS PSK for secure channel concatenation once the host is
+ * authenticated, which the host then uses to connect the queues of the
+ * controller again with TLS, like nvmet_auth_insert_psk() of the kernel.
+ */
+static void auth_insert_psk(struct nofuse_queue *ep)
+{
+	struct nofuse_queue_auth *auth = &ep->auth;
+	size_t psk_len = nvme_dhchap_hash_len(auth->shash_id);
+	uint8_t psk[64];
+	unsigned char *tls_psk;
+	char *identity;
+	int ret;
+
+	if (!psk_len || psk_len > sizeof(psk))
+		return;
+	ret = auth_generate_psk(auth, psk, psk_len);
+	if (ret) {
+		ctrl_err(ep, "failed to generate PSK, error %d", ret);
+		return;
+	}
+	ret = nvme_derive_generated_tls_key(ep->ctrl->hostnqn,
+					    ep->ctrl->subsys->nqn,
+					    auth->shash_id, psk, psk_len,
+					    &identity, &tls_psk);
+	memset(psk, 0, sizeof(psk));
+	if (ret) {
+		ctrl_err(ep, "failed to derive TLS PSK, error %d", ret);
+		return;
+	}
+	ctrl_info(ep, "generated TLS PSK '%s'", identity);
+	add_generated_tls_psk(identity, ep->ctrl->hostnqn,
+			      ep->ctrl->subsys->nqn, tls_psk, psk_len);
+	memset(tls_psk, 0, psk_len);
+	free(tls_psk);
+	free(identity);
 }
 
 static uint8_t nvme_auth_reply(struct ep_qe *qe, void *d, uint32_t tl)
@@ -286,6 +343,10 @@ static uint8_t nvme_auth_reply(struct ep_qe *qe, void *d, uint32_t tl)
 	}
 	free(response);
 	ctrl_info(qe->ep, "host authenticated");
+	if (!data->cvalid && auth->sc_c != NVME_AUTH_SECP_NOSC) {
+		ctrl_info(qe->ep, "no challenge for secure concatenation");
+		return NVME_AUTH_DHCHAP_FAILURE_FAILED;
+	}
 	auth->dhchap_s2 = le32toh(data->seqnum);
 	if (data->cvalid) {
 		auth->dhchap_c2 = xmalloc(data->hl);
@@ -304,6 +365,8 @@ static uint8_t nvme_auth_reply(struct ep_qe *qe, void *d, uint32_t tl)
 	 * secure channel.
 	 */
 	if (auth->dhchap_s2 == 0) {
+		if (auth->sc_c != NVME_AUTH_SECP_NOSC)
+			auth_insert_psk(qe->ep);
 		qe->ep->authenticated = true;
 		free(auth->dhchap_c2);
 		auth->dhchap_c2 = NULL;
@@ -450,6 +513,8 @@ int handle_auth_send_data(struct nofuse_queue *ep, struct ep_qe *qe)
 		}
 		goto done;
 	case NVME_AUTH_DHCHAP_MESSAGE_SUCCESS2:
+		if (auth->sc_c != NVME_AUTH_SECP_NOSC)
+			auth_insert_psk(ep);
 		ep->authenticated = true;
 		ctrl_info(ep, "ctrl authenticated");
 		goto done;

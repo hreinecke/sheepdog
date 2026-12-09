@@ -197,6 +197,31 @@ int nvme_derive_tls_key(const char *hostnqn, const char *subsysnqn,
 		int key_len, char **identity, unsigned char **retained_key);
 
 /**
+ * nvme_derive_generated_tls_key() - Derive NVMe TLS key from a generated PSK
+ * @hostnqn:	Host NVMe Qualified Name
+ * @subsysnqn:	Subsystem NVMe Qualified Name
+ * @hmac:	HMAC algorithm, the hash of the DH-HMAC-CHAP transaction
+ * @generated:	Generated PSK of secure channel concatenation
+ * @key_len:	Length of @generated, the length of the hash
+ * @identity:	TLS identity to return, 'NVMe1G<hmac> <hostnqn> <subsysnqn>
+ *		<digest>'
+ * @tls_key:	TLS PSK to return, @key_len bytes
+ *
+ * Derives the TLS PSK and its identity from the PSK which DH-HMAC-CHAP
+ * generated for secure channel concatenation, as specified in the NVMe
+ * TCP specification; unlike nvme_derive_tls_key(), the input PSK is used
+ * as is.
+ *
+ * It is the responsibility of the caller to free the returned @identity
+ * and @tls_key data.
+ *
+ * Return: 0 on success, negative error code otherwise.
+ */
+int nvme_derive_generated_tls_key(const char *hostnqn, const char *subsysnqn,
+		int hmac, unsigned char *generated, int key_len,
+		char **identity, unsigned char **tls_key);
+
+/**
  * nvme_revoke_tls_key() - Revoke TLS key from keyring
  * @keyring:    Keyring to use
  * @key_type:    Type of the key to revoke

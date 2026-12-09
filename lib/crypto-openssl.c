@@ -646,6 +646,53 @@ int nvme_derive_tls_key(const char *hostnqn, const char *subsysnqn,
 	return 0;
 }
 
+int nvme_derive_generated_tls_key(const char *hostnqn, const char *subsysnqn,
+				  int hmac, unsigned char *generated,
+				  int key_len, char **ident,
+				  unsigned char **p)
+{
+	size_t digest_len = 2 * key_len;
+	unsigned char *psk = NULL;
+	char *identity = NULL, *digest = NULL;
+	ssize_t identity_len;
+	int ret = -ENOMEM;
+
+	if (hmac != NVME_HMAC_ALG_SHA2_256 && hmac != NVME_HMAC_ALG_SHA2_384)
+		return -EINVAL;
+	identity_len = nvme_identity_len(hmac, 1, hostnqn, subsysnqn);
+	if (identity_len < 0)
+		return -EINVAL;
+
+	identity = malloc(identity_len);
+	digest = malloc(digest_len);
+	psk = calloc(1, key_len);
+	if (!identity || !digest || !psk)
+		goto out_free;
+
+	ret = derive_psk_digest(hostnqn, subsysnqn, 1, hmac, generated,
+				key_len, digest, digest_len);
+	if (ret < 0)
+		goto out_free;
+	snprintf(identity, identity_len, "NVMe1G%02d %s %s %s",
+		 hmac, hostnqn, subsysnqn, digest);
+	ret = derive_tls_key(1, hmac, digest, generated, psk, key_len);
+	if (ret != key_len) {
+		if (ret >= 0)
+			ret = -ENOKEY;
+		goto out_free;
+	}
+	free(digest);
+	*ident = identity;
+	*p = psk;
+	return 0;
+
+out_free:
+	free(identity);
+	free(digest);
+	free(psk);
+	return ret;
+}
+
 #ifdef HAVE_KEYUTILS
 int nvme_lookup_keyring(const char *keyring, long *key)
 {
