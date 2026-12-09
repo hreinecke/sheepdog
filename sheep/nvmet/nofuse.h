@@ -620,6 +620,7 @@ const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
 				 size_t *key_len);
 int read_dhchap_keys(const char *hostnqn, const char *subsysnqn,
 		     struct nofuse_queue_auth *auth);
+int get_tls_psk(const char *identity, void **key);
 
 int nofuse_init(void);
 void nofuse_exit(void);

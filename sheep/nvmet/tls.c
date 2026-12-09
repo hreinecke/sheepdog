@@ -56,32 +56,16 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity,
 {
 	SSL_SESSION *tmpsess = NULL;
 	const SSL_CIPHER *cipher = NULL;
-	key_serial_t keyring_id, psk;
-	unsigned char type, ver, hash;
+	unsigned char type, ver, hash = 0;
 	void *psk_key;
-	size_t psk_len;
+	int psk_len, ret = 0;
 
 	sd_debug("identity %s len %lu", identity, identity_len);
 
-	keyring_id = find_key_by_type_and_desc("keyring", ".nvme", 0);
-	if (keyring_id < 0) {
-		sd_debug("'.nvme' keyring not available");
-		*sess = NULL;
+	*sess = NULL;
+	psk_len = get_tls_psk((const char *)identity, &psk_key);
+	if (psk_len <= 0)
 		return 0;
-	}
-
-	psk = keyctl_search(keyring_id, "psk", (const char *)identity, 0);
-	if (psk < 0) {
-		sd_debug("psk identity '%s' not found", identity);
-		*sess = NULL;
-		return 0;
-	}
-	psk_len = keyctl_read_alloc(psk, &psk_key);
-	if (psk_len < 0) {
-		sd_warn("failed to read key %u", psk);
-		*sess = NULL;
-		return 0;
-	}
 
 	if (sscanf((char *)identity,
 		   "NVMe%01hhu%c%02hhu %*s", &ver, &type, &hash) < 3) {
@@ -96,7 +80,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity,
 	}
 	if (cipher == NULL) {
 		sd_warn("No suitable ciphersuite for hash %d", hash);
-		return 0;
+		goto out;
 	}
 	sd_debug("tls %s using cipher %s",
 		 SSL_get_version(ssl), SSL_CIPHER_get_name(cipher));
@@ -112,11 +96,14 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity,
             || !SSL_SESSION_set_cipher(tmpsess, cipher)
             || !SSL_SESSION_set_protocol_version(tmpsess, SSL_version(ssl))) {
 		sd_warn("Error setting tls parameters");
-		return 0;
+		SSL_SESSION_free(tmpsess);
+		goto out;
 	}
 	*sess = tmpsess;
-
-	return 1;
+	ret = 1;
+out:
+	free(psk_key);
+	return ret;
 }
 
 int tls_handshake(struct nofuse_queue *ep)

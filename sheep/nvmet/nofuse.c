@@ -27,6 +27,10 @@
 #include "ops.h"
 #include "tls.h"
 
+#ifdef HAVE_KEYUTILS
+#include <keyutils.h>
+#endif
+
 unsigned long genctr;
 
 /*
@@ -866,9 +870,87 @@ int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
 	return num_allowed_hosts;
 }
 
+/*
+ * Read the keys 'dog nvme' stored in the VDI of 'hostnqn' whose protocol
+ * starts with 'prefix', skipping the expired and revoked ones, into a new
+ * array *keys, which the caller frees.  Return their number, or -EIO.
+ * Without a host VDI there are no keys.  The entries are packed at the
+ * start of data_vdi_id[], so read them in chunks until the first empty
+ * one.
+ */
+static int read_host_keys(const char *hostnqn, const char *prefix,
+			  struct nvme_psk_data **keys)
+{
+	const unsigned int chunk = 32;
+	const unsigned int num_entries = SD_INODE_DATA_INDEX_SIZE /
+		sizeof(struct nvme_psk_data);
+	struct nvme_psk_data *psk;
+	unsigned int nr = 0;
+	uint32_t vid;
+	int ret;
+
+	*keys = NULL;
+	ret = lookup_vdi_name(hostnqn, 0, &vid);
+	if (ret == SD_RES_NO_VDI)
+		return 0;
+	if (ret != SD_RES_SUCCESS) {
+		sd_warn("failed to look up host %s: %s", hostnqn,
+			sd_strerror(ret));
+		return -EIO;
+	}
+
+	psk = xmalloc(chunk * sizeof(*psk));
+	for (unsigned int i = 0; i < num_entries; i += chunk) {
+		unsigned int n = MIN(chunk, num_entries - i), j;
+
+		ret = sd_read_object(vid_to_vdi_oid(vid), (char *)psk,
+				     n * sizeof(*psk),
+				     data_vid_offset(0) + i * sizeof(*psk));
+		if (ret != SD_RES_SUCCESS) {
+			sd_warn("failed to read keys of host %s: %s",
+				hostnqn, sd_strerror(ret));
+			free(psk);
+			free(*keys);
+			*keys = NULL;
+			return -EIO;
+		}
+		for (j = 0; j < n && psk[j].protocol[0]; j++) {
+			if (strncmp(psk[j].protocol, prefix, strlen(prefix)) ||
+			    (psk[j].flags & (NVME_PSK_FLAG_EXPIRED |
+					     NVME_PSK_FLAG_REVOKED)))
+				continue;
+			*keys = xrealloc(*keys, (nr + 1) * sizeof(**keys));
+			(*keys)[nr++] = psk[j];
+		}
+		if (j < n)
+			break;
+	}
+	free(psk);
+	return nr;
+}
+
+/* The TLS PSKs 'dog nvme psk import' stored, whose protocol is NVMe1Rhh */
+#define TLS_PSK_PREFIX "NVMe"
+
+static bool tls_psk_matches(const struct nvme_psk_data *p,
+			    const char *protocol, const char *subsysnqn,
+			    const char *digest)
+{
+	/* a SHA-384 digest fills digest[] without a terminating NUL */
+	return !strncmp(p->protocol, protocol, sizeof(p->protocol)) &&
+		!strncmp(p->subsysnqn, subsysnqn, sizeof(p->subsysnqn)) &&
+		(!digest || (p->digest_len == strlen(digest) &&
+			     p->digest_len <= sizeof(p->digest) &&
+			     !memcmp(p->digest, digest, p->digest_len)));
+}
+
+/*
+ * 'tls' is set if the host has a TLS PSK for the subsystem; an NVMe/TCP
+ * port detects TLS connections, so it announces them as not required.
+ */
 static void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
 		const struct node_id *nid, uint16_t portid,
-		struct nofuse_subsystem *subsys)
+		struct nofuse_subsystem *subsys, bool tls)
 {
 	const char *tsas = NULL;
 
@@ -890,7 +972,8 @@ static void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
 
 	entry->treq = NVMF_TREQ_NOT_SPECIFIED;
 	entry->tsas.tcp.sectype = NVMF_TCP_SECTYPE_NONE;
-	if (tsas && !strcmp(tsas, "tls1.3")) {
+	if ((tsas && !strcmp(tsas, "tls1.3")) ||
+	    (tls && entry->trtype == NVMF_TRTYPE_TCP)) {
 		entry->tsas.tcp.sectype = NVMF_TCP_SECTYPE_TLS13;
 		entry->treq = NVMF_TREQ_NOT_REQUIRED;
 	}
@@ -932,7 +1015,8 @@ static void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
 }
 
 static size_t format_port_disc_log(const struct node_id *nid, uint16_t portid,
-		const char *hostnqn, uint8_t *log, size_t log_len)
+		const char *hostnqn, const struct nvme_psk_data *psks,
+		int nr_psks, uint8_t *log, size_t log_len)
 {
 	struct nofuse_subsystem *subsys;
 	size_t cur = 0;
@@ -952,7 +1036,12 @@ static size_t format_port_disc_log(const struct node_id *nid, uint16_t portid,
 			struct nvmf_disc_rsp_page_entry *entry =
 				(struct nvmf_disc_rsp_page_entry *)
 				(log + cur);
-			format_disc_entry(entry, nid, portid, subsys);
+			bool tls = false;
+
+			for (int i = 0; i < nr_psks && !tls; i++)
+				tls = tls_psk_matches(&psks[i], psks[i].protocol,
+						      subsys->nqn, NULL);
+			format_disc_entry(entry, nid, portid, subsys, tls);
 		}
 		cur += sizeof(struct nvmf_disc_rsp_page_entry);
 	}
@@ -962,7 +1051,7 @@ static size_t format_port_disc_log(const struct node_id *nid, uint16_t portid,
 
 /*
  * Discovery log entries for 'hostnqn': traverse every port
- * and call 'format_port_disc_log' on each.
+ * and call 'format_port_disc_log' on each, with the TLS PSKs of the host.
  *
  * Call this twice, like any log-entries helper: once with log == NULL to
  * get the required length, once with a real buffer of that length.
@@ -971,21 +1060,30 @@ size_t format_host_disc_log(const char *hostnqn,
 			    uint8_t *log, size_t log_len)
 {
 	struct vnode_info *vinfo = get_vnode_info();
+	struct nvme_psk_data *psks = NULL;
 	struct sd_node *node;
 	size_t cur = 0;
+	int nr_psks = 0;
 
 	if (!vinfo)
 		return 0;
+	/* only the flags of the entries need them */
+	if (log)
+		nr_psks = read_host_keys(hostnqn, TLS_PSK_PREFIX, &psks);
+	if (nr_psks < 0)
+		nr_psks = 0;
 	rb_for_each_entry(node, &vinfo->nroot, rb) {
 		const struct node_id *nid = &node->nid;
 
 		if (!nid->io_port)
 			continue;
-		cur += format_port_disc_log(nid, node->zone + 1,
-					    hostnqn, log ? log + cur : NULL,
+		cur += format_port_disc_log(nid, node->zone + 1, hostnqn,
+					    psks, nr_psks,
+					    log ? log + cur : NULL,
 					    log ? log_len - cur : 0);
 	}
 	put_vnode_info(vinfo);
+	free(psks);
 	return cur;
 }
 
@@ -1070,80 +1168,117 @@ static void copy_dhchap_key(struct nofuse_dhchap_key *key,
  * of the host into 'auth': the key of the host, stored with the host and
  * the subsystem NQN, which also holds the hash and the DH group to
  * select, and the key of the controller, stored with the NQNs swapped.
- * The first usable key of each wins.  Without a host VDI there are no
- * keys.  The entries are packed at the start of data_vdi_id[], so read
- * them in chunks until the first empty one.
+ * The first usable key of each wins.
  */
 int read_dhchap_keys(const char *hostnqn, const char *subsysnqn,
 		     struct nofuse_queue_auth *auth)
 {
-	const unsigned int chunk = 32;
-	const unsigned int num_entries = SD_INODE_DATA_INDEX_SIZE /
-		sizeof(struct nvme_psk_data);
 	struct nvme_psk_data *psk;
-	bool host_found = false, ctrl_found = false, done = false;
-	uint32_t vid;
-	int ret;
+	bool host_found = false, ctrl_found = false;
+	int n;
 
 	memset(&auth->host_key, 0, sizeof(auth->host_key));
 	memset(&auth->ctrl_key, 0, sizeof(auth->ctrl_key));
 	auth->hash = 0;
 	auth->dhgroup = -1;
 
-	ret = lookup_vdi_name(hostnqn, 0, &vid);
-	if (ret == SD_RES_NO_VDI)
-		return 0;
-	if (ret != SD_RES_SUCCESS) {
-		sd_warn("failed to look up host %s: %s", hostnqn,
-			sd_strerror(ret));
-		return -EIO;
-	}
+	n = read_host_keys(hostnqn, "DHHC-", &psk);
+	if (n < 0)
+		return n;
+	for (int i = 0; i < n && !(host_found && ctrl_found); i++) {
+		const struct nvme_psk_data *p = &psk[i];
 
-	psk = xmalloc(chunk * sizeof(*psk));
-	for (unsigned int i = 0; i < num_entries && !done; i += chunk) {
-		unsigned int n = MIN(chunk, num_entries - i);
-
-		ret = sd_read_object(vid_to_vdi_oid(vid), (char *)psk,
-				     n * sizeof(*psk),
-				     data_vid_offset(0) + i * sizeof(*psk));
-		if (ret != SD_RES_SUCCESS) {
-			sd_warn("failed to read keys of host %s: %s",
-				hostnqn, sd_strerror(ret));
-			free(psk);
-			return -EIO;
-		}
-		for (unsigned int j = 0; j < n; j++) {
-			const struct nvme_psk_data *p = &psk[j];
-
-			if (!strlen(p->protocol)) {
-				done = true;
-				break;
-			}
-			if (strncmp(p->protocol, "DHHC-", 5) ||
-			    (p->flags & (NVME_PSK_FLAG_EXPIRED |
-					 NVME_PSK_FLAG_REVOKED)))
-				continue;
-			if (!host_found && !strcmp(p->hostnqn, hostnqn) &&
-			    !strcmp(p->subsysnqn, subsysnqn)) {
-				host_found = true;
-				copy_dhchap_key(&auth->host_key, p);
-				auth->hash = p->dhchap_hash;
-				if (p->flags & NVME_PSK_FLAG_DHGROUP)
-					auth->dhgroup = p->dhchap_dhgroup;
-			} else if (!ctrl_found &&
-				   !strcmp(p->hostnqn, subsysnqn) &&
-				   !strcmp(p->subsysnqn, hostnqn)) {
-				ctrl_found = true;
-				copy_dhchap_key(&auth->ctrl_key, p);
-			}
-			if (host_found && ctrl_found) {
-				done = true;
-				break;
-			}
+		if (!host_found && !strcmp(p->hostnqn, hostnqn) &&
+		    !strcmp(p->subsysnqn, subsysnqn)) {
+			host_found = true;
+			copy_dhchap_key(&auth->host_key, p);
+			auth->hash = p->dhchap_hash;
+			if (p->flags & NVME_PSK_FLAG_DHGROUP)
+				auth->dhgroup = p->dhchap_dhgroup;
+		} else if (!ctrl_found && !strcmp(p->hostnqn, subsysnqn) &&
+			   !strcmp(p->subsysnqn, hostnqn)) {
+			ctrl_found = true;
+			copy_dhchap_key(&auth->ctrl_key, p);
 		}
 	}
 	free(psk);
 	return 0;
+}
+
+/*
+ * Copy the TLS PSK with 'identity', "NVMe1Rhh <hostnqn> <subsysnqn>
+ * <digest>", from the ones 'dog nvme psk import' stored in the VDI of the
+ * host, to 'key', which holds 'key_size' bytes.  Those are the derived TLS
+ * PSKs, like the ones nvme-cli inserts into the '.nvme' keyring.  Return
+ * the length of the key, 0 if there is none, or -EIO.
+ */
+static int read_tls_psk(const char *identity, uint8_t *key,
+			size_t key_size)
+{
+	char protocol[16], hostnqn[256], subsysnqn[256], digest[129];
+	struct nvme_psk_data *psk;
+	int n, ret = 0;
+
+	if (sscanf(identity, "%15s %255s %255s %128s",
+		   protocol, hostnqn, subsysnqn, digest) != 4)
+		return 0;
+	n = read_host_keys(hostnqn, TLS_PSK_PREFIX, &psk);
+	if (n < 0)
+		return n;
+	for (int i = 0; i < n; i++) {
+		if (tls_psk_matches(&psk[i], protocol, subsysnqn, digest) &&
+		    psk[i].key_len <= key_size) {
+			memcpy(key, psk[i].key, psk[i].key_len);
+			ret = psk[i].key_len;
+			break;
+		}
+	}
+	free(psk);
+	return ret;
+}
+
+/*
+ * Look up the TLS PSK with 'identity' for a TLS handshake: first among the
+ * ones 'dog nvme psk import' stored, then in the '.nvme' keyring.  Set
+ * *key to a copy, which the caller frees, and return its length, or return
+ * 0 if there is none.
+ */
+int get_tls_psk(const char *identity, void **key)
+{
+	uint8_t buf[sizeof(((struct nvme_psk_data *)NULL)->key)];
+	int len;
+
+	*key = NULL;
+	len = read_tls_psk(identity, buf, sizeof(buf));
+	if (len > 0) {
+		*key = xmalloc(len);
+		memcpy(*key, buf, len);
+		return len;
+	}
+#ifdef HAVE_KEYUTILS
+	key_serial_t keyring_id, psk;
+
+	keyring_id = find_key_by_type_and_desc("keyring", ".nvme", 0);
+	if (keyring_id < 0) {
+		sd_info("psk identity '%s' not found", identity);
+		return 0;
+	}
+	psk = keyctl_search(keyring_id, "psk", identity, 0);
+	if (psk < 0) {
+		sd_info("psk identity '%s' not found", identity);
+		return 0;
+	}
+	len = keyctl_read_alloc(psk, key);
+	if (len < 0) {
+		sd_warn("failed to read key %d", psk);
+		*key = NULL;
+		return 0;
+	}
+	return len;
+#else
+	sd_info("psk identity '%s' not found", identity);
+	return 0;
+#endif
 }
 
 /*

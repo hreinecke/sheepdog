@@ -108,10 +108,8 @@ struct io_ops tls_io_ops = {
 static int psk_server_cb(gnutls_session_t session, const char *identity,
 			 gnutls_datum_t *key)
 {
-	key_serial_t keyring_id, psk;
 	void *psk_key;
 	int psk_len;
-	const char *psk_key_type = "psk";
 
 	sd_debug("identity %s", identity);
 	if (identity == NULL) {
@@ -119,25 +117,14 @@ static int psk_server_cb(gnutls_session_t session, const char *identity,
 		return -1;
 	}
 
-	keyring_id = find_key_by_type_and_desc("keyring", ".nvme", 0);
-	if (keyring_id < 0) {
-		sd_err("TLS keyring not available");
+	psk_len = get_tls_psk(identity, &psk_key);
+	if (psk_len <= 0)
 		return -1;
-	}
-
-	psk = keyctl_search(keyring_id, psk_key_type, identity, 0);
-	if (key < 0) {
-		sd_info("psk identity %s not found", identity);
-		return -1;
-	}
-	psk_len = keyctl_read_alloc(psk, &psk_key);
-	if (psk_len < 0) {
-		sd_warn("failed to read key %u", psk);
-		return -1;
-	}
 	key->data = gnutls_malloc(psk_len);
-	if (!key->data)
+	if (!key->data) {
+		free(psk_key);
 		return -1;
+	}
 	memcpy(key->data, psk_key, psk_len);
 	key->size = psk_len;
 	free(psk_key);
