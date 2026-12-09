@@ -1796,6 +1796,7 @@ main_fn void sd_leave_handler(const struct sd_node *left,
 	sockfd_cache_del_node(&left->nid);
 
 	remove_node_from_participants(&left->nid);
+	vdi_release_acl_busy(&left->nid);
 #ifdef HAVE_NVMET
 	nvmet_notify_node_change(left, false);
 #endif

@@ -119,6 +119,12 @@
 #define SD_OP_ALTER_VDI_ACL 0xCF
 #define SD_OP_RESET 0xD0
 #define SD_OP_GET_VDI_LOCK_STATE 0xD1
+#define SD_OP_VDI_ACL_BUSY 0xD2
+#define SD_OP_ACL_ADD_VDI 0xD3
+#define SD_OP_ACL_DEL_VDI 0xD4
+
+/* flags of SD_OP_ACL_DEL_VDI */
+#define SD_ACL_VDI_FORCE 0x01 /* don't wait for the targets to let it go */
 
 /* internal flags for hdr.flags, must be above 0x80 */
 #define SD_FLAG_CMD_RECOVERY 0x0080
@@ -160,6 +166,10 @@
 /* Node doesn't have a required entry of checkpoint */
 #define SD_RES_NO_CHECKPOINT_ENTRY 0x99
 #define SD_RES_LOCK_FAILED       0x9A /* locking failed */
+#define SD_RES_VDI_IN_ACL        0x9B /* VDI is in the ACL already */
+#define SD_RES_VDI_NOT_IN_ACL    0x9C /* VDI is not in the ACL */
+#define SD_RES_NSID_IN_USE       0x9D /* NSID of the ACL is in use */
+#define SD_RES_ACL_FULL          0x9E /* all NSIDs of the ACL are in use */
 
 #define SD_CLUSTER_FLAG_STRICT		0x0001 /* Strict mode for write */
 #define SD_CLUSTER_FLAG_DISKMODE	0x0002 /* Disk mode for cluster */
@@ -461,6 +471,12 @@ struct vdi_state {
 	 */
 	uint32_t participants_state[SD_MAX_COPIES];
 	struct node_id participants[SD_MAX_COPIES];
+
+	/* an ACL change of the VDI is in progress (SD_OP_VDI_ACL_BUSY) */
+	uint32_t acl_busy;
+	uint32_t __pad2;
+	uint64_t acl_busy_cookie;
+	struct node_id acl_busy_owner;
 };
 
 struct vdi_lock_state {

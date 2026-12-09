@@ -186,6 +186,10 @@ static inline const char *sd_strerror(int err)
 		[SD_RES_INVALID_VNODES_STRATEGY] = "Invalid vnodes strategy",
 		[SD_RES_NO_CHECKPOINT_ENTRY] = "Checkpoint entry not found",
 		[SD_RES_LOCK_FAILED] = "Locking failed",
+		[SD_RES_VDI_IN_ACL] = "VDI is in the ACL already",
+		[SD_RES_VDI_NOT_IN_ACL] = "VDI is not in the ACL",
+		[SD_RES_NSID_IN_USE] = "NSID is in use",
+		[SD_RES_ACL_FULL] = "All NSIDs of the ACL are in use",
 	};
 
 	if (!(0 <= err && err < ARRAY_SIZE(descs)) || descs[err] == NULL) {

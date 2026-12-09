@@ -38,6 +38,15 @@ struct vdi_state_entry {
 	int nr_participants;
 	struct vdi_state_participant participants[SD_MAX_COPIES];
 
+	/*
+	 * An ACL change of the VDI ('dog acl add/remove vdi') is in progress,
+	 * the one identified with the cookie, made by the owner node.  See
+	 * vdi_set_acl_busy().
+	 */
+	bool acl_busy;
+	uint64_t acl_busy_cookie;
+	struct node_id acl_busy_owner;
+
 	struct vdi_family_member *family_member;
 };
 
@@ -547,6 +556,9 @@ int fill_vdi_state_list(const struct sd_req *hdr,
 				(entry->participants[i].count << 8);
 			vs[last].participants[i] = entry->participants[i].nid;
 		}
+		vs[last].acl_busy = entry->acl_busy;
+		vs[last].acl_busy_cookie = entry->acl_busy_cookie;
+		vs[last].acl_busy_owner = entry->acl_busy_owner;
 
 		last++;
 	}
@@ -594,6 +606,9 @@ static struct vdi_state *fill_vdi_state_list_with_alloc(int *result_nr)
 				(entry->participants[j].count << 8);
 			vs[i].participants[j] = entry->participants[j].nid;
 		}
+		vs[i].acl_busy = entry->acl_busy;
+		vs[i].acl_busy_cookie = entry->acl_busy_cookie;
+		vs[i].acl_busy_owner = entry->acl_busy_owner;
 
 		sd_assert(i < nr);
 		i++;
@@ -1138,6 +1153,93 @@ out:
 }
 
 /*
+ * Mark an ACL change of the VDI as in progress, by the gateway making it
+ * (see sheep/acl.c): two changes of the same VDI must not interleave.
+ *
+ * Runs on every node in the same order (SD_OP_VDI_ACL_BUSY is a cluster
+ * operation), so all nodes agree on who got the VDI.  The cookie identifies
+ * the change.  Marking the VDI again with the same cookie succeeds, so the
+ * gateway can retry after an SD_RES_AGAIN which the other nodes did not see
+ * (see cluster_vdi_acl_busy()), and so can the gateway which made the
+ * change end it, not any other.
+ */
+int vdi_set_acl_busy(uint32_t vid, uint64_t cookie,
+		     const struct node_id *owner)
+{
+	struct vdi_state_entry *entry;
+	int ret = SD_RES_NO_VDI;
+
+	sd_write_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, vid);
+	if (!entry) {
+		sd_err("no vdi state entry of %"PRIx32" found", vid);
+		goto out;
+	}
+	if (entry->acl_busy && entry->acl_busy_cookie != cookie) {
+		sd_debug("ACL change of VDI %"PRIx32" by %"PRIx64" (%s) is in "
+			 "progress", vid, entry->acl_busy_cookie,
+			 node_id_to_str(&entry->acl_busy_owner, false));
+		ret = SD_RES_AGAIN;
+		goto out;
+	}
+	entry->acl_busy = true;
+	entry->acl_busy_cookie = cookie;
+	entry->acl_busy_owner = *owner;
+	ret = SD_RES_SUCCESS;
+out:
+	sd_rw_unlock(&vdi_state_lock);
+	return ret;
+}
+
+/*
+ * End the ACL change of the VDI, if it is the one with the cookie.  Clearing a VDI which isn't busy (any more) succeeds.
+ */
+int vdi_clear_acl_busy(uint32_t vid, uint64_t cookie)
+{
+	struct vdi_state_entry *entry;
+
+	sd_write_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, vid);
+	if (entry && entry->acl_busy && entry->acl_busy_cookie == cookie)
+		entry->acl_busy = false;
+	sd_rw_unlock(&vdi_state_lock);
+	return SD_RES_SUCCESS;
+}
+
+/* Whether the VDI is locked, e.g. by the NVMe targets which serve it */
+bool vdi_is_locked(uint32_t vid)
+{
+	struct vdi_state_entry *entry;
+	bool locked = false;
+
+	sd_read_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, vid);
+	if (entry)
+		locked = entry->lock_state != LOCK_STATE_UNLOCKED;
+	sd_rw_unlock(&vdi_state_lock);
+	return locked;
+}
+
+/* A gateway which left can't end its ACL changes */
+main_fn void vdi_release_acl_busy(const struct node_id *left)
+{
+	struct vdi_state_entry *entry;
+
+	sd_write_lock(&vdi_state_lock);
+	rb_for_each_entry(entry, &vdi_state_root, node) {
+		if (entry->acl_busy &&
+		    !node_id_cmp(&entry->acl_busy_owner, left)) {
+			sd_info("ACL change of VDI %"PRIx32" by %"PRIx64
+				" ended, %s left", entry->vid,
+				entry->acl_busy_cookie,
+				node_id_to_str(left, false));
+			entry->acl_busy = false;
+		}
+	}
+	sd_rw_unlock(&vdi_state_lock);
+}
+
+/*
  * Apply the lock state of a VDI from a checkpoint (see
  * create_vdi_state_checkpoint()) while joining the cluster: that is the
  * lock state every other node has, so take it over as is, whatever kind
@@ -1173,6 +1275,9 @@ void apply_vdi_lock_state(struct vdi_state *vs)
 		entry->participants[i].nid = vs->participants[i];
 	}
 
+	entry->acl_busy = !!vs->acl_busy;
+	entry->acl_busy_cookie = vs->acl_busy_cookie;
+	entry->acl_busy_owner = vs->acl_busy_owner;
 out:
 	sd_rw_unlock(&vdi_state_lock);
 }
@@ -1187,6 +1292,7 @@ enum vdi_op_type {
 	VDI_OP_LOCK,
 	VDI_OP_UNLOCK,
 	VDI_OP_COHERENCE,
+	VDI_OP_ACL_BUSY,
 };
 
 static LIST_HEAD(logged_vdi_ops);
@@ -1195,13 +1301,16 @@ struct vdi_op_log {
 	enum vdi_op_type type;
 	struct vdi_lock_state state;	/* VDI_OP_LOCK, VDI_OP_UNLOCK */
 	bool validate;			/* VDI_OP_COHERENCE */
+	bool set;			/* VDI_OP_ACL_BUSY */
+	uint64_t cookie;		/* VDI_OP_ACL_BUSY */
 
 	struct list_node list;
 };
 
-static void log_vdi_op(enum vdi_op_type type, uint32_t vid,
-		       const struct node_id *sender, const char *owner,
-		       uint32_t acl, bool validate)
+static struct vdi_op_log *log_vdi_op(enum vdi_op_type type, uint32_t vid,
+				     const struct node_id *sender,
+				     const char *owner, uint32_t acl,
+				     bool validate)
 {
 	struct vdi_op_log *op;
 
@@ -1215,6 +1324,7 @@ static void log_vdi_op(enum vdi_op_type type, uint32_t vid,
 	op->validate = validate;
 	INIT_LIST_NODE(&op->list);
 	list_add_tail(&op->list, &logged_vdi_ops);
+	return op;
 }
 
 void log_vdi_op_lock(uint32_t vid, const struct node_id *sender,
@@ -1241,6 +1351,16 @@ void log_vdi_op_coherence(uint32_t vid, bool validate,
  * cluster_inode_coherence()), which also applies the same rules about
  * which kind of lock is allowed on which VDI.
  */
+void log_vdi_op_acl_busy(uint32_t vid, bool set, uint64_t cookie,
+			 const struct node_id *sender)
+{
+	struct vdi_op_log *op;
+
+	op = log_vdi_op(VDI_OP_ACL_BUSY, vid, sender, NULL, 0, false);
+	op->set = set;
+	op->cookie = cookie;
+}
+
 void play_logged_vdi_ops(void)
 {
 	struct vdi_op_log *op, *tmp;
@@ -1259,11 +1379,21 @@ void play_logged_vdi_ops(void)
 						     op->validate,
 						     &op->state.sender);
 			break;
+		case VDI_OP_ACL_BUSY:
+			if (op->set)
+				ret = vdi_set_acl_busy(op->state.vid,
+						       op->cookie,
+						       &op->state.sender);
+			else
+				ret = vdi_clear_acl_busy(op->state.vid,
+							 op->cookie);
+			break;
 		}
 		if (ret != SD_RES_SUCCESS)
 			sd_err("replaying %s of VDI %"PRIx32" from %s failed: %s",
 			       op->type == VDI_OP_LOCK ? "lock" :
 			       op->type == VDI_OP_UNLOCK ? "unlock" :
+			       op->type == VDI_OP_ACL_BUSY ? "ACL busy marker" :
 			       "inode coherence update", op->state.vid,
 			       node_id_to_str(&op->state.sender, false),
 			       sd_strerror(ret));

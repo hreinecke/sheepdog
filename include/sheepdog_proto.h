@@ -237,6 +237,17 @@ struct sd_req {
 			uint32_t        vid;
 			uint32_t        validate;
 		} inode_coherence;
+		struct {
+			uint32_t	vid;
+			uint32_t	set; /* 1 means mark busy, 0 means clear */
+			uint64_t	cookie; /* identifies the ACL change */
+		} acl_busy;
+		struct {
+			uint32_t	acl;
+			uint32_t	vid;
+			uint32_t	nsid; /* 0 means the lowest free one */
+			uint32_t	flags;
+		} acl_vdi;
 
 
 		uint32_t		__pad[8];

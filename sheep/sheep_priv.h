@@ -489,6 +489,12 @@ int vdi_lock(struct vdi_lock_state *ls);
 int vdi_unlock(struct vdi_lock_state *ls);
 int vdi_can_alter_acl(uint32_t vid, uint32_t acl);
 int vdi_alter_acl(uint32_t vid, uint32_t old_acl, uint32_t new_acl);
+int vdi_set_acl_busy(uint32_t vid, uint64_t cookie,
+		     const struct node_id *owner);
+int vdi_clear_acl_busy(uint32_t vid, uint64_t cookie);
+void vdi_release_acl_busy(const struct node_id *left);
+bool vdi_is_locked(uint32_t vid);
+int acl_change_vdi(const struct sd_req *req);
 void apply_vdi_lock_state(struct vdi_state *vs);
 void create_vdi_state_checkpoint(int epoch);
 int get_vdi_state_checkpoint(int epoch, uint32_t vid, void *data);
@@ -497,6 +503,8 @@ void log_vdi_op_lock(uint32_t vid, const struct node_id *sender,
 		     char *owner, uint32_t acl);
 void log_vdi_op_unlock(uint32_t vid, const struct node_id *sender,
 		       char *owner, uint32_t acl);
+void log_vdi_op_acl_busy(uint32_t vid, bool set, uint64_t cookie,
+			 const struct node_id *sender);
 void log_vdi_op_coherence(uint32_t vid, bool validate,
 			  const struct node_id *sender);
 void play_logged_vdi_ops(void);

@@ -1354,6 +1354,17 @@ static int etcd_msg_to_json(struct vdi_op_message *msg,
 		json_object_object_add(req_obj, "inode_coherence",
 				       vdi_obj);
 		break;
+	case SD_OP_VDI_ACL_BUSY:
+		vdi_obj = json_object_new_object();
+		json_object_object_add(vdi_obj, "vid",
+			json_object_new_int(req->acl_busy.vid));
+		json_object_object_add(vdi_obj, "set",
+			json_object_new_boolean(!!req->acl_busy.set));
+		/* the cookie is opaque, so a negative int64 is fine */
+		json_object_object_add(vdi_obj, "cookie",
+			json_object_new_int64((int64_t)req->acl_busy.cookie));
+		json_object_object_add(req_obj, "acl_busy", vdi_obj);
+		break;
 	case SD_OP_SHUTDOWN:
 		break;
 	case SD_OP_FORCE_RECOVER:
@@ -1651,6 +1662,19 @@ static void etcd_json_to_req(struct json_object *obj,
 			if (attr_obj)
 				req->inode_coherence.validate =
 					json_object_get_boolean(attr_obj);
+		} else if (!strcmp(key, "acl_busy")) {
+			attr_obj = json_object_object_get(val_obj, "vid");
+			if (attr_obj)
+				req->acl_busy.vid =
+					json_object_get_int(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "set");
+			if (attr_obj)
+				req->acl_busy.set =
+					json_object_get_boolean(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "cookie");
+			if (attr_obj)
+				req->acl_busy.cookie = (uint64_t)
+					json_object_get_int64(attr_obj);
 		} else if (!strcmp(key, "proto_ver")) {
 			req->proto_ver = json_object_get_int(val_obj);
 		} else if (!strcmp(key, "opcode")) {

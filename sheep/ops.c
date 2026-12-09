@@ -1833,6 +1833,40 @@ static int cluster_inode_coherence(const struct sd_req *req,
 			       !!req->inode_coherence.validate, &sender->nid);
 }
 
+/* see vdi_set_acl_busy() */
+static int cluster_vdi_acl_busy(const struct sd_req *req, struct sd_rsp *rsp,
+				void *data, const struct sd_node *sender)
+{
+	uint32_t vid = req->acl_busy.vid;
+	uint64_t cookie = req->acl_busy.cookie;
+	bool set = !!req->acl_busy.set;
+
+	sd_debug("%s ACL change of VDI %"PRIx32" by %"PRIx64" from %s",
+		 set ? "start" : "end", vid, cookie, node_to_str(sender));
+
+	if (sys->node_status == SD_NODE_STATUS_COLLECTING_CINFO) {
+		/* see play_logged_vdi_ops() */
+		sd_debug("logging ACL busy marker for later replay");
+		log_vdi_op_acl_busy(vid, set, cookie, &sender->nid);
+		/*
+		 * This node can't tell whether the VDI is busy yet.  If the
+		 * change is ours, let acl_vdi_busy() retry: the other nodes
+		 * agree on the outcome, and a retry with the same cookie
+		 * succeeds if the VDI was marked for it.
+		 */
+		return set ? SD_RES_AGAIN : SD_RES_SUCCESS;
+	}
+
+	if (set)
+		return vdi_set_acl_busy(vid, cookie, &sender->nid);
+	return vdi_clear_acl_busy(vid, cookie);
+}
+
+static int local_acl_change_vdi(struct request *req)
+{
+	return acl_change_vdi(&req->rq);
+}
+
 static int local_get_recovery(struct request *req)
 {
 	struct recovery_throttling rthrottling;
@@ -2054,6 +2088,28 @@ static struct sd_op_template sd_ops[] = {
 		.is_admin_op = true,
 		.process_work = cluster_alter_vdi_acl_work,
 		.process_main = cluster_alter_vdi_acl_main,
+	},
+
+	[SD_OP_VDI_ACL_BUSY] = {
+		.name = "VDI_ACL_BUSY",
+		.type = SD_OP_TYPE_CLUSTER,
+		.is_admin_op = true,
+		.process_main = cluster_vdi_acl_busy,
+	},
+
+	/* gateway operations, see sheep/acl.c */
+	[SD_OP_ACL_ADD_VDI] = {
+		.name = "ACL_ADD_VDI",
+		.type = SD_OP_TYPE_LOCAL,
+		.is_admin_op = true,
+		.process_work = local_acl_change_vdi,
+	},
+
+	[SD_OP_ACL_DEL_VDI] = {
+		.name = "ACL_DEL_VDI",
+		.type = SD_OP_TYPE_LOCAL,
+		.is_admin_op = true,
+		.process_work = local_acl_change_vdi,
 	},
 
 	[SD_OP_INODE_COHERENCE] = {
