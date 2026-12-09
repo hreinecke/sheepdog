@@ -3,7 +3,7 @@ RUN zypper --non-interactive in automake autoconf libtool diffutils
 RUN zypper --non-interactive in liburcu-devel libjson-c-devel FastCGI-devel
 RUN zypper --non-interactive in libuuid-devel libneon-devel liburing-devel
 RUN zypper --non-interactive in coreutils nasm valgrind
-RUN zypper --non-interactive in gnutls-devel keyutils-devel zlib-devel
+RUN zypper --non-interactive in gnutls-devel zlib-devel
 ENV SHEEPSRC=/usr/src/sheepdog
 
 WORKDIR $SHEEPSRC
