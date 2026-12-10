@@ -1082,6 +1082,14 @@ static int vdi_snapshot(int argc, char **argv)
 		return EXIT_FAILURE;
 	}
 
+	/* sheep refuses it, check before the tag is written below */
+	if (vdi_is_acl(inode) || vdi_is_member(inode)) {
+		sd_err("%s is an ACL or host VDI, which cannot have snapshots",
+		       vdiname);
+		free(inode);
+		return EXIT_FAILURE;
+	}
+
 	if (vdi_cmd_data.reduce_identical_snapshots) {
 		bool result;
 		ret = has_own_objects(vid, &result);

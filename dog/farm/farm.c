@@ -676,6 +676,10 @@ static void register_obj(struct sd_inode *inode)
 {
 	do_register_obj(vid_to_vdi_oid(inode->header.vdi_id));
 
+	/* namespace VIDs resp. keys, no data objects */
+	if (vdi_is_acl(&inode->header) || vdi_is_member(&inode->header))
+		return;
+
 	for (int i = 0; i < SD_INODE_DATA_INDEX; i++) {
 		if (!inode->data_vdi_id[i])
 			continue;

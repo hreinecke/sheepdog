@@ -99,6 +99,30 @@ static int cluster_new_vdi(struct request *req)
 		.vdi_flags = hdr->vdi.vdi_flags,
 	};
 
+	/*
+	 * No snapshot, clone or rollback of an ACL or member VDI: their
+	 * data_vdi_id[] holds the VIDs of the namespaces resp. the keys of
+	 * the host, not data objects to share, and a snapshot would make
+	 * the inode the subsystem is registered with the snapshot.  If the
+	 * base can't be read, the creation fails on that anyway.
+	 */
+	if (iocb.base_vid) {
+		uint32_t base_flags;
+
+		ret = sd_read_object(vid_to_vdi_oid(iocb.base_vid),
+				     (char *)&base_flags, sizeof(base_flags),
+				     offsetof(struct sd_inode_header,
+					      vdi_flags));
+		if (ret == SD_RES_SUCCESS &&
+		    ((base_flags | iocb.vdi_flags) &
+		     (SD_VDI_FLAG_ACL | SD_VDI_FLAG_MEMBER))) {
+			sd_err("%s: VDI %"PRIx32" is an ACL or host VDI, "
+			       "no snapshot or clone of it", iocb.name,
+			       iocb.base_vid);
+			return SD_RES_INVALID_PARMS;
+		}
+	}
+
 	/* Client doesn't specify redundancy scheme (copy = 0) */
 	if (!hdr->vdi.copies) {
 		iocb.nr_copies = sys->cinfo.nr_copies;

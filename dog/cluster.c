@@ -673,7 +673,12 @@ static void fill_object_tree(uint32_t vid, const char *name, const char *tag,
 	object_tree_insert(vdi_oid, i->header.nr_copies, i->header.copy_policy,
 			   i->header.block_size_shift);
 
-	/* fill data object id */
+	/*
+	 * fill data object id; data_vdi_id[] of an ACL or a member VDI
+	 * holds namespace VIDs resp. keys, no data objects
+	 */
+	if (vdi_is_acl(&i->header) || vdi_is_member(&i->header))
+		return;
 	if (!sd_store_policy_is_hyper(&i->header)) {
 		nr_objs = count_data_objs(&i->header);
 		for (uint32_t idx = 0; idx < nr_objs; idx++) {
