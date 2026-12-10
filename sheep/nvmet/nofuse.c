@@ -1829,21 +1829,40 @@ static void process_subsys_remove_event(struct nofuse_event *ev)
 }
 
 /* A VDI was deleted, unregister the namespace it backs, if any */
-static void process_vdi_delete_event(struct nofuse_event *ev)
+static uint32_t ns_subsys_of_vid(uint32_t vid)
 {
 	struct nofuse_namespace *ns;
 	uint32_t subsys_id = 0;
 
 	sd_mutex_lock(&this_ctx->ns_lock);
 	rb_for_each_entry(ns, &this_ctx->ns_root, rb) {
-		if (ns->vid == ev->vid) {
+		if (ns->vid == vid) {
 			subsys_id = ns->subsys_id;
 			break;
 		}
 	}
 	sd_mutex_unlock(&this_ctx->ns_lock);
+	return subsys_id;
+}
 
-	if (subsys_id)
+static void process_vdi_delete_event(struct nofuse_event *ev)
+{
+	struct nofuse_event sync = {
+		.type = NOFUSE_EVENT_MEMBER_CHANGE,
+	};
+	uint32_t subsys_id = ns_subsys_of_vid(ev->vid);
+
+	if (!subsys_id)
+		return;
+	/*
+	 * A rollback deletes the old working VDI once the new one has
+	 * replaced it in its ACL slot ('dog vdi rollback'): if this node
+	 * hasn't switched the namespace yet, do so now rather than take
+	 * the namespace away.
+	 */
+	sync.new_acl = subsys_id;
+	process_member_event(&sync);
+	if (ns_subsys_of_vid(ev->vid))
 		unregister_namespace(subsys_id, ev->vid);
 }
 

@@ -1463,11 +1463,11 @@ static int vdi_delete(int argc, char **argv)
 static int vdi_rollback(int argc, char **argv)
 {
 	const char *vdiname = argv[optind++];
-	uint32_t base_vid, new_vid;
+	uint32_t base_vid, cur_vid, new_vid;
 	uint32_t snap_id = vdi_cmd_data.snapshot_id;
 	uint32_t acl_id = vdi_acl_id();
 	int ret;
-	struct sd_inode_header inode;
+	struct sd_inode_header inode, cur;
 
 	if (!snap_id && !vdi_cmd_data.snapshot_tag[0]) {
 		sd_err("Please specify the '-s' option");
@@ -1483,22 +1483,39 @@ static int vdi_rollback(int argc, char **argv)
 			   acl_id, &base_vid, &inode, sizeof(inode));
 	if (ret != EXIT_SUCCESS)
 		return ret;
+	/* the working VDI, which the rollback replaces */
+	ret = read_vdi_obj(vdiname, 0, "", acl_id, &cur_vid, &cur,
+			   sizeof(cur));
+	if (ret != EXIT_SUCCESS)
+		return ret;
 
 	if (!vdi_cmd_data.force)
 		confirm("This operation discards any changes made since the"
 			" previous\nsnapshot was taken.  Continue? [yes/no]: ");
 
-	ret = do_vdi_delete(vdiname, 0, NULL, acl_id,
+	/*
+	 * Create the new working VDI from the snapshot with a snapshot
+	 * request: sheep turns the working VDI into a snapshot (see
+	 * rebase_vdi()), and the new one takes its place, eg as namespace
+	 * of its ACL, with its UUID.  Then discard the old one.  Deleting
+	 * it first and cloning the snapshot would take the VDI out of its
+	 * ACL.
+	 */
+	ret = do_vdi_create(vdiname, inode.vdi_size, base_vid, acl_id, &new_vid,
+			     true, inode.nr_copies, inode.copy_policy,
+			     inode.store_policy, inode.block_size_shift);
+	if (ret != EXIT_SUCCESS) {
+		sd_err("Failed to roll back %s", vdiname);
+		return ret;
+	}
+	ret = do_vdi_delete(vdiname, cur.snap_id, NULL, acl_id,
 			    vdi_cmd_data.nr_batched_reclamation,
 			    vdi_cmd_data.reclamation_interval);
 	if (ret != SD_RES_SUCCESS) {
-		sd_err("Failed to delete the current state");
-		return EXIT_FAILURE;
+		sd_err("Failed to delete the previous state of %s, now "
+		       "snapshot %"PRIu32, vdiname, cur.snap_id);
+		ret = EXIT_FAILURE;
 	}
-
-	ret = do_vdi_create(vdiname, inode.vdi_size, base_vid, acl_id, &new_vid,
-			     false, inode.nr_copies, inode.copy_policy,
-			     inode.store_policy, inode.block_size_shift);
 
 	if (ret == EXIT_SUCCESS && verbose) {
 		if (json_output) {
