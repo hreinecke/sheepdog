@@ -118,6 +118,9 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 			if (ret != SD_RES_SUCCESS)
 				break;
 		}
+		/* the VDI has become a snapshot, see ns_readonly_status() */
+		if (ret == SD_RES_READONLY)
+			return ns_readonly_status(ns, oid);
 		if (ret != SD_RES_SUCCESS) {
 			ctrl_err(ep, "tag %d VDI oid %"PRIx64
 				 " off %lu size %lu write error %s",
@@ -151,6 +154,16 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 				sd_mutex_lock(&ns->inode_lock);
 				sd_inode_set_vid(ns->inode, idx, 0);
 				sd_mutex_unlock(&ns->inode_lock);
+				if (ret == SD_RES_READONLY) {
+					/*
+					 * ns->inode may already be the new
+					 * working VDI's, so the entry cleared
+					 * above may be valid: read it again.
+					 */
+					refresh_inode_async(ns);
+					return ns_readonly_status(ns,
+						vid_to_vdi_oid(inode_vid));
+				}
 				ctrl_err(ep, "tag %d VDI %"PRIx32
 					 " idx %"PRIx64" failed to update inode: %s",
 					 tag, ns->vid, idx,
@@ -290,6 +303,9 @@ static int ns_discard_objects(struct nofuse_queue *ep,
 					   (char *)zeroes,
 					   nr_idx * sizeof(*zeroes), inode_off);
 	free(zeroes);
+	/* the VDI has become a snapshot, see ns_readonly_status() */
+	if (ret == SD_RES_READONLY)
+		return ns_readonly_status(ns, vid_to_vdi_oid(ns->vid));
 	if (ret != SD_RES_SUCCESS) {
 		ctrl_err(ep, "dsm: failed to write inode for "
 			 "discarding idx %"PRIu32"-%"PRIu32": %s",
