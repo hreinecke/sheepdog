@@ -1,0 +1,466 @@
+/*
+ * Copyright (C) 2026 SUSE LLC
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License version
+ * 2 as published by the Free Software Foundation.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/*
+ * NVMe persistent reservations of a namespace, ie of the VDI behind it.
+ *
+ * The NVMe targets of all nodes serve a namespace, and the hosts send
+ * their reservation commands to whichever of them they are connected to.
+ * So the state lives in the VDI state of every node (struct
+ * vdi_resv_state in struct vdi_state_entry, see vdi.c): the target which
+ * gets a Reservation Register, Acquire or Release command sends it to all
+ * nodes as the cluster operation SD_OP_VDI_RESV, and every node applies it
+ * to its copy with resv_apply() below, in the same order.  As the outcome
+ * only depends on the state and on the command, all nodes agree on it, and
+ * the target returns the outcome of its own node to the host.  A node
+ * joining gets the state with the checkpoint of the VDI state.
+ *
+ * Each target checks the I/O commands of a host against the state of its
+ * own node (vdi_resv_check()).  The other nodes apply a change a bit later
+ * than the one making it, and may still have commands of a preempted host
+ * in flight which they let through before.  So once a Preempt (and Abort)
+ * or a Clear is applied, the target waits for all nodes to have applied it
+ * and to have completed the commands checked against the state before it
+ * (SD_OP_VDI_RESV_DRAIN, see vdi_resv_drain()), before it completes the
+ * command: once the host which preempted sees the completion, no command
+ * of the preempted hosts gets to the VDI any more.  vdi_resv_state.seq
+ * counts the changes of the state for that.
+ *
+ * Reservations don't persist through a power loss (PTPL): the state is in
+ * memory only, and lost when all nodes stop.
+ */
+
+#include "sheep_priv.h"
+#include "nvmet/nvme.h"
+
+static bool resv_all_regs(uint8_t rtype)
+{
+	return rtype == NVME_PR_WRITE_EXCLUSIVE_ALL_REGS ||
+		rtype == NVME_PR_EXCLUSIVE_ACCESS_ALL_REGS;
+}
+
+static int resv_find(const struct vdi_resv_state *rs, const uint8_t *hostid)
+{
+	for (int i = 0; i < rs->nr_regs; i++)
+		if (!memcmp(rs->reg[i].hostid, hostid, 16))
+			return i;
+	return -1;
+}
+
+/*
+ * Whether registrant 'i' holds the reservation.  For the 'all registrants'
+ * types each registrant does.
+ */
+bool resv_is_holder(const struct vdi_resv_state *rs, int i)
+{
+	if (!rs->rtype || i < 0)
+		return false;
+	return resv_all_regs(rs->rtype) || i == rs->holder;
+}
+
+static int resv_add(struct vdi_resv_state *rs, const uint8_t *hostid,
+		    uint64_t rkey)
+{
+	if (rs->nr_regs >= SD_MAX_RESV_REGISTRANTS)
+		return SD_RES_RESV_FULL;
+	memcpy(rs->reg[rs->nr_regs].hostid, hostid, 16);
+	rs->reg[rs->nr_regs].rkey = rkey;
+	rs->nr_regs++;
+	return SD_RES_SUCCESS;
+}
+
+/*
+ * Unregister registrant 'i'.  The reservation of the holder goes away with
+ * it, except for the 'all registrants' types, which the others keep holding.
+ */
+static void resv_remove(struct vdi_resv_state *rs, int i)
+{
+	bool holder = resv_is_holder(rs, i);
+
+	memmove(&rs->reg[i], &rs->reg[i + 1],
+		(rs->nr_regs - i - 1) * sizeof(rs->reg[0]));
+	rs->nr_regs--;
+	memset(&rs->reg[rs->nr_regs], 0, sizeof(rs->reg[0]));
+
+	if (resv_all_regs(rs->rtype)) {
+		if (!rs->nr_regs)
+			rs->rtype = 0;
+		rs->holder = 0;
+	} else if (holder) {
+		rs->rtype = 0;
+		rs->holder = 0;
+	} else if (rs->rtype && i < rs->holder)
+		rs->holder--;
+}
+
+/*
+ * Unregister the registrants with key 'prkey', except 'keep' if it isn't
+ * -1.  Returns how many.
+ */
+static int resv_remove_by_key(struct vdi_resv_state *rs, uint64_t prkey,
+			      const uint8_t *keep)
+{
+	int nr = 0;
+
+	for (int i = 0; i < rs->nr_regs;) {
+		if (rs->reg[i].rkey == prkey &&
+		    (!keep || memcmp(rs->reg[i].hostid, keep, 16))) {
+			resv_remove(rs, i);
+			nr++;
+		} else
+			i++;
+	}
+	return nr;
+}
+
+static void resv_set_holder(struct vdi_resv_state *rs, int i, uint8_t rtype)
+{
+	rs->rtype = rtype;
+	rs->holder = i;
+}
+
+static int resv_register(struct vdi_resv_state *rs, const uint8_t *hostid,
+			 const struct sd_req *req)
+{
+	int i = resv_find(rs, hostid);
+
+	switch (req->resv.action) {
+	case NVME_PR_REGISTER_ACT_REG:
+		if (i >= 0)
+			return rs->reg[i].rkey == req->resv.nkey ?
+				SD_RES_SUCCESS : SD_RES_RESV_CONFLICT;
+		return resv_add(rs, hostid, req->resv.nkey);
+	case NVME_PR_REGISTER_ACT_UNREG:
+		if (i < 0 ||
+		    (!req->resv.iekey && rs->reg[i].rkey != req->resv.crkey))
+			return SD_RES_RESV_CONFLICT;
+		resv_remove(rs, i);
+		return SD_RES_SUCCESS;
+	case NVME_PR_REGISTER_ACT_REPLACE:
+		if (i >= 0) {
+			if (!req->resv.iekey &&
+			    rs->reg[i].rkey != req->resv.crkey)
+				return SD_RES_RESV_CONFLICT;
+			rs->reg[i].rkey = req->resv.nkey;
+			return SD_RES_SUCCESS;
+		}
+		if (!req->resv.iekey)
+			return SD_RES_RESV_CONFLICT;
+		if (!req->resv.nkey)
+			return SD_RES_INVALID_PARMS;
+		return resv_add(rs, hostid, req->resv.nkey);
+	default:
+		return SD_RES_INVALID_PARMS;
+	}
+}
+
+/*
+ * Preempt: the action depends on PRKEY, not on whether the registrant
+ * sending it holds the reservation (NVMe Base Specification 2.1, 8.1.22.7)
+ */
+static int resv_preempt(struct vdi_resv_state *rs, int i, uint8_t rtype,
+			uint64_t prkey)
+{
+	uint8_t hostid[16];
+
+	memcpy(hostid, rs->reg[i].hostid, sizeof(hostid));
+
+	if (!rs->rtype)
+		return resv_remove_by_key(rs, prkey, NULL) ?
+			SD_RES_SUCCESS : SD_RES_RESV_CONFLICT;
+
+	if (resv_all_regs(rs->rtype)) {
+		if (prkey)
+			return resv_remove_by_key(rs, prkey, NULL) ?
+				SD_RES_SUCCESS : SD_RES_RESV_CONFLICT;
+		/* take over the reservation, and unregister all others */
+		for (int j = 0; j < rs->nr_regs;) {
+			if (memcmp(rs->reg[j].hostid, hostid, 16))
+				resv_remove(rs, j);
+			else
+				j++;
+		}
+		resv_set_holder(rs, resv_find(rs, hostid), rtype);
+		return SD_RES_SUCCESS;
+	}
+
+	if (prkey == rs->reg[rs->holder].rkey) {
+		/*
+		 * Take over the reservation first: unregistering the holder
+		 * would end it.
+		 */
+		resv_set_holder(rs, i, rtype);
+		resv_remove_by_key(rs, prkey, hostid);
+		resv_set_holder(rs, resv_find(rs, hostid), rtype);
+		return SD_RES_SUCCESS;
+	}
+
+	if (!prkey)
+		return SD_RES_INVALID_PARMS;
+	return resv_remove_by_key(rs, prkey, NULL) ?
+		SD_RES_SUCCESS : SD_RES_RESV_CONFLICT;
+}
+
+static int resv_acquire(struct vdi_resv_state *rs, int i,
+			const struct sd_req *req)
+{
+	uint8_t rtype = req->resv.rtype;
+
+	switch (req->resv.action) {
+	case NVME_PR_ACQUIRE_ACT_ACQUIRE:
+		if (rs->rtype) {
+			if (!resv_is_holder(rs, i) || rs->rtype != rtype)
+				return SD_RES_RESV_CONFLICT;
+			return SD_RES_SUCCESS;
+		}
+		resv_set_holder(rs, i, rtype);
+		return SD_RES_SUCCESS;
+	case NVME_PR_ACQUIRE_ACT_PREEMPT:
+	case NVME_PR_ACQUIRE_ACT_PREEMPT_AND_ABORT:
+		/*
+		 * The commands of the preempted hosts aren't aborted, but
+		 * the target waits for them to complete, see the top of the
+		 * file.
+		 */
+		return resv_preempt(rs, i, rtype, req->resv.nkey);
+	default:
+		return SD_RES_INVALID_PARMS;
+	}
+}
+
+static int resv_release(struct vdi_resv_state *rs, int i,
+			const struct sd_req *req)
+{
+	switch (req->resv.action) {
+	case NVME_PR_RELEASE_ACT_RELEASE:
+		if (!resv_is_holder(rs, i))
+			return SD_RES_SUCCESS;
+		if (rs->rtype != req->resv.rtype)
+			return SD_RES_RESV_CONFLICT;
+		rs->rtype = 0;
+		rs->holder = 0;
+		return SD_RES_SUCCESS;
+	case NVME_PR_RELEASE_ACT_CLEAR:
+		memset(rs->reg, 0, sizeof(rs->reg));
+		rs->nr_regs = 0;
+		rs->rtype = 0;
+		rs->holder = 0;
+		return SD_RES_SUCCESS;
+	default:
+		return SD_RES_INVALID_PARMS;
+	}
+}
+
+/*
+ * Apply the reservation command 'req' of the host 'hostid' to 'rs'.  Runs on
+ * every node in the same order, see the top of the file.  Returns
+ * SD_RES_SUCCESS, SD_RES_RESV_CONFLICT, SD_RES_INVALID_PARMS for an invalid
+ * field, or SD_RES_RESV_FULL.
+ */
+int resv_apply(struct vdi_resv_state *rs, const uint8_t *hostid,
+	       const struct sd_req *req)
+{
+	struct vdi_resv_state old = *rs;
+	bool gen = false;
+	int i, ret;
+
+	switch (req->resv.op) {
+	case SD_RESV_REGISTER:
+		ret = resv_register(rs, hostid, req);
+		gen = true;
+		break;
+	case SD_RESV_ACQUIRE:
+	case SD_RESV_RELEASE:
+		if (req->resv.iekey)
+			return SD_RES_INVALID_PARMS;
+		if (req->resv.op == SD_RESV_ACQUIRE &&
+		    (req->resv.rtype < NVME_PR_WRITE_EXCLUSIVE ||
+		     req->resv.rtype > NVME_PR_EXCLUSIVE_ACCESS_ALL_REGS))
+			return SD_RES_INVALID_PARMS;
+		i = resv_find(rs, hostid);
+		if (i < 0 || rs->reg[i].rkey != req->resv.crkey)
+			return SD_RES_RESV_CONFLICT;
+		if (req->resv.op == SD_RESV_ACQUIRE) {
+			ret = resv_acquire(rs, i, req);
+			gen = req->resv.action != NVME_PR_ACQUIRE_ACT_ACQUIRE;
+		} else {
+			ret = resv_release(rs, i, req);
+			gen = req->resv.action == NVME_PR_RELEASE_ACT_CLEAR;
+		}
+		break;
+	default:
+		return SD_RES_INVALID_PARMS;
+	}
+
+	if (ret != SD_RES_SUCCESS) {
+		/* a failed command changes nothing */
+		*rs = old;
+		return ret;
+	}
+	if (gen)
+		rs->gen++;
+	if (memcmp(&old, rs, sizeof(old)))
+		rs->seq++;
+	return SD_RES_SUCCESS;
+}
+
+/*
+ * Whether the host 'hostid' may read resp. write the namespace (NVMe Base
+ * Specification 2.1, 8.1.22.4)
+ */
+int resv_check(const struct vdi_resv_state *rs, const uint8_t *hostid,
+	       bool write)
+{
+	int i;
+
+	if (!rs->rtype)
+		return SD_RES_SUCCESS;
+	i = resv_find(rs, hostid);
+	if (resv_is_holder(rs, i))
+		return SD_RES_SUCCESS;
+
+	switch (rs->rtype) {
+	case NVME_PR_WRITE_EXCLUSIVE:
+		return write ? SD_RES_RESV_CONFLICT : SD_RES_SUCCESS;
+	case NVME_PR_EXCLUSIVE_ACCESS:
+		return SD_RES_RESV_CONFLICT;
+	case NVME_PR_WRITE_EXCLUSIVE_REG_ONLY:
+	case NVME_PR_WRITE_EXCLUSIVE_ALL_REGS:
+		return write && i < 0 ? SD_RES_RESV_CONFLICT : SD_RES_SUCCESS;
+	case NVME_PR_EXCLUSIVE_ACCESS_REG_ONLY:
+	case NVME_PR_EXCLUSIVE_ACCESS_ALL_REGS:
+		return i < 0 ? SD_RES_RESV_CONFLICT : SD_RES_SUCCESS;
+	default:
+		return SD_RES_SUCCESS;
+	}
+}
+
+/* Whether the change 'req' has to wait for the nodes, see the top */
+bool resv_needs_drain(const struct sd_req *req)
+{
+	switch (req->resv.op) {
+	case SD_RESV_ACQUIRE:
+		return req->resv.action == NVME_PR_ACQUIRE_ACT_PREEMPT ||
+			req->resv.action ==
+			NVME_PR_ACQUIRE_ACT_PREEMPT_AND_ABORT;
+	case SD_RESV_RELEASE:
+		return req->resv.action == NVME_PR_RELEASE_ACT_CLEAR;
+	case SD_RESV_REGISTER:
+		/* unregistering lifts the access of a registrant */
+		return req->resv.action != NVME_PR_REGISTER_ACT_REG;
+	default:
+		return false;
+	}
+}
+
+/* Drop the reservation and all registrants, eg of a namespace removed */
+void resv_reset(struct vdi_resv_state *rs)
+{
+	uint32_t seq = rs->seq;
+
+	if (!rs->nr_regs && !rs->rtype)
+		return;
+	memset(rs, 0, sizeof(*rs));
+	rs->seq = seq + 1;
+}
+
+/* Whether reservation change 'a' is at or after 'b' */
+static bool resv_seq_after_eq(uint32_t a, uint32_t b)
+{
+	return (int32_t)(a - b) >= 0;
+}
+
+#define RESV_DRAIN_TIMEOUT 30 /* seconds */
+
+/*
+ * Make the reservation change 'req' of the host 'hostid' on all nodes, and
+ * for a change which takes access away from a host, wait for the nodes to
+ * stop its commands, see the top of the file.  Called by the NVMe target
+ * from a worker.  Returns the outcome of the command.
+ */
+worker_fn int vdi_resv_change(const struct sd_req *req, const uint8_t *hostid)
+{
+	struct vdi_resv_state rs;
+	struct vnode_info *vinfo;
+	struct sd_req hdr = *req;
+	struct sd_node *n;
+	int ret;
+
+	hdr.opcode = SD_OP_VDI_RESV;
+	hdr.proto_ver = SD_SHEEP_PROTO_VER;
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = 16;
+	ret = exec_local_req(&hdr, (void *)hostid);
+	if (ret != SD_RES_SUCCESS || !resv_needs_drain(req))
+		return ret;
+
+	/* the change is applied on this node, so this is it or a later one */
+	if (vdi_resv_get(req->resv.vid, &rs) != SD_RES_SUCCESS)
+		return SD_RES_SUCCESS;
+
+	vinfo = get_vnode_info();
+	if (!vinfo)
+		return SD_RES_SUCCESS;
+	rb_for_each_entry(n, &vinfo->nroot, rb) {
+		int err;
+
+		sd_init_req(&hdr, SD_OP_VDI_RESV_DRAIN);
+		hdr.resv_drain.vid = req->resv.vid;
+		hdr.resv_drain.seq = rs.seq;
+		err = sheep_exec_req(&n->nid, &hdr, NULL);
+		/*
+		 * A node we can't reach is about to be left out of the
+		 * cluster, and its targets with it.
+		 */
+		if (err < 0)
+			sd_warn("can't drain the commands of VDI %"PRIx32
+				" on %s: %s", req->resv.vid, node_to_str(n),
+				strerror(-err));
+		else if (err != SD_RES_SUCCESS) {
+			sd_err("failed to drain the commands of VDI %"PRIx32
+			       " on %s: %s", req->resv.vid, node_to_str(n),
+			       sd_strerror(err));
+			ret = err;
+		}
+	}
+	put_vnode_info(vinfo);
+	return ret;
+}
+
+/*
+ * SD_OP_VDI_RESV_DRAIN: wait for this node to have applied the change 'seq'
+ * of the reservation of VDI 'vid', and for its NVMe target to complete the
+ * commands it checked against the reservation before.
+ */
+worker_fn int vdi_resv_drain(uint32_t vid, uint32_t seq)
+{
+	struct vdi_resv_state rs;
+	int ret, ms;
+
+	for (ms = 0; ms < RESV_DRAIN_TIMEOUT * 1000; ms += 10) {
+		ret = vdi_resv_get(vid, &rs);
+		if (ret != SD_RES_SUCCESS)
+			return ret;
+		if (resv_seq_after_eq(rs.seq, seq))
+			break;
+		usleep(10000);
+	}
+	if (!resv_seq_after_eq(rs.seq, seq)) {
+		sd_err("reservation change %"PRIu32" of VDI %"PRIx32
+		       " didn't arrive, at %"PRIu32, seq, vid, rs.seq);
+		return SD_RES_AGAIN;
+	}
+#ifdef HAVE_NVMET
+	return nvmet_resv_drain(vid, seq, RESV_DRAIN_TIMEOUT * 1000 - ms);
+#else
+	return SD_RES_SUCCESS;
+#endif
+}

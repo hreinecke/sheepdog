@@ -122,6 +122,8 @@
 #define SD_OP_VDI_ACL_BUSY 0xD2
 #define SD_OP_ACL_ADD_VDI 0xD3
 #define SD_OP_ACL_DEL_VDI 0xD4
+#define SD_OP_VDI_RESV 0xD5
+#define SD_OP_VDI_RESV_DRAIN 0xD6
 
 /* flags of SD_OP_ACL_DEL_VDI */
 #define SD_ACL_VDI_FORCE 0x01 /* don't wait for the targets to let it go */
@@ -175,6 +177,8 @@
 #define SD_RES_VDI_NOT_IN_ACL    0x9C /* VDI is not in the ACL */
 #define SD_RES_NSID_IN_USE       0x9D /* NSID of the ACL is in use */
 #define SD_RES_ACL_FULL          0x9E /* all NSIDs of the ACL are in use */
+#define SD_RES_RESV_CONFLICT     0x9F /* NVMe reservation conflict */
+#define SD_RES_RESV_FULL         0xA0 /* too many reservation registrants */
 
 #define SD_CLUSTER_FLAG_STRICT		0x0001 /* Strict mode for write */
 #define SD_CLUSTER_FLAG_DISKMODE	0x0002 /* Disk mode for cluster */
@@ -450,6 +454,33 @@ enum shared_lock_state {
 	SHARED_LOCK_STATE_INVALIDATED,
 };
 
+/*
+ * NVMe persistent reservations of a namespace, ie of the VDI behind it,
+ * see sheep/resv.c.  Registrants are keyed by the 128 bit Host Identifier,
+ * in the order they registered.
+ */
+#define SD_MAX_RESV_REGISTRANTS 16
+
+/* actions of SD_OP_VDI_RESV, see req->resv.op */
+#define SD_RESV_REGISTER	0
+#define SD_RESV_ACQUIRE		1
+#define SD_RESV_RELEASE		2
+
+struct vdi_resv_registrant {
+	uint8_t hostid[16];
+	uint64_t rkey;
+};
+
+struct vdi_resv_state {
+	uint32_t gen;		/* the Reservation Generation */
+	uint32_t seq;		/* bumped on every change, see resv.c */
+	uint8_t rtype;		/* 0: not reserved */
+	uint8_t holder;		/* index of the holder in reg[] */
+	uint8_t nr_regs;
+	uint8_t __pad[5];
+	struct vdi_resv_registrant reg[SD_MAX_RESV_REGISTRANTS];
+};
+
 struct vdi_state {
 	uint32_t vid;
 	uint8_t nr_copies;
@@ -482,6 +513,9 @@ struct vdi_state {
 	uint32_t __pad2;
 	uint64_t acl_busy_cookie;
 	struct node_id acl_busy_owner;
+
+	/* the NVMe reservation of the namespace (SD_OP_VDI_RESV) */
+	struct vdi_resv_state resv;
 };
 
 struct vdi_lock_state {

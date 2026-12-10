@@ -47,6 +47,9 @@ struct vdi_state_entry {
 	uint64_t acl_busy_cookie;
 	struct node_id acl_busy_owner;
 
+	/* the NVMe reservation of the namespace, see sheep/resv.c */
+	struct vdi_resv_state resv;
+
 	struct vdi_family_member *family_member;
 };
 
@@ -559,6 +562,7 @@ int fill_vdi_state_list(const struct sd_req *hdr,
 		vs[last].acl_busy = entry->acl_busy;
 		vs[last].acl_busy_cookie = entry->acl_busy_cookie;
 		vs[last].acl_busy_owner = entry->acl_busy_owner;
+		vs[last].resv = entry->resv;
 
 		last++;
 	}
@@ -609,6 +613,7 @@ static struct vdi_state *fill_vdi_state_list_with_alloc(int *result_nr)
 		vs[i].acl_busy = entry->acl_busy;
 		vs[i].acl_busy_cookie = entry->acl_busy_cookie;
 		vs[i].acl_busy_owner = entry->acl_busy_owner;
+		vs[i].resv = entry->resv;
 
 		sd_assert(i < nr);
 		i++;
@@ -1146,6 +1151,11 @@ int vdi_alter_acl(uint32_t vid, uint32_t old_acl, uint32_t new_acl)
 	sd_info("ACL of VDI %"PRIx32" is set to %"PRIx32", the old one was %"
 		PRIx32, vid, new_acl, entry->acl);
 	entry->acl = new_acl;
+	/*
+	 * The namespace is gone from the old subsystem, and with it its
+	 * reservation, like when a kernel target disables a namespace.
+	 */
+	resv_reset(&entry->resv);
 	ret = SD_RES_SUCCESS;
 out:
 	sd_rw_unlock(&vdi_state_lock);
@@ -1254,6 +1264,99 @@ main_fn void vdi_release_acl_busy(const struct node_id *left)
 }
 
 /*
+ * Apply the NVMe reservation command 'req' of the host 'hostid', see
+ * resv_apply().  Runs on every node in the same order (SD_OP_VDI_RESV).
+ */
+main_fn int vdi_resv_apply(const struct sd_req *req, const uint8_t *hostid)
+{
+	struct vdi_state_entry *entry;
+	int ret = SD_RES_NO_VDI;
+
+	sd_write_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, req->resv.vid);
+	if (entry)
+		ret = resv_apply(&entry->resv, hostid, req);
+	else
+		sd_err("no vdi state entry of %"PRIx32" found",
+		       req->resv.vid);
+	sd_rw_unlock(&vdi_state_lock);
+	return ret;
+}
+
+/*
+ * Whether the host 'hostid' may read resp. write VDI 'vid', see resv_check().
+ * '*seq' is set to the number of changes of the reservation this is checked
+ * against, see vdi_resv_drain().
+ */
+int vdi_resv_check(uint32_t vid, const uint8_t *hostid, bool write,
+		   uint32_t *seq)
+{
+	struct vdi_state_entry *entry;
+	int ret = SD_RES_SUCCESS;
+
+	sd_read_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, vid);
+	if (entry) {
+		ret = resv_check(&entry->resv, hostid, write);
+		*seq = entry->resv.seq;
+	} else
+		*seq = 0;
+	sd_rw_unlock(&vdi_state_lock);
+	return ret;
+}
+
+/* A copy of the reservation of VDI 'vid' */
+int vdi_resv_get(uint32_t vid, struct vdi_resv_state *rs)
+{
+	struct vdi_state_entry *entry;
+	int ret = SD_RES_NO_VDI;
+
+	sd_read_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, vid);
+	if (entry) {
+		*rs = entry->resv;
+		ret = SD_RES_SUCCESS;
+	}
+	sd_rw_unlock(&vdi_state_lock);
+	return ret;
+}
+
+/*
+ * VDI 'new_vid' replaces the working VDI 'old_vid' of a namespace, made a
+ * snapshot or rolled back: the namespace keeps its reservation.  Runs on
+ * every node in the same order (SD_OP_NOTIFY_VDI_ADD).  The snapshot keeps
+ * its copy, for a target which still serves it until it switches.
+ */
+main_fn void vdi_resv_inherit(uint32_t old_vid, uint32_t new_vid)
+{
+	struct vdi_state_entry *old, *new;
+
+	sd_write_lock(&vdi_state_lock);
+	old = vdi_state_search(&vdi_state_root, old_vid);
+	new = vdi_state_search(&vdi_state_root, new_vid);
+	if (old && new && old->resv.nr_regs) {
+		sd_info("VDI %"PRIx32" takes over the reservation of VDI %"
+			PRIx32, new_vid, old_vid);
+		new->resv = old->resv;
+	}
+	sd_rw_unlock(&vdi_state_lock);
+}
+
+/* Whether VDI 'vid' is a working VDI, not a snapshot */
+bool vdi_is_working(uint32_t vid)
+{
+	struct vdi_state_entry *entry;
+	bool working = false;
+
+	sd_read_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, vid);
+	if (entry)
+		working = !entry->snapshot && !entry->deleted;
+	sd_rw_unlock(&vdi_state_lock);
+	return working;
+}
+
+/*
  * Apply the lock state of a VDI from a checkpoint (see
  * create_vdi_state_checkpoint()) while joining the cluster: that is the
  * lock state every other node has, so take it over as is, whatever kind
@@ -1292,6 +1395,7 @@ void apply_vdi_lock_state(struct vdi_state *vs)
 	entry->acl_busy = !!vs->acl_busy;
 	entry->acl_busy_cookie = vs->acl_busy_cookie;
 	entry->acl_busy_owner = vs->acl_busy_owner;
+	entry->resv = vs->resv;
 out:
 	sd_rw_unlock(&vdi_state_lock);
 }
@@ -1307,6 +1411,7 @@ enum vdi_op_type {
 	VDI_OP_UNLOCK,
 	VDI_OP_COHERENCE,
 	VDI_OP_ACL_BUSY,
+	VDI_OP_RESV,
 };
 
 static LIST_HEAD(logged_vdi_ops);
@@ -1317,6 +1422,8 @@ struct vdi_op_log {
 	bool validate;			/* VDI_OP_COHERENCE */
 	bool set;			/* VDI_OP_ACL_BUSY */
 	uint64_t cookie;		/* VDI_OP_ACL_BUSY */
+	struct sd_req req;		/* VDI_OP_RESV */
+	uint8_t hostid[16];		/* VDI_OP_RESV */
 
 	struct list_node list;
 };
@@ -1375,6 +1482,16 @@ void log_vdi_op_acl_busy(uint32_t vid, bool set, uint64_t cookie,
 	op->cookie = cookie;
 }
 
+void log_vdi_op_resv(const struct sd_req *req, const uint8_t *hostid,
+		     const struct node_id *sender)
+{
+	struct vdi_op_log *op;
+
+	op = log_vdi_op(VDI_OP_RESV, req->resv.vid, sender, NULL, 0, false);
+	op->req = *req;
+	memcpy(op->hostid, hostid, sizeof(op->hostid));
+}
+
 void play_logged_vdi_ops(void)
 {
 	struct vdi_op_log *op, *tmp;
@@ -1402,12 +1519,21 @@ void play_logged_vdi_ops(void)
 				ret = vdi_clear_acl_busy(op->state.vid,
 							 op->cookie);
 			break;
+		case VDI_OP_RESV:
+			ret = vdi_resv_apply(&op->req, op->hostid);
+			/* the outcome is up to the reservation commands */
+			if (ret == SD_RES_RESV_CONFLICT ||
+			    ret == SD_RES_INVALID_PARMS ||
+			    ret == SD_RES_RESV_FULL)
+				ret = SD_RES_SUCCESS;
+			break;
 		}
 		if (ret != SD_RES_SUCCESS)
 			sd_err("replaying %s of VDI %"PRIx32" from %s failed: %s",
 			       op->type == VDI_OP_LOCK ? "lock" :
 			       op->type == VDI_OP_UNLOCK ? "unlock" :
 			       op->type == VDI_OP_ACL_BUSY ? "ACL busy marker" :
+			       op->type == VDI_OP_RESV ? "reservation" :
 			       "inode coherence update", op->state.vid,
 			       node_id_to_str(&op->state.sender, false),
 			       sd_strerror(ret));

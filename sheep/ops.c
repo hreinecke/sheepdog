@@ -788,6 +788,13 @@ static int cluster_cleanup(const struct sd_req *req, struct sd_rsp *rsp,
 static int cluster_notify_vdi_add(const struct sd_req *req, struct sd_rsp *rsp,
 				  void *data, const struct sd_node *sender)
 {
+	/*
+	 * A snapshot or a rollback replaces the working VDI, whereas a clone
+	 * is based on a snapshot already
+	 */
+	bool replace = req->vdi_state.old_vid &&
+		vdi_is_working(req->vdi_state.old_vid);
+
 	if (req->vdi_state.old_vid)
 		/*
 		 * Make the previous working vdi a snapshot.  It keeps the ACL
@@ -810,6 +817,9 @@ static int cluster_notify_vdi_add(const struct sd_req *req, struct sd_rsp *rsp,
 		      req->vdi_state.copies, false,
 		      req->vdi_state.copy_policy,
 		      req->vdi_state.block_size_shift, req->vdi_state.old_vid);
+	if (replace)
+		vdi_resv_inherit(req->vdi_state.old_vid,
+				 req->vdi_state.new_vid);
 
 	/*
 	 * The vid is only referenced by objects of its descendants, its own
@@ -1909,6 +1919,32 @@ static int cluster_vdi_acl_busy(const struct sd_req *req, struct sd_rsp *rsp,
 	return vdi_clear_acl_busy(vid, cookie);
 }
 
+/* see resv_apply() */
+static int cluster_vdi_resv(const struct sd_req *req, struct sd_rsp *rsp,
+			    void *data, const struct sd_node *sender)
+{
+	if (req->data_length != 16)
+		return SD_RES_INVALID_PARMS;
+
+	sd_debug("reservation %u/%u of VDI %"PRIx32" from %s", req->resv.op,
+		 req->resv.action, req->resv.vid, node_to_str(sender));
+
+	if (sys->node_status == SD_NODE_STATUS_COLLECTING_CINFO) {
+		/* see play_logged_vdi_ops() */
+		log_vdi_op_resv(req, data, &sender->nid);
+		/* the NVMe target of a joining node doesn't serve yet */
+		return SD_RES_AGAIN;
+	}
+
+	return vdi_resv_apply(req, data);
+}
+
+static int local_vdi_resv_drain(struct request *req)
+{
+	return vdi_resv_drain(req->rq.resv_drain.vid,
+			      req->rq.resv_drain.seq);
+}
+
 static int local_acl_change_vdi(struct request *req)
 {
 	return acl_change_vdi(&req->rq);
@@ -2142,6 +2178,18 @@ static struct sd_op_template sd_ops[] = {
 		.type = SD_OP_TYPE_CLUSTER,
 		.is_admin_op = true,
 		.process_main = cluster_vdi_acl_busy,
+	},
+
+	[SD_OP_VDI_RESV] = {
+		.name = "VDI_RESV",
+		.type = SD_OP_TYPE_CLUSTER,
+		.process_main = cluster_vdi_resv,
+	},
+
+	[SD_OP_VDI_RESV_DRAIN] = {
+		.name = "VDI_RESV_DRAIN",
+		.type = SD_OP_TYPE_LOCAL,
+		.process_work = local_vdi_resv_drain,
 	},
 
 	/* gateway operations, see sheep/acl.c */

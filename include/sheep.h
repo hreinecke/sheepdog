@@ -190,6 +190,8 @@ static inline const char *sd_strerror(int err)
 		[SD_RES_VDI_NOT_IN_ACL] = "VDI is not in the ACL",
 		[SD_RES_NSID_IN_USE] = "NSID is in use",
 		[SD_RES_ACL_FULL] = "All NSIDs of the ACL are in use",
+		[SD_RES_RESV_CONFLICT] = "Reservation conflict",
+		[SD_RES_RESV_FULL] = "Too many reservation registrants",
 	};
 
 	if (!(0 <= err && err < ARRAY_SIZE(descs)) || descs[err] == NULL) {

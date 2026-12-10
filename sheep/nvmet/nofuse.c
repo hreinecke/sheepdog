@@ -539,6 +539,90 @@ static int read_ns_inode(uint32_t vid, struct sd_inode *inode)
 	return sd_read_object(oid, (char *)inode + hlen, len - hlen, hlen);
 }
 
+/*
+ * All namespaces, including the ones unregistered already but with commands
+ * in flight still, see nvmet_resv_drain()
+ */
+static LIST_HEAD(resv_ns_list);
+static struct sd_mutex resv_ns_lock = SD_MUTEX_INITIALIZER;
+
+/*
+ * Check the I/O command 'qe' of namespace qe->ns against the reservation
+ * (see sheep/resv.c), and keep track of it until it completes, for
+ * nvmet_resv_drain().  The check and the tracking have to be done under
+ * resv_lock together: once nvmet_resv_drain() sees a change applied, a
+ * command checked before it is on the list.  Returns an NVMe status.
+ */
+int ns_resv_admit(struct nofuse_queue *ep, struct ep_qe *qe, bool write)
+{
+	struct nofuse_namespace *ns = qe->ns;
+	uint32_t seq;
+	int ret;
+
+	sd_mutex_lock(&ns->resv_lock);
+	ret = vdi_resv_check(ns->vid, ep->ctrl->hostid, write, &seq);
+	if (ret == SD_RES_SUCCESS) {
+		qe->resv_vid = ns->vid;
+		qe->resv_seq = seq;
+		qe->resv_tracked = true;
+		INIT_LIST_NODE(&qe->resv_node);
+		list_add_tail(&qe->resv_node, &ns->resv_inflight);
+	}
+	sd_mutex_unlock(&ns->resv_lock);
+
+	if (ret != SD_RES_SUCCESS) {
+		ctrl_info(ep, "nsid %u tag %#x reservation conflict",
+			  ns->nsid, qe->tag);
+		return NVME_SC_RESERVATION_CONFLICT | NVME_SC_DNR;
+	}
+	return NVME_SC_SUCCESS;
+}
+
+/* Whether commands checked against the change 'seq' or a later one remain */
+static bool resv_inflight_before(uint32_t vid, uint32_t seq)
+{
+	struct nofuse_namespace *ns;
+	struct ep_qe *qe;
+	bool found = false;
+
+	sd_mutex_lock(&resv_ns_lock);
+	list_for_each_entry(ns, &resv_ns_list, resv_ns_node) {
+		sd_mutex_lock(&ns->resv_lock);
+		list_for_each_entry(qe, &ns->resv_inflight, resv_node) {
+			if (qe->resv_vid == vid &&
+			    (int32_t)(qe->resv_seq - seq) < 0) {
+				found = true;
+				break;
+			}
+		}
+		sd_mutex_unlock(&ns->resv_lock);
+		if (found)
+			break;
+	}
+	sd_mutex_unlock(&resv_ns_lock);
+	return found;
+}
+
+/*
+ * Wait for the I/O commands to VDI 'vid' which were checked against the
+ * reservation before its change 'seq' to complete, see vdi_resv_drain()
+ */
+int nvmet_resv_drain(uint32_t vid, uint32_t seq, int timeout_ms)
+{
+	int ms;
+
+	for (ms = 0; resv_inflight_before(vid, seq); ms += 10) {
+		if (ms >= timeout_ms) {
+			sd_err("commands to VDI %"PRIx32" before reservation "
+			       "change %"PRIu32" are still in flight", vid,
+			       seq);
+			return SD_RES_AGAIN;
+		}
+		usleep(10000);
+	}
+	return SD_RES_SUCCESS;
+}
+
 static void free_namespace(struct nofuse_namespace *ns)
 {
 	/*
@@ -547,6 +631,12 @@ static void free_namespace(struct nofuse_namespace *ns)
 	 */
 	sd_assert(list_empty(&ns->refresh_waiters));
 	sd_assert(list_empty(&ns->refresh_next_waiters));
+	/* each command in flight holds a reference */
+	sd_assert(list_empty(&ns->resv_inflight));
+	sd_mutex_lock(&resv_ns_lock);
+	list_del(&ns->resv_ns_node);
+	sd_mutex_unlock(&resv_ns_lock);
+	sd_destroy_mutex(&ns->resv_lock);
 	put_subsystem(ns->subsys);
 	free_ns_inode(ns->inode);
 	sd_destroy_mutex(&ns->inode_lock);
@@ -566,6 +656,12 @@ void qe_put_ns(struct ep_qe *qe)
 {
 	if (!qe->ns)
 		return;
+	if (qe->resv_tracked) {
+		sd_mutex_lock(&qe->ns->resv_lock);
+		list_del(&qe->resv_node);
+		sd_mutex_unlock(&qe->ns->resv_lock);
+		qe->resv_tracked = false;
+	}
 	put_namespace(qe->ns);
 	qe->ns = NULL;
 }
@@ -694,6 +790,11 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 	sd_init_mutex(&ns->inode_lock);
 	INIT_LIST_HEAD(&ns->refresh_waiters);
 	INIT_LIST_HEAD(&ns->refresh_next_waiters);
+	sd_init_mutex(&ns->resv_lock);
+	INIT_LIST_HEAD(&ns->resv_inflight);
+	sd_mutex_lock(&resv_ns_lock);
+	list_add_tail(&ns->resv_ns_node, &resv_ns_list);
+	sd_mutex_unlock(&resv_ns_lock);
 #ifdef HAVE_IO_URING
 	ns->ops = uring_register_ops();
 #else

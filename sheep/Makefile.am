@@ -24,7 +24,7 @@ AM_CPPFLAGS		= -I$(top_builddir)/include -I$(top_srcdir)/include \
 
 sbin_PROGRAMS		= sheep
 
-sheep_SOURCES		= sheep.c group.c request.c gateway.c vdi.c acl.c \
+sheep_SOURCES		= sheep.c group.c request.c gateway.c vdi.c acl.c resv.c \
 			  journal.c ops.c recovery.c cluster/local.c \
 			  object_list_cache.c \
 			  store/common.c store/md.c \

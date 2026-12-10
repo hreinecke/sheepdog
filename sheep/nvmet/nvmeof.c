@@ -267,6 +267,8 @@ static int handle_connect(struct nofuse_queue *ep, struct ep_qe *qe,
 
 		ctrl_info(ep, "connected");
 		if (qid == 0) {
+			memcpy(ep->ctrl->hostid, connect->hostid,
+			       sizeof(ep->ctrl->hostid));
 			ep->ctrl->kato = kato / ep->kato_interval;
 			/*
 			 * Like a kernel target, don't ask for authentication
@@ -342,7 +344,7 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 			id.vwc = NVME_CTRL_VWC_PRESENT;
 	} else
 		id.oaes = htole32(NVME_AEN_CFG_DISC_CHANGE);
-	id.oncs = htole16(NVME_CTRL_ONCS_DSM);
+	id.oncs = htole16(NVME_CTRL_ONCS_DSM | NVME_CTRL_ONCS_RESERVATIONS);
 	id.acl = 3;
 	id.aerl = NVME_NR_AEN_COMMANDS - 1;
 	/*
@@ -495,6 +497,14 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 	id.lbaf[0].ds = __builtin_ctz(ns->blksize);
 	if (ns->readonly)
 		id.nsattr = 1;
+	/* see sheep/resv.c, which doesn't persist through power loss */
+	id.rescap = NVME_PR_SUPPORT_WRITE_EXCLUSIVE |
+		NVME_PR_SUPPORT_EXCLUSIVE_ACCESS |
+		NVME_PR_SUPPORT_WRITE_EXCLUSIVE_REG_ONLY |
+		NVME_PR_SUPPORT_EXCLUSIVE_ACCESS_REG_ONLY |
+		NVME_PR_SUPPORT_WRITE_EXCLUSIVE_ALL_REGS |
+		NVME_PR_SUPPORT_EXCLUSIVE_ACCESS_ALL_REGS |
+		NVME_PR_SUPPORT_IEKEY_VER_1_3_DEF;
 
 	/*
 	 * The namespace is backed by sheepdog data objects, which only get
@@ -926,6 +936,10 @@ static int format_effects_log(uint8_t *data, uint64_t offset, int len)
 	log.iocs[nvme_cmd_read] =
 	log.iocs[nvme_cmd_flush] =
 	log.iocs[nvme_cmd_dsm] =
+	log.iocs[nvme_cmd_resv_register] =
+	log.iocs[nvme_cmd_resv_report] =
+	log.iocs[nvme_cmd_resv_acquire] =
+	log.iocs[nvme_cmd_resv_release] =
 		htole32(NVME_CMD_EFFECTS_CSUPP);
 	log.iocs[nvme_cmd_write] =
 		htole32(NVME_CMD_EFFECTS_CSUPP | NVME_CMD_EFFECTS_LBCC);
@@ -1050,6 +1064,7 @@ static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 		       struct nvme_command *cmd)
 {
 	uint32_t nsid = le32toh(cmd->rw.nsid);
+	int status;
 
 	qe->ns = lookup_namespace(ep->ctrl, nsid);
 	if (!qe->ns) {
@@ -1064,6 +1079,12 @@ static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 	if (nofuse_node_in_recovery()) {
 		qe_put_ns(qe);
 		return NVME_SC_ANA_TRANSITION;
+	}
+
+	status = ns_resv_admit(ep, qe, false);
+	if (status) {
+		qe_put_ns(qe);
+		return status;
 	}
 
 	if (!lba_range_valid(qe->ns, le64toh(cmd->rw.slba),
@@ -1133,6 +1154,10 @@ static int handle_write(struct nofuse_queue *ep, struct ep_qe *qe,
 		status = NVME_SC_ANA_TRANSITION;
 		goto out_fail;
 	}
+
+	status = ns_resv_admit(ep, qe, true);
+	if (status)
+		goto out_fail;
 
 	if (!lba_range_valid(qe->ns, le64toh(cmd->rw.slba),
 			     le16toh(cmd->rw.length))) {
@@ -1212,6 +1237,10 @@ static int handle_dsm(struct nofuse_queue *ep, struct ep_qe *qe,
 		status = NVME_SC_ANA_TRANSITION;
 		goto out_fail;
 	}
+
+	status = ns_resv_admit(ep, qe, true);
+	if (status)
+		goto out_fail;
 
 	qe->opcode = nvme_cmd_dsm;
 	qe->data_remaining = qe->data_len;
@@ -1323,6 +1352,7 @@ static int handle_flush(struct nofuse_queue *ep, struct ep_qe *qe,
 			struct nvme_command *cmd)
 {
 	uint32_t nsid = le32toh(cmd->common.nsid);
+	int status;
 
 	qe->ns = lookup_namespace(ep->ctrl, nsid);
 	if (!qe->ns) {
@@ -1334,6 +1364,13 @@ static int handle_flush(struct nofuse_queue *ep, struct ep_qe *qe,
 		return NVME_SC_NS_NOT_READY;
 	}
 
+	/* like on a kernel target, flush belongs to the write commands */
+	status = ns_resv_admit(ep, qe, true);
+	if (status) {
+		qe_put_ns(qe);
+		return status;
+	}
+
 	ctrl_info(ep, "nsid %u tag %#x ccid %#x flush",
 		  nsid, qe->tag, qe->ccid);
 
@@ -1343,6 +1380,220 @@ static int handle_flush(struct nofuse_queue *ep, struct ep_qe *qe,
 	flush_complete(qe);
 
 	return 0;
+}
+
+/*
+ * Reservations (see sheep/resv.c).  Register, Acquire and Release change the
+ * reservation on all nodes, which blocks on cluster requests, and for a
+ * preempt on the nodes completing the commands of the preempted hosts.  So
+ * once their data has arrived (handle_resv_data()) they run as the ->fn() of
+ * a work item on sys->nvmet_resv_wqueue, and ->done() hands the qe back to
+ * ep->pthread with queue_defer_qe() to send the response, like for flush.
+ */
+bool is_resv_cmd(int opcode)
+{
+	return opcode == nvme_cmd_resv_register ||
+		opcode == nvme_cmd_resv_acquire ||
+		opcode == nvme_cmd_resv_release;
+}
+
+struct resv_work {
+	struct work work;
+	struct ep_qe *qe;
+	struct sd_req req;
+	uint8_t hostid[16];
+};
+
+static void resv_work_fn(struct work *work)
+{
+	struct resv_work *rw = container_of(work, struct resv_work, work);
+	int ret;
+
+	ret = vdi_resv_change(&rw->req, rw->hostid);
+	if (ret != SD_RES_SUCCESS)
+		sd_debug("reservation %u/%u of VDI %"PRIx32": %s",
+			 rw->req.resv.op, rw->req.resv.action,
+			 rw->req.resv.vid, sd_strerror(ret));
+	rw->qe->async_status = sd_res_to_resv_status(ret);
+}
+
+static void resv_work_done(struct work *work)
+{
+	struct resv_work *rw = container_of(work, struct resv_work, work);
+
+	queue_defer_qe(rw->qe->ep, rw->qe);
+	free(rw);
+}
+
+static int handle_resv_data(struct nofuse_queue *ep, struct ep_qe *qe)
+{
+	struct resv_work *rw = xzalloc(sizeof(*rw));
+	uint32_t cdw10 = qe->resv_cdw10;
+	uint64_t key;
+
+	rw->qe = qe;
+	rw->req.resv.vid = qe->ns->vid;
+	rw->req.resv.action = cdw10 & 0x7;
+	rw->req.resv.iekey = !!(cdw10 & NVME_PR_IGNORE_KEY);
+	rw->req.resv.rtype = (cdw10 >> 8) & 0xff;
+	memcpy(&key, qe->data, sizeof(key));
+	rw->req.resv.crkey = le64toh(key);
+	switch (qe->opcode) {
+	case nvme_cmd_resv_register:
+		rw->req.resv.op = SD_RESV_REGISTER;
+		memcpy(&key, (uint8_t *)qe->data + 8, sizeof(key));
+		rw->req.resv.nkey = le64toh(key);
+		break;
+	case nvme_cmd_resv_acquire:
+		rw->req.resv.op = SD_RESV_ACQUIRE;
+		memcpy(&key, (uint8_t *)qe->data + 8, sizeof(key));
+		rw->req.resv.nkey = le64toh(key);
+		break;
+	default:
+		rw->req.resv.op = SD_RESV_RELEASE;
+		break;
+	}
+	memcpy(rw->hostid, ep->ctrl->hostid, sizeof(rw->hostid));
+
+	ctrl_info(ep, "nsid %u tag %#x ccid %#x reservation %u/%u rtype %u",
+		  qe->ns->nsid, qe->tag, qe->ccid, rw->req.resv.op,
+		  rw->req.resv.action, rw->req.resv.rtype);
+
+	rw->work.fn = resv_work_fn;
+	rw->work.done = resv_work_done;
+	queue_work(sys->nvmet_resv_wqueue, &rw->work);
+	return 0;
+}
+
+int handle_resv_complete(struct nofuse_queue *ep, struct ep_qe *qe)
+{
+	int ret;
+
+	set_response(&qe->resp, qe->ccid, qe->async_status);
+	ret = ep->ops->send_rsp(ep, qe, &qe->resp);
+	if (ret < 0)
+		ctrl_err(ep, "resv: tag %#x send_rsp failed with error %d",
+			 qe->tag, ret);
+	return ret;
+}
+
+/* Reservation Register, Acquire and Release */
+static int handle_resv(struct nofuse_queue *ep, struct ep_qe *qe,
+		       struct nvme_command *cmd)
+{
+	uint8_t sgl_type = cmd->common.dptr.sgl.type;
+	bool inline_data = (sgl_type & 0x0f) == NVME_SGL_FMT_OFFSET;
+	uint32_t nsid = le32toh(cmd->common.nsid);
+	/* CRKEY, and NRKEY resp. PRKEY */
+	size_t len = cmd->common.opcode == nvme_cmd_resv_release ? 8 : 16;
+	int ret, status;
+
+	qe->ns = lookup_namespace(ep->ctrl, nsid);
+	if (!qe->ns) {
+		ctrl_err(ep, "resv: invalid namespace %d", nsid);
+		status = NVME_SC_INVALID_NS | NVME_SC_DNR;
+		goto out_fail;
+	}
+	if (!qe->ns->registered) {
+		status = NVME_SC_NS_NOT_READY;
+		goto out_fail;
+	}
+	if (nofuse_node_in_recovery()) {
+		status = NVME_SC_ANA_TRANSITION;
+		goto out_fail;
+	}
+	if (qe->data_len < len) {
+		status = NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+		goto out_fail;
+	}
+
+	qe->opcode = cmd->common.opcode;
+	qe->resv_cdw10 = le32toh(cmd->common.cdw10);
+	qe->data_remaining = qe->data_len;
+	qe->iovec.iov_base = qe->data;
+	qe->iovec.iov_len = qe->data_len;
+
+	if (inline_data) {
+		ret = ep->ops->rma_read(ep, qe, qe->data, qe->data_addr,
+					qe->data_len, qe->data_key,
+					qe->data_mr);
+		if (ret < 0) {
+			ctrl_err(ep, "resv: tag %#x rma_read error %d",
+				 qe->tag, ret);
+			return ret;
+		}
+		return handle_data(ep, qe, -EINPROGRESS);
+	}
+
+	ret = qe->ns->ops->ns_prep_read(ep, qe);
+	if (ret)
+		ctrl_err(ep, "resv: prep_rma_read failed with error %d", ret);
+	return ret;
+
+out_fail:
+	qe_put_ns(qe);
+	return inline_data ? fail_inline_data(ep, qe, status) : status;
+}
+
+/* Reservation Report, from the reservation of the VDI on this node */
+static int handle_resv_report(struct nofuse_queue *ep, struct ep_qe *qe,
+			      struct nvme_command *cmd)
+{
+	uint32_t nsid = le32toh(cmd->common.nsid);
+	uint32_t cdw10 = le32toh(cmd->common.cdw10);
+	uint32_t cdw11 = le32toh(cmd->common.cdw11);
+	uint64_t len = 4 * ((uint64_t)cdw10 + 1);
+	struct nvme_reservation_status_ext *data = qe->data;
+	struct nvme_registered_ctrl_ext *eds = data->regctl_eds;
+	struct nofuse_namespace *ns;
+	struct vdi_resv_state rs;
+	int ret;
+
+	ns = lookup_namespace(ep->ctrl, nsid);
+	if (!ns)
+		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+	if (!ns->registered) {
+		put_namespace(ns);
+		return NVME_SC_NS_NOT_READY;
+	}
+	ret = vdi_resv_get(ns->vid, &rs);
+	put_namespace(ns);
+	if (ret != SD_RES_SUCCESS)
+		return sd_res_to_nvme_status(ret);
+
+	/* the Host Identifiers are 128 bit, see id.ctratt */
+	if (!(cdw11 & NVME_EXTENDED_DATA_STRUCT))
+		return NVME_SC_HOST_ID_INCONSIST | NVME_SC_DNR;
+	if (len > qe->data_len)
+		len = qe->data_len;
+	if (len < sizeof(*data))
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+
+	memset(data, 0, len);
+	data->gen = htole32(rs.gen);
+	data->rtype = rs.rtype;
+	data->regctl[0] = rs.nr_regs & 0xff;
+	data->regctl[1] = rs.nr_regs >> 8;
+	for (int i = 0; i < rs.nr_regs; i++, eds++) {
+		if ((uint8_t *)(eds + 1) > (uint8_t *)data + len)
+			break;
+		/* the registrants are hosts, not controllers */
+		eds->cntlid = htole16(NVME_CNTLID_DYNAMIC);
+		eds->rcsts = resv_is_holder(&rs, i) ? 1 : 0;
+		eds->rkey = htole64(rs.reg[i].rkey);
+		memcpy(eds->hostid, rs.reg[i].hostid, sizeof(eds->hostid));
+	}
+
+	ctrl_info(ep, "nsid %u tag %#x ccid %#x reservation report gen %u "
+		  "rtype %u regs %u", nsid, qe->tag, qe->ccid, rs.gen,
+		  rs.rtype, rs.nr_regs);
+
+	qe->data_pos = 0;
+	ret = ep->ops->rma_write(ep, qe, qe->data, qe->data_addr, len,
+				 qe->data_key, qe->data_mr);
+	if (ret)
+		ctrl_err(ep, "resv: rma_write failed with error %d", ret);
+	return ret;
 }
 
 int handle_request(struct nofuse_queue *ep, struct ep_qe *qe,
@@ -1429,6 +1680,14 @@ int handle_request(struct nofuse_queue *ep, struct ep_qe *qe,
 			ret = handle_flush(ep, qe, cmd);
 			if (!ret)
 				return 0;
+		} else if (is_resv_cmd(cmd->common.opcode)) {
+			ret = handle_resv(ep, qe, cmd);
+			if (!ret)
+				return 0;
+		} else if (cmd->common.opcode == nvme_cmd_resv_report) {
+			ret = handle_resv_report(ep, qe, cmd);
+			if (!ret)
+				return 0;
 		} else {
 			ctrl_err(ep, "unknown nvme I/O opcode %d",
 				  cmd->common.opcode);
@@ -1480,6 +1739,8 @@ int handle_request(struct nofuse_queue *ep, struct ep_qe *qe,
 
 int handle_data(struct nofuse_queue *ep, struct ep_qe *qe, int res)
 {
+	if (is_resv_cmd(qe->opcode))
+		return handle_resv_data(ep, qe);
 	return qe->ns->ops->ns_handle_qe(ep, qe, res);
 }
 

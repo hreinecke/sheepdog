@@ -1365,6 +1365,36 @@ static int etcd_msg_to_json(struct vdi_op_message *msg,
 			json_object_new_int64((int64_t)req->acl_busy.cookie));
 		json_object_object_add(req_obj, "acl_busy", vdi_obj);
 		break;
+	case SD_OP_VDI_RESV:
+		vdi_obj = json_object_new_object();
+		json_object_object_add(vdi_obj, "vid",
+			json_object_new_int(req->resv.vid));
+		json_object_object_add(vdi_obj, "op",
+			json_object_new_int(req->resv.op));
+		json_object_object_add(vdi_obj, "action",
+			json_object_new_int(req->resv.action));
+		json_object_object_add(vdi_obj, "rtype",
+			json_object_new_int(req->resv.rtype));
+		json_object_object_add(vdi_obj, "iekey",
+			json_object_new_boolean(!!req->resv.iekey));
+		/* the keys are opaque, so a negative int64 is fine */
+		json_object_object_add(vdi_obj, "crkey",
+			json_object_new_int64((int64_t)req->resv.crkey));
+		json_object_object_add(vdi_obj, "nkey",
+			json_object_new_int64((int64_t)req->resv.nkey));
+		json_object_object_add(req_obj, "resv", vdi_obj);
+		if (data_len == 16) {
+			char hostid[33];
+
+			for (int i = 0; i < 16; i++)
+				snprintf(hostid + i * 2, 3, "%02x",
+					 ((uint8_t *)data)[i]);
+			data_obj = json_object_new_object();
+			json_object_object_add(data_obj, "resv_hostid",
+					       json_object_new_string(hostid));
+			json_object_object_add(obj, "data", data_obj);
+		}
+		break;
 	case SD_OP_SHUTDOWN:
 		break;
 	case SD_OP_FORCE_RECOVER:
@@ -1675,6 +1705,32 @@ static void etcd_json_to_req(struct json_object *obj,
 			if (attr_obj)
 				req->acl_busy.cookie = (uint64_t)
 					json_object_get_int64(attr_obj);
+		} else if (!strcmp(key, "resv")) {
+			attr_obj = json_object_object_get(val_obj, "vid");
+			if (attr_obj)
+				req->resv.vid = json_object_get_int(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "op");
+			if (attr_obj)
+				req->resv.op = json_object_get_int(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "action");
+			if (attr_obj)
+				req->resv.action =
+					json_object_get_int(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "rtype");
+			if (attr_obj)
+				req->resv.rtype = json_object_get_int(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "iekey");
+			if (attr_obj)
+				req->resv.iekey =
+					json_object_get_boolean(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "crkey");
+			if (attr_obj)
+				req->resv.crkey = (uint64_t)
+					json_object_get_int64(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "nkey");
+			if (attr_obj)
+				req->resv.nkey = (uint64_t)
+					json_object_get_int64(attr_obj);
 		} else if (!strcmp(key, "proto_ver")) {
 			req->proto_ver = json_object_get_int(val_obj);
 		} else if (!strcmp(key, "opcode")) {
@@ -1877,6 +1933,16 @@ static void etcd_json_to_data(struct etcd_ctx *ctx, struct json_object *obj,
 				val = json_object_get_string(attr_obj);
 				strcpy(vdi_attr->key, val);
 			}
+		} else if (!strcmp(key, "resv_hostid")) {
+			const char *val = json_object_get_string(val_obj);
+			uint8_t *hostid = data;
+
+			if (data_length != 16 || strlen(val) != 32) {
+				sd_warn("invalid resv_hostid '%s'", val);
+				return;
+			}
+			for (int i = 0; i < 16; i++)
+				sscanf(val + i * 2, "%2hhx", &hostid[i]);
 		} else if (!strcmp(key, "vdi_id")) {
 			uint32_t *id = (uint32_t *)data;
 

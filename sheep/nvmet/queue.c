@@ -445,6 +445,8 @@ static int queue_drain_io_done(struct nofuse_queue *ep)
 		list_del(&qe->io_node);
 		if (qe->opcode == nvme_cmd_flush)
 			ret = handle_flush_complete(ep, qe);
+		else if (is_resv_cmd(qe->opcode))
+			ret = handle_resv_complete(ep, qe);
 		else
 			ret = handle_data(ep, qe, -EINPROGRESS);
 	}

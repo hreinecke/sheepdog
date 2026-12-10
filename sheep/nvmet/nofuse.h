@@ -145,6 +145,17 @@ struct ep_qe {
 	 */
 	bool async_started;
 	struct list_node io_node;
+	/*
+	 * The I/O command was checked against the reservation of VDI
+	 * resv_vid, after its change resv_seq, and is on the resv_inflight
+	 * list of its namespace until qe_put_ns(), see ns_resv_admit().
+	 */
+	struct list_node resv_node;
+	bool resv_tracked;
+	uint32_t resv_vid;
+	uint32_t resv_seq;
+	/* CDW10 of a reservation command */
+	uint32_t resv_cdw10;
 	int ccid;
 	int opcode;
 	int fctype;
@@ -342,6 +353,14 @@ struct nofuse_namespace {
 	 */
 	time_t readonly_since;
 	/*
+	 * The I/O commands in flight which were checked against the
+	 * reservation (struct ep_qe resv_node), guarded by resv_lock, and
+	 * the node in resv_ns_list, see nvmet_resv_drain().
+	 */
+	struct sd_mutex resv_lock;
+	struct list_head resv_inflight;
+	struct list_node resv_ns_node;
+	/*
 	 * Held by ns_root (until unregister_namespace() takes it out), by
 	 * each lookup_namespace() caller -- for I/O commands that's qe->ns,
 	 * dropped by qe_put_ns() when the tag is released -- and by each
@@ -415,6 +434,8 @@ struct nofuse_ctrl {
 	 */
 	bool host_key;
 	bool ctrl_key;
+	/* the Host Identifier, which reservations go by */
+	uuid_t hostid;
 	int cntlid;
 	int kato;
 	int kato_countdown;
@@ -593,6 +614,27 @@ static inline uint16_t sd_res_to_nvme_status(int res)
 		return NVME_SC_INTERNAL | NVME_SC_DNR;
 	}
 }
+
+/* NVMe status for the outcome of a reservation change, see resv.c */
+static inline uint16_t sd_res_to_resv_status(int res)
+{
+	switch (res) {
+	case SD_RES_SUCCESS:
+		return NVME_SC_SUCCESS;
+	case SD_RES_RESV_CONFLICT:
+		return NVME_SC_RESERVATION_CONFLICT | NVME_SC_DNR;
+	case SD_RES_INVALID_PARMS:
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+	case SD_RES_AGAIN:
+		return NVME_SC_NS_NOT_READY;
+	default:
+		return sd_res_to_nvme_status(res);
+	}
+}
+
+int ns_resv_admit(struct nofuse_queue *ep, struct ep_qe *qe, bool write);
+bool is_resv_cmd(int opcode);
+int handle_resv_complete(struct nofuse_queue *ep, struct ep_qe *qe);
 
 struct nvme_dsm_range;
 int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,

@@ -245,6 +245,8 @@ struct system_info {
 	 * for its own sync.
 	 */
 	struct work_queue *nvmet_flush_wqueue;
+	/* nvmet reservation changes, see handle_resv() */
+	struct work_queue *nvmet_resv_wqueue;
 #ifdef HAVE_HTTP
 	struct work_queue *http_wqueue;
 #endif
@@ -509,6 +511,25 @@ void log_vdi_op_unlock(uint32_t vid, const struct node_id *sender,
 		       char *owner, uint32_t acl);
 void log_vdi_op_acl_busy(uint32_t vid, bool set, uint64_t cookie,
 			 const struct node_id *sender);
+void log_vdi_op_resv(const struct sd_req *req, const uint8_t *hostid,
+		     const struct node_id *sender);
+
+/* NVMe reservations, see resv.c */
+int resv_apply(struct vdi_resv_state *rs, const uint8_t *hostid,
+	       const struct sd_req *req);
+int resv_check(const struct vdi_resv_state *rs, const uint8_t *hostid,
+	       bool write);
+bool resv_is_holder(const struct vdi_resv_state *rs, int i);
+bool resv_needs_drain(const struct sd_req *req);
+void resv_reset(struct vdi_resv_state *rs);
+int vdi_resv_apply(const struct sd_req *req, const uint8_t *hostid);
+int vdi_resv_check(uint32_t vid, const uint8_t *hostid, bool write,
+		   uint32_t *seq);
+int vdi_resv_get(uint32_t vid, struct vdi_resv_state *rs);
+void vdi_resv_inherit(uint32_t old_vid, uint32_t new_vid);
+bool vdi_is_working(uint32_t vid);
+int vdi_resv_change(const struct sd_req *req, const uint8_t *hostid);
+int vdi_resv_drain(uint32_t vid, uint32_t seq);
 void log_vdi_op_coherence(uint32_t vid, bool validate,
 			  const struct node_id *sender);
 void play_logged_vdi_ops(void);
@@ -845,6 +866,8 @@ void nvmet_notify_recovery_change(bool in_recovery);
 void nvmet_notify_member_change(uint32_t acl);
 /* Unregister the namespace backed by a deleted VDI */
 void nvmet_notify_vdi_delete(uint32_t vid);
+/* see vdi_resv_drain() */
+int nvmet_resv_drain(uint32_t vid, uint32_t seq, int timeout_ms);
 #endif
 
 #endif

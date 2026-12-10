@@ -248,6 +248,20 @@ struct sd_req {
 			uint32_t	nsid; /* 0 means the lowest free one */
 			uint32_t	flags;
 		} acl_vdi;
+		struct {
+			uint32_t	vid;
+			uint8_t		op; /* SD_RESV_* */
+			uint8_t		action; /* RREGA, RACQA or RRELA */
+			uint8_t		rtype;
+			uint8_t		iekey;
+			uint64_t	crkey;
+			uint64_t	nkey; /* NRKEY or PRKEY */
+			/* data: the 16 byte Host Identifier */
+		} resv;
+		struct {
+			uint32_t	vid;
+			uint32_t	seq; /* see vdi_resv_drain() */
+		} resv_drain;
 
 
 		uint32_t		__pad[8];
