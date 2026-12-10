@@ -297,7 +297,7 @@ static struct vdi_state_entry *vdi_state_insert(struct rb_root *root,
 	return rb_insert(root, new, node, vdi_state_cmp);
 }
 
-static bool vid_is_snapshot(uint32_t vid)
+bool vid_is_snapshot(uint32_t vid)
 {
 	struct vdi_state_entry *entry;
 
@@ -1206,6 +1206,20 @@ int vdi_clear_acl_busy(uint32_t vid, uint64_t cookie)
 	return SD_RES_SUCCESS;
 }
 
+/* Whether an ACL change of the VDI is in progress, see vdi_set_acl_busy() */
+bool vdi_is_acl_busy(uint32_t vid)
+{
+	struct vdi_state_entry *entry;
+	bool busy = false;
+
+	sd_read_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, vid);
+	if (entry)
+		busy = entry->acl_busy;
+	sd_rw_unlock(&vdi_state_lock);
+	return busy;
+}
+
 /* Whether the VDI is locked, e.g. by the NVMe targets which serve it */
 bool vdi_is_locked(uint32_t vid)
 {
@@ -1778,10 +1792,34 @@ out:
  * x: working vdi
  * o: snapshot vdi
  */
+/*
+ * A snapshot or rollback replaces the working VDI 'vid' by a new one, which
+ * takes over its UUID: the UUID identifies the VDI, eg to the hosts of the
+ * NVMe namespace an ACL serves it as, which keeps serving the new working
+ * VDI.  Copy it to 'uuid' and give 'vid', which becomes a snapshot, a new
+ * one.
+ */
+static int hand_over_uuid(uint32_t vid, uint8_t *uuid)
+{
+	size_t off = offsetof(struct sd_inode_header, uuid);
+	size_t len = sizeof(((struct sd_inode_header *)NULL)->uuid);
+	uuid_t fresh;
+	int ret;
+
+	ret = sd_read_object(vid_to_vdi_oid(vid), (char *)uuid, len, off);
+	if (ret != SD_RES_SUCCESS)
+		return SD_RES_VDI_READ;
+	uuid_generate(fresh);
+	ret = sd_write_object(vid_to_vdi_oid(vid), (char *)fresh, len, off,
+			      false);
+	return ret == SD_RES_SUCCESS ? ret : SD_RES_VDI_WRITE;
+}
+
 static int snapshot_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 			uint32_t new_vid, uint32_t base_vid)
 {
 	struct sd_inode *new = NULL, *base = xzalloc(sizeof(*base));
+	uint8_t uuid[sizeof(base->header.uuid)];
 	int ret;
 
 	sd_debug("%s: size %" PRIu64 ", vid %" PRIx32 ", base %" PRIx32 ", "
@@ -1797,6 +1835,13 @@ static int snapshot_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	}
 
 	/* TODO: multiple sd_write_object should be performed atomically */
+
+	/*
+	 * The UUID identifies the VDI, eg as the namespace an ACL serves it
+	 * as, so it goes to the new working VDI, see hand_over_uuid().
+	 */
+	memcpy(uuid, base->header.uuid, sizeof(uuid));
+	uuid_generate(base->header.uuid);
 
 	/* update a base vdi */
 	base->header.snap_ctime = iocb->time;
@@ -1819,6 +1864,7 @@ static int snapshot_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 			  base->gref);
 	/* the flags describe the kind of VDI, so they follow the base */
 	new->header.vdi_flags = base->header.vdi_flags;
+	memcpy(new->header.uuid, uuid, sizeof(uuid));
 	ret = sd_write_object(vid_to_vdi_oid(new_vid), (char *)new,
 			      sizeof(*new), 0, true);
 	if (ret != SD_RES_SUCCESS)
@@ -1854,6 +1900,7 @@ static int rebase_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 		      uint32_t new_vid, uint32_t base_vid, uint32_t cur_vid)
 {
 	struct sd_inode *new = NULL, *base = xzalloc(sizeof(*base));
+	uint8_t uuid[sizeof(base->header.uuid)];
 	int ret;
 
 	sd_debug("%s: size %" PRIu64 ", vid %" PRIx32 ", base %" PRIx32 ", "
@@ -1870,6 +1917,11 @@ static int rebase_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	}
 
 	/* TODO: multiple sd_write_object should be performed atomically */
+
+	/* the UUID of the working VDI goes to the new one, as on a snapshot */
+	ret = hand_over_uuid(cur_vid, uuid);
+	if (ret != SD_RES_SUCCESS)
+		goto out;
 
        ret = sd_write_object(vid_to_vdi_oid(cur_vid), (char *)&iocb->time,
                              sizeof(iocb->time),
@@ -1898,6 +1950,7 @@ static int rebase_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 			  base->gref);
 	/* the flags describe the kind of VDI, so they follow the base */
 	new->header.vdi_flags = base->header.vdi_flags;
+	memcpy(new->header.uuid, uuid, sizeof(uuid));
 	ret = sd_write_object(vid_to_vdi_oid(new_vid), (char *)new,
 			      sizeof(*new), 0, true);
 	if (ret != SD_RES_SUCCESS)
@@ -2259,7 +2312,12 @@ int vdi_create(const struct vdi_iocb *iocb, uint32_t *new_vid)
  * snap create started with current working VDI's snap_id + 1. Working VDI
  * always has the highest snapid.
  */
-int vdi_snapshot(const struct vdi_iocb *iocb, uint32_t *new_vid)
+/*
+ * Create a snapshot, or roll back to one. Either replaces the working VDI,
+ * whose id goes to *old_vid, by a new one, *new_vid.
+ */
+int vdi_snapshot(const struct vdi_iocb *iocb, uint32_t *new_vid,
+		 uint32_t *old_vid)
 {
 	struct vdi_info info = {};
 	int ret;
@@ -2271,7 +2329,18 @@ int vdi_snapshot(const struct vdi_iocb *iocb, uint32_t *new_vid)
 	}
 
 	sd_assert(info.snapid > 0);
+	/*
+	 * The new working VDI has to replace the old one in its ACL, which
+	 * a half-done ACL change of it would get in the way of (see
+	 * acl_replace_vdi())
+	 */
+	if (vdi_is_acl_busy(info.vid)) {
+		sd_err("%s: an ACL change of VDI %"PRIx32" is in progress",
+		       iocb->name, info.vid);
+		return SD_RES_AGAIN;
+	}
 	*new_vid = info.free_bit;
+	*old_vid = info.vid;
 	ret = notify_vdi_add(*new_vid, iocb->nr_copies, info.vid,
 			     iocb->copy_policy, iocb->block_size_shift,
 			     iocb->acl);

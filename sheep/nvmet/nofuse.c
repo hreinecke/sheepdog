@@ -252,20 +252,20 @@ static void update_disc_ports(void)
 	}
 }
 
-static int register_vdi(struct nofuse_namespace *ns, bool unregister)
+/* Take or release the shared lock nvmet holds on VDI 'vid' of ACL 'acl' */
+static int lock_vdi(uint32_t vid, uint32_t acl, bool unregister)
 {
 	int ret;
 	struct sd_req req;
 	char *buf;
 
-	sd_debug("%sregister VDI %"PRIx32, unregister ? "un" : "",
-		 ns->vid);
+	sd_debug("%sregister VDI %"PRIx32, unregister ? "un" : "", vid);
 	buf = xzalloc(sizeof(struct node_id));
 	memcpy(buf, &sys->this_node.nid, sizeof(struct node_id));
 	sd_init_req(&req, unregister ?
 		    SD_OP_UNREGISTER_VDI : SD_OP_REGISTER_VDI);
-	req.vdi_lock.vid = ns->vid;
-	req.vdi_lock.acl = ns->subsys_id;
+	req.vdi_lock.vid = vid;
+	req.vdi_lock.acl = acl;
 	req.data_length = sizeof(struct node_id);
 	req.flags = SD_FLAG_CMD_WRITE;
 
@@ -282,12 +282,17 @@ static int register_vdi(struct nofuse_namespace *ns, bool unregister)
 	if (ret != SD_RES_SUCCESS) {
 		sd_err("Failed to %sregister VDI '%06x': %s",
 		       unregister ? "un" : "",
-		       ns->vid, sd_strerror(ret));
+		       vid, sd_strerror(ret));
 		ret = -ECOMM;
 	} else
 		ret = 0;
 	free(buf);
 	return ret;
+}
+
+static int register_vdi(struct nofuse_namespace *ns, bool unregister)
+{
+	return lock_vdi(ns->vid, ns->subsys_id, unregister);
 }
 
 /*
@@ -327,7 +332,12 @@ static void refresh_inode_done(struct request *req)
 	LIST_HEAD(done);
 
 	sd_mutex_lock(&ns->inode_lock);
-	if (result == SD_RES_SUCCESS)
+	if (result == SD_RES_SUCCESS &&
+	    oid_to_vid(req->rq.obj.oid) != ns->vid)
+		/* issued before replace_namespace_vdi(), already current */
+		sd_debug("dropping the refresh of replaced VDI %"PRIx32,
+			 oid_to_vid(req->rq.obj.oid));
+	else if (result == SD_RES_SUCCESS)
 		memcpy(ns->inode, req->data,
 		       ns_inode_len((struct sd_inode *)req->data));
 	else
@@ -410,6 +420,37 @@ void refresh_inode_async_wait(struct nofuse_namespace *ns,
 void refresh_inode_async(struct nofuse_namespace *ns)
 {
 	refresh_inode_async_wait(ns, NULL);
+}
+
+/* How long writes wait for replace_namespace_vdi(), in seconds */
+#define NS_REPLACE_TIMEOUT 30
+
+/*
+ * The status for a command whose write to 'oid' of the VDI of 'ns' failed
+ * with SD_RES_READONLY: the VDI has become a snapshot, and the new working
+ * VDI is about to replace it, see replace_namespace_vdi().  Have the host
+ * retry the command meanwhile, with a path error as for an invalidated
+ * inode, unless the replacement doesn't come: then the namespace has
+ * really become read-only.
+ */
+uint16_t ns_readonly_status(struct nofuse_namespace *ns, uint64_t oid)
+{
+	time_t now = time(NULL), since;
+
+	/* replaced since the command was submitted */
+	if (oid_to_vid(oid) != uatomic_read(&ns->vid))
+		return NVME_SC_CTRL_PATH_ERROR;
+	since = uatomic_cmpxchg(&ns->readonly_since, 0, now);
+	if (!since) {
+		sd_info("VDI %"PRIx32" of NSID %u has become read-only, "
+			"waiting for its replacement", ns->vid, ns->nsid);
+		/* in case this node missed the change of the ACL */
+		nvmet_notify_member_change(ns->subsys_id);
+		return NVME_SC_CTRL_PATH_ERROR;
+	}
+	if (now - since < NS_REPLACE_TIMEOUT)
+		return NVME_SC_CTRL_PATH_ERROR;
+	return NVME_SC_READ_ONLY | NVME_SC_DNR;
 }
 
 int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid)
@@ -1568,8 +1609,76 @@ static void disconnect_disallowed_ctrls(struct nofuse_subsystem *subsys,
 }
 
 /*
+ * A snapshot or rollback replaced the VDI of 'ns' by 'new_vid', its new
+ * working VDI, in the slot of its ACL (acl_replace_vdi()): the old one has
+ * become a snapshot, which can't be written to any more.  Serve the new
+ * one as the same namespace, which it is for the host: it took over the
+ * UUID (see hand_over_uuid()), and the NSID is the same.  So it is
+ * switched in place, rather than unregistered and registered again, which
+ * would fail the commands in flight with an invalid namespace.  Commands
+ * still writing to the old VDI fail with SD_RES_READONLY, which makes the
+ * host retry them (see ns_readonly_status()).
+ *
+ * Returns -ENOENT if 'new_vid' isn't the new working VDI of the VDI of
+ * 'ns', which then is a VDI of its own.
+ */
+static int replace_namespace_vdi(struct nofuse_namespace *ns,
+				 uint32_t new_vid)
+{
+	uint32_t old_vid = ns->vid;
+	struct sd_inode *inode;
+	size_t len;
+	bool resized;
+	int ret;
+
+	inode = alloc_ns_inode();
+	ret = read_ns_inode(new_vid, inode);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("failed to read inode of VDI %"PRIx32": %s", new_vid,
+		       sd_strerror(ret));
+		free_ns_inode(inode);
+		return -EAGAIN;
+	}
+	sd_mutex_lock(&ns->inode_lock);
+	ret = strcmp(inode->header.name, ns->inode->header.name) ||
+		inode->header.acl_id != ns->subsys_id ||
+		vdi_is_snapshot(&inode->header) ? -ENOENT : 0;
+	sd_mutex_unlock(&ns->inode_lock);
+	if (ret < 0) {
+		free_ns_inode(inode);
+		return ret;
+	}
+
+	ret = lock_vdi(new_vid, ns->subsys_id, false);
+	if (ret < 0) {
+		free_ns_inode(inode);
+		return -EAGAIN;
+	}
+
+	sd_mutex_lock(&ns->inode_lock);
+	len = MAX(ns_inode_len(ns->inode), ns_inode_len(inode));
+	memcpy(ns->inode, inode, len);
+	uatomic_set(&ns->vid, new_vid);
+	resized = ns->size != inode->header.vdi_size;
+	ns->size = inode->header.vdi_size;
+	uatomic_set(&ns->readonly_since, 0);
+	sd_mutex_unlock(&ns->inode_lock);
+	free_ns_inode(inode);
+
+	sd_info("NSID %u of ACL %"PRIx32" switched from VDI %"PRIx32
+		" to VDI %"PRIx32, ns->nsid, ns->subsys_id, old_vid, new_vid);
+	if (lock_vdi(old_vid, ns->subsys_id, true) < 0)
+		sd_warn("failed to unlock VDI %"PRIx32, old_vid);
+	/* a rollback can change the size */
+	if (resized)
+		raise_ns_changed_aen(ns->subsys, ns->nsid);
+	return 0;
+}
+
+/*
  * Make the registered namespaces of 'subsys' match the VDIs in the slots of
- * its ACL: unregister the namespaces whose VDI was taken out of the ACL --
+ * its ACL: switch a namespace whose VDI was replaced by a snapshot or
+ * rollback to the new working VDI, unregister the namespaces whose VDI was taken out of the ACL --
  * 'dog acl remove vdi' waits for that, as it releases the lock nvmet holds
  * on the VDI -- and register the VDIs of the ACL which are back in a slot
  * but have no namespace, as when 'acl remove vdi' failed and restored the
@@ -1580,10 +1689,10 @@ static void disconnect_disallowed_ctrls(struct nofuse_subsystem *subsys,
 static void sync_acl_namespaces(struct nofuse_subsystem *subsys,
 				uint32_t nr_slots)
 {
-	struct nofuse_namespace *ns;
+	struct nofuse_namespace *ns, **replaced = NULL;
 	struct sd_inode_header *hdr;
 	uint32_t *slots = NULL, *gone = NULL;
-	int nr_gone = 0, ret;
+	int nr_gone = 0, nr_replaced = 0, ret;
 
 	nr_slots = MIN(nr_slots, SD_INODE_DATA_INDEX);
 	if (nr_slots) {
@@ -1608,10 +1717,36 @@ static void sync_acl_namespaces(struct nofuse_subsystem *subsys,
 			slots[ns->nsid - 1] = 0;
 			continue;
 		}
+		if (ns->nsid <= nr_slots && slots[ns->nsid - 1]) {
+			/* another VDI in its slot, maybe its new one */
+			refcount_inc(&ns->refcnt);
+			replaced = xrealloc(replaced, sizeof(*replaced) *
+					    (nr_replaced + 1));
+			replaced[nr_replaced++] = ns;
+			continue;
+		}
 		gone = xrealloc(gone, sizeof(*gone) * (nr_gone + 1));
 		gone[nr_gone++] = ns->vid;
 	}
 	sd_mutex_unlock(&this_ctx->ns_lock);
+
+	for (int i = 0; i < nr_replaced; i++) {
+		ns = replaced[i];
+		ret = replace_namespace_vdi(ns, slots[ns->nsid - 1]);
+		if (!ret)
+			slots[ns->nsid - 1] = 0;
+		else if (ret == -EAGAIN) {
+			/* keep the old one for now, try again later */
+			slots[ns->nsid - 1] = 0;
+			this_ctx->rescan_subsystems = true;
+		}
+		else {
+			gone = xrealloc(gone, sizeof(*gone) * (nr_gone + 1));
+			gone[nr_gone++] = ns->vid;
+		}
+		put_namespace(ns);
+	}
+	free(replaced);
 
 	for (int i = 0; i < nr_gone; i++) {
 		sd_info("VDI %"PRIx32" was taken out of ACL %"PRIx32

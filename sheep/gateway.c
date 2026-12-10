@@ -872,6 +872,16 @@ int gateway_write_obj(struct request *req)
 
 	if (oid_is_readonly(oid))
 		return SD_RES_READONLY;
+	/*
+	 * Nor may the NVMe target (SD_FLAG_CMD_TGT, or SD_FLAG_CMD_SYNC_RECLAIM
+	 * for a discard) update data_vdi_id[] of a snapshot: it may still
+	 * serve a VDI which has just become one, until it switches to the
+	 * new working VDI (see replace_namespace_vdi()), and a discard would
+	 * drop objects of the snapshot.
+	 */
+	if ((hdr->flags & (SD_FLAG_CMD_TGT | SD_FLAG_CMD_SYNC_RECLAIM)) &&
+	    is_data_vid_update(hdr) && vid_is_snapshot(oid_to_vid(oid)))
+		return SD_RES_READONLY;
 
 	if (counts_data_refs(hdr)) {
 		invalidate_other_nodes(oid_to_vid(oid));

@@ -336,6 +336,12 @@ struct nofuse_namespace {
 	struct list_head refresh_waiters;
 	struct list_head refresh_next_waiters;
 	/*
+	 * When writes to the VDI first failed with SD_RES_READONLY: it has
+	 * become a snapshot, and the new working VDI is about to replace it
+	 * (replace_namespace_vdi()). 0 if not.  See ns_readonly_status().
+	 */
+	time_t readonly_since;
+	/*
 	 * Held by ns_root (until unregister_namespace() takes it out), by
 	 * each lookup_namespace() caller -- for I/O commands that's qe->ns,
 	 * dropped by qe_put_ns() when the tag is released -- and by each
@@ -559,6 +565,7 @@ int add_ana_group(int portid, int ana_grpid, int ana_state);
 int del_ana_group(int portid, int ana_grpid);
 
 size_t ns_inode_len(struct sd_inode *inode);
+uint16_t ns_readonly_status(struct nofuse_namespace *ns, uint64_t oid);
 void refresh_inode_async(struct nofuse_namespace *ns);
 void refresh_inode_async_wait(struct nofuse_namespace *ns,
 			      struct nofuse_refresh_waiter *w);

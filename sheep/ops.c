@@ -152,9 +152,32 @@ static int cluster_new_vdi(struct request *req)
 	if (hdr->data_length != SD_MAX_VDI_LEN)
 		return SD_RES_INVALID_PARMS;
 
-	if (iocb.create_snapshot)
-		ret = vdi_snapshot(&iocb, &vid);
-	else
+	if (iocb.create_snapshot) {
+		uint32_t old_vid = 0, acl;
+		int err;
+
+		ret = vdi_snapshot(&iocb, &vid, &old_vid);
+		/*
+		 * The new working VDI replaces the old one, which becomes a
+		 * snapshot and can't be written to any more, as namespace
+		 * of its ACL.  Failing that doesn't undo the snapshot: the
+		 * result has to stay a success, or the other nodes wouldn't
+		 * mark the new VDI in use.
+		 */
+		if (ret == SD_RES_SUCCESS &&
+		    sd_read_object(vid_to_vdi_oid(old_vid), (char *)&acl,
+				   sizeof(acl),
+				   offsetof(struct sd_inode_header,
+					    acl_id)) == SD_RES_SUCCESS &&
+		    acl && acl < LOCK_TYPE_SHARED) {
+			err = acl_replace_vdi(acl, old_vid, vid);
+			if (err != SD_RES_SUCCESS)
+				sd_err("%s: VDI %"PRIx32" doesn't replace VDI %"
+				       PRIx32" in ACL %"PRIx32", its namespace "
+				       "fails writes: %s", iocb.name, vid,
+				       old_vid, acl, sd_strerror(err));
+		}
+	} else
 		ret = vdi_create(&iocb, &vid);
 
 	rsp->vdi.vdi_id = vid;

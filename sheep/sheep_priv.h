@@ -462,6 +462,7 @@ int fill_vdi_state_list(const struct sd_req *hdr,
 int fill_vdi_lock_state(const struct sd_req *hdr,
 			struct sd_rsp *rsp, void *data);
 bool oid_is_readonly(uint64_t oid);
+bool vid_is_snapshot(uint32_t vid);
 int get_vdi_copy_number(uint32_t vid);
 int get_vdi_copy_policy(uint32_t vid);
 uint32_t get_vdi_object_size(uint32_t vid);
@@ -476,7 +477,8 @@ int add_vdi_state_unordered(uint32_t vid, uint32_t acl, int nr_copies,
 			    uint32_t parent_vid);
 int vdi_exist(uint32_t vid);
 int vdi_create(const struct vdi_iocb *iocb, uint32_t *new_vid);
-int vdi_snapshot(const struct vdi_iocb *iocb, uint32_t *new_vid);
+int vdi_snapshot(const struct vdi_iocb *iocb, uint32_t *new_vid,
+		 uint32_t *old_vid);
 int vdi_delete(const struct vdi_iocb *iocb, struct request *req);
 void vdi_mark_deleted(uint32_t vid);
 int vdi_lookup(const struct vdi_iocb *iocb, struct vdi_info *info);
@@ -494,7 +496,9 @@ int vdi_set_acl_busy(uint32_t vid, uint64_t cookie,
 int vdi_clear_acl_busy(uint32_t vid, uint64_t cookie);
 void vdi_release_acl_busy(const struct node_id *left);
 bool vdi_is_locked(uint32_t vid);
+bool vdi_is_acl_busy(uint32_t vid);
 int acl_change_vdi(const struct sd_req *req);
+int acl_replace_vdi(uint32_t acl, uint32_t old_vid, uint32_t new_vid);
 void apply_vdi_lock_state(struct vdi_state *vs);
 void create_vdi_state_checkpoint(int epoch);
 int get_vdi_state_checkpoint(int epoch, uint32_t vid, void *data);

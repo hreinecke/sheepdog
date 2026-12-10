@@ -518,3 +518,35 @@ out:
 	acl_vdi_idle(vid, cookie);
 	return ret;
 }
+
+/*
+ * A snapshot or rollback replaced 'old_vid', the working VDI of a VDI in
+ * ACL 'acl', by 'new_vid': put the new one into the slot of the old one,
+ * so the targets serve it as the same namespace (see
+ * sync_acl_namespaces()); the write of vdi_epoch makes them look.
+ *
+ * Called by cluster_new_vdi(): the cluster operation keeps any other one
+ * from running meanwhile, so no ACL change of the VDI can start, and the
+ * caller refuses to replace a VDI with one in progress.
+ */
+int acl_replace_vdi(uint32_t acl, uint32_t old_vid, uint32_t new_vid)
+{
+	struct acl_table t = {};
+	int idx, ret;
+
+	ret = read_acl_table(acl, 0, &t);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
+	idx = acl_find_slot(&t, old_vid);
+	if (idx >= 0) {
+		ret = acl_write_slot(&t, idx, new_vid);
+		if (ret == SD_RES_SUCCESS)
+			ret = acl_write_nr(&t, t.hdr.max_data_id_nr);
+		if (ret == SD_RES_SUCCESS)
+			sd_info("VDI %"PRIx32" replaces VDI %"PRIx32" as "
+				"NSID %d of ACL %"PRIx32, new_vid, old_vid,
+				idx + 1, acl);
+	}
+	free(t.slots);
+	return ret;
+}

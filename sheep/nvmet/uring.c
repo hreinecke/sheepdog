@@ -53,6 +53,11 @@ static void uring_io_finish(struct ep_qe *qe, uint64_t oid,
 		qe->async_status = NVME_SC_CTRL_PATH_ERROR;
 		return;
 	}
+	if (result == SD_RES_READONLY) {
+		/* the VDI has become a snapshot, see ns_readonly_status() */
+		qe->async_status = ns_readonly_status(qe->ns, oid);
+		return;
+	}
 	if (result != SD_RES_SUCCESS) {
 		ctrl_err(qe->ep, "tag %d VDI oid %"PRIx64
 			 " off %lu size %lu I/O error %s",
@@ -281,6 +286,12 @@ static void uring_inode_write_done(struct request *req)
 	 * path still sets the entry optimistically before
 	 * sd_inode_write_vid(), and so still has this window.
 	 */
+	if (req->rp.result == SD_RES_READONLY) {
+		/* the VDI has become a snapshot, see ns_readonly_status() */
+		qe->async_status = ns_readonly_status(qe->ns,
+						      req->rq.obj.oid);
+		goto out;
+	}
 	sd_mutex_lock(&qe->ns->inode_lock);
 	sd_inode_set_vid(qe->ns->inode, idx,
 			req->rp.result == SD_RES_SUCCESS ? qe->ns->vid : 0);
@@ -346,10 +357,12 @@ static void uring_write_object_complete(struct request *req)
 		return;
 	}
 	if (req->rp.result != SD_RES_SUCCESS) {
-		ctrl_err(qe->ep, "tag %d VDI %"PRIx32
-			 " idx %"PRIx64" write failed: %s",
-			 qe->tag, qe->ns->vid, idx,
-			 sd_strerror(req->rp.result));
+		/* SD_RES_READONLY is expected while it gets replaced */
+		if (req->rp.result != SD_RES_READONLY)
+			ctrl_err(qe->ep, "tag %d VDI %"PRIx32
+				 " idx %"PRIx64" write failed: %s",
+				 qe->tag, qe->ns->vid, idx,
+				 sd_strerror(req->rp.result));
 		goto out_done;
 	}
 	if (req->rq.opcode == SD_OP_CREATE_AND_WRITE_OBJ) {
@@ -661,6 +674,11 @@ static void uring_dsm_discard_done(struct request *req)
 
 	free(ctx->buf);
 	ctx->buf = NULL;
+	if (result == SD_RES_READONLY) {
+		uring_dsm_finish(ctx, ns_readonly_status(qe->ns,
+							 req->rq.obj.oid));
+		return;
+	}
 	if (result != SD_RES_SUCCESS) {
 		ctrl_err(qe->ep, "dsm: failed to write inode for "
 			 "discarding idx %"PRIu32"-%"PRIu32": %s",
@@ -692,6 +710,11 @@ static void uring_dsm_index_done(struct request *req)
 			  " idx %"PRIx32" inode invalidated",
 			  qe->tag, qe->ns->vid, ctx->idx);
 		uring_dsm_refresh_and_retry(ctx, result);
+		return;
+	}
+	if (result == SD_RES_READONLY) {
+		uring_dsm_finish(ctx, ns_readonly_status(qe->ns,
+							 req->rq.obj.oid));
 		return;
 	}
 	if (result != SD_RES_SUCCESS) {
@@ -752,6 +775,11 @@ static void uring_dsm_zero_done(struct request *req)
 			  " idx %"PRIx32" object gone, refreshing",
 			  qe->tag, qe->ns->vid, ctx->idx);
 		uring_dsm_refresh_and_retry(ctx, result);
+		return;
+	}
+	if (result == SD_RES_READONLY) {
+		uring_dsm_finish(ctx, ns_readonly_status(qe->ns,
+							 req->rq.obj.oid));
 		return;
 	}
 	if (result != SD_RES_SUCCESS) {
