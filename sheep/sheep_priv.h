@@ -511,7 +511,7 @@ void log_vdi_op_unlock(uint32_t vid, const struct node_id *sender,
 		       char *owner, uint32_t acl);
 void log_vdi_op_acl_busy(uint32_t vid, bool set, uint64_t cookie,
 			 const struct node_id *sender);
-void log_vdi_op_resv(const struct sd_req *req, const uint8_t *hostid,
+void log_vdi_op_resv(const struct sd_req *req, const void *data,
 		     const struct node_id *sender);
 
 /* NVMe reservations, see resv.c */
@@ -522,6 +522,11 @@ int resv_check(const struct vdi_resv_state *rs, const uint8_t *hostid,
 bool resv_is_holder(const struct vdi_resv_state *rs, int i);
 bool resv_needs_drain(const struct sd_req *req);
 void resv_reset(struct vdi_resv_state *rs);
+bool resv_load(struct vdi_resv_state *rs, const struct vdi_resv_record *rec);
+int vdi_resv_load_apply(uint32_t vid, const struct vdi_resv_record *rec);
+int vdi_resv_persist(const struct sd_req *req, const uint8_t *hostid);
+int vdi_resv_load(uint32_t vid);
+int vdi_resv_clear_record(uint32_t vid, const struct sd_inode_header *inode);
 int vdi_resv_apply(const struct sd_req *req, const uint8_t *hostid);
 int vdi_resv_check(uint32_t vid, const uint8_t *hostid, bool write,
 		   uint32_t *seq);

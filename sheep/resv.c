@@ -40,8 +40,24 @@
  * controllers of the hosts connected to it (nvmet_notify_resv()).  When the
  * NVMe target sends them follows the kernel target.
  *
- * Reservations don't persist through a power loss (PTPL): the state is in
- * memory only, and lost when all nodes stop.
+ * Reservations persist through power loss (PTPL), ie through all nodes
+ * stopping, if a host asked for it with the CPTPL field of a Register or
+ * with the Reservation Persistence feature: the inode of the VDI keeps a
+ * copy of the state (struct vdi_resv_record, at SD_RESV_RECORD_OFFSET of the
+ * inode header).  SD_OP_VDI_RESV blocks the cluster, and its ->process_work()
+ * on the node sending it writes the record changed by the command before any
+ * node applies it (vdi_resv_persist()), so the records are written in the
+ * order the changes are made, and the host only sees the completion once the
+ * record is stored.  The record follows the namespace to the new working VDI
+ * of a snapshot or a rollback, like the state does (see snapshot_vdi()), and
+ * taking the VDI out of its ACL clears it.
+ *
+ * The state of a VDI starts out not loaded: before an NVMe target checks or
+ * changes the reservation, it loads the record from the inode
+ * (vdi_resv_load()), which sends it to all nodes as SD_RESV_LOAD.  The nodes
+ * which have loaded it already ignore that, so the first one wins.  Without
+ * PTPL the record is just dropped: the reservation starts out empty again.
+ * A node joining gets the state, loaded or not, with the checkpoint.
  */
 
 #include "sheep_priv.h"
@@ -334,8 +350,18 @@ int resv_apply(struct vdi_resv_state *rs, const uint8_t *hostid,
 	ev->nr = 0;
 	switch (req->resv.op) {
 	case SD_RESV_REGISTER:
+		/* 01b is reserved */
+		if (req->resv.cptpl == 1 || req->resv.cptpl > 3)
+			return SD_RES_INVALID_PARMS;
 		ret = resv_register(rs, hostid, req, ev);
+		/* the Change Persist Through Power Loss State field */
+		if (ret == SD_RES_SUCCESS && req->resv.cptpl)
+			rs->ptpl = req->resv.cptpl == 3;
 		gen = true;
+		break;
+	case SD_RESV_SET_PTPL:
+		rs->ptpl = !!req->resv.action;
+		ret = SD_RES_SUCCESS;
 		break;
 	case SD_RESV_ACQUIRE:
 	case SD_RESV_RELEASE:
@@ -422,15 +448,166 @@ bool resv_needs_drain(const struct sd_req *req)
 	}
 }
 
-/* Drop the reservation and all registrants, eg of a namespace removed */
+/*
+ * Drop the reservation, all registrants and the PTPL state, eg of a
+ * namespace removed.  The record of the inode is cleared separately, see
+ * cluster_alter_vdi_acl_work().
+ */
 void resv_reset(struct vdi_resv_state *rs)
 {
 	uint32_t seq = rs->seq;
+	uint8_t loaded = rs->loaded;
 
-	if (!rs->nr_regs && !rs->rtype)
+	if (!rs->nr_regs && !rs->rtype && !rs->ptpl)
 		return;
 	memset(rs, 0, sizeof(*rs));
 	rs->seq = seq + 1;
+	rs->loaded = loaded;
+}
+
+static void resv_to_record(const struct vdi_resv_state *rs,
+			   struct vdi_resv_record *rec)
+{
+	memset(rec, 0, sizeof(*rec));
+	rec->magic = SD_RESV_RECORD_MAGIC;
+	rec->gen = rs->gen;
+	rec->rtype = rs->rtype;
+	rec->holder = rs->holder;
+	rec->nr_regs = rs->nr_regs;
+	rec->ptpl = rs->ptpl;
+	memcpy(rec->reg, rs->reg, sizeof(rec->reg));
+}
+
+/*
+ * Load the reservation of the record 'rec' of the inode, ie of before all
+ * nodes stopped, into 'rs' if it isn't loaded yet.  Runs on every node in the
+ * same order (SD_RESV_LOAD).  Returns whether it changed 'rs'.
+ */
+bool resv_load(struct vdi_resv_state *rs, const struct vdi_resv_record *rec)
+{
+	if (rs->loaded)
+		return false;
+
+	rs->loaded = 1;
+	rs->seq++;
+	/* a garbled record or one without PTPL doesn't persist */
+	if (rec->magic != SD_RESV_RECORD_MAGIC || !rec->ptpl ||
+	    rec->nr_regs > SD_MAX_RESV_REGISTRANTS ||
+	    (rec->rtype && rec->holder >= rec->nr_regs) ||
+	    rec->rtype > NVME_PR_EXCLUSIVE_ACCESS_ALL_REGS)
+		return true;
+
+	rs->gen = rec->gen;
+	rs->rtype = rec->rtype;
+	rs->holder = rec->holder;
+	rs->nr_regs = rec->nr_regs;
+	rs->ptpl = rec->ptpl;
+	memcpy(rs->reg, rec->reg, sizeof(rs->reg));
+	return true;
+}
+
+static int resv_write_record(uint32_t vid, const struct vdi_resv_record *rec)
+{
+	int ret;
+
+	ret = sd_write_object(vid_to_vdi_oid(vid), (char *)rec, sizeof(*rec),
+			      SD_RESV_RECORD_OFFSET, false);
+	if (ret != SD_RES_SUCCESS)
+		sd_err("failed to store the reservation of VDI %"PRIx32": %s",
+		       vid, sd_strerror(ret));
+	return ret;
+}
+
+/*
+ * Clear the record of the reservation of VDI 'vid', for the inode 'inode'
+ * read before, if it has one: the VDIs of ACLs and member records use the
+ * metadata for something else.
+ */
+worker_fn int vdi_resv_clear_record(uint32_t vid,
+				    const struct sd_inode_header *inode)
+{
+	const struct vdi_resv_record *old =
+		(const void *)((const char *)inode + SD_RESV_RECORD_OFFSET);
+	struct vdi_resv_record rec = { };
+
+	if (inode->vdi_flags & (SD_VDI_FLAG_ACL | SD_VDI_FLAG_MEMBER) ||
+	    old->magic != SD_RESV_RECORD_MAGIC)
+		return SD_RES_SUCCESS;
+	return resv_write_record(vid, &rec);
+}
+
+/*
+ * ->process_work() of SD_OP_VDI_RESV, on the node sending it, while the
+ * cluster is blocked: store the reservation as the command 'req' of the host
+ * 'hostid' changes it, before any node applies the command (see the top of
+ * the file).  A command failing fails here already, on all nodes.
+ */
+worker_fn int vdi_resv_persist(const struct sd_req *req, const uint8_t *hostid)
+{
+	struct vdi_resv_state rs, old;
+	struct vdi_resv_record rec;
+	struct resv_events ev;
+	int ret;
+
+	if (req->resv.op == SD_RESV_LOAD)
+		return SD_RES_SUCCESS;
+
+	ret = vdi_resv_get(req->resv.vid, &rs);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
+	if (!rs.loaded) {
+		/* see vdi_resv_change() */
+		sd_warn("reservation of VDI %"PRIx32" isn't loaded",
+			req->resv.vid);
+		return SD_RES_AGAIN;
+	}
+
+	old = rs;
+	ret = resv_apply(&rs, hostid, req, &ev);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
+	/* without PTPL a power loss drops the reservation anyway */
+	if ((!rs.ptpl && !old.ptpl) || rs.seq == old.seq)
+		return SD_RES_SUCCESS;
+
+	resv_to_record(&rs, &rec);
+	ret = resv_write_record(req->resv.vid, &rec);
+	return ret == SD_RES_SUCCESS ? ret : SD_RES_VDI_WRITE;
+}
+
+/*
+ * Load the reservation of VDI 'vid' from its inode on all nodes, unless it is
+ * already, see the top of the file.
+ */
+worker_fn int vdi_resv_load(uint32_t vid)
+{
+	struct vdi_resv_state rs;
+	struct vdi_resv_record rec;
+	struct sd_req hdr;
+	int ret;
+
+	ret = vdi_resv_get(vid, &rs);
+	if (ret != SD_RES_SUCCESS || rs.loaded)
+		return ret;
+
+	ret = sd_read_object(vid_to_vdi_oid(vid), (char *)&rec, sizeof(rec),
+			     SD_RESV_RECORD_OFFSET);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("failed to read the reservation of VDI %"PRIx32": %s",
+		       vid, sd_strerror(ret));
+		return ret;
+	}
+
+	sd_init_req(&hdr, SD_OP_VDI_RESV);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(rec);
+	hdr.resv.vid = vid;
+	hdr.resv.op = SD_RESV_LOAD;
+	ret = exec_local_req(&hdr, &rec);
+	if (ret != SD_RES_SUCCESS)
+		sd_err("failed to load the reservation of VDI %"PRIx32": %s",
+		       vid, sd_strerror(ret));
+	return ret;
 }
 
 /* Whether reservation change 'a' is at or after 'b' */
@@ -454,6 +631,10 @@ worker_fn int vdi_resv_change(const struct sd_req *req, const uint8_t *hostid)
 	struct sd_req hdr = *req;
 	struct sd_node *n;
 	int ret;
+
+	ret = vdi_resv_load(req->resv.vid);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
 
 	hdr.opcode = SD_OP_VDI_RESV;
 	hdr.proto_ver = SD_SHEEP_PROTO_VER;

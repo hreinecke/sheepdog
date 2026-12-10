@@ -549,6 +549,50 @@ static int read_ns_inode(uint32_t vid, struct sd_inode *inode)
 static LIST_HEAD(resv_ns_list);
 static struct sd_mutex resv_ns_lock = SD_MUTEX_INITIALIZER;
 
+struct resv_load_work {
+	struct work work;
+	struct nofuse_namespace *ns;
+	uint32_t vid;
+};
+
+static void resv_load_fn(struct work *work)
+{
+	struct resv_load_work *lw =
+		container_of(work, struct resv_load_work, work);
+
+	vdi_resv_load(lw->vid);
+}
+
+static void resv_load_done(struct work *work)
+{
+	struct resv_load_work *lw =
+		container_of(work, struct resv_load_work, work);
+
+	__atomic_store_n(&lw->ns->resv_loading, false, __ATOMIC_RELEASE);
+	put_namespace(lw->ns);
+	free(lw);
+}
+
+/*
+ * The reservation of the VDI of 'ns' isn't loaded (see vdi_resv_load()),
+ * which register_namespace() does, unless it failed, or the namespace has
+ * switched to a new VDI since: load it in the background.
+ */
+void ns_resv_load(struct nofuse_namespace *ns)
+{
+	struct resv_load_work *lw;
+
+	if (__atomic_exchange_n(&ns->resv_loading, true, __ATOMIC_ACQ_REL))
+		return;
+	lw = xzalloc(sizeof(*lw));
+	refcount_inc(&ns->refcnt);
+	lw->ns = ns;
+	lw->vid = ns->vid;
+	lw->work.fn = resv_load_fn;
+	lw->work.done = resv_load_done;
+	queue_work(sys->nvmet_resv_wqueue, &lw->work);
+}
+
 /*
  * Check the I/O command 'qe' of namespace qe->ns against the reservation
  * (see sheep/resv.c), and keep track of it until it completes, for
@@ -573,6 +617,11 @@ int ns_resv_admit(struct nofuse_queue *ep, struct ep_qe *qe, bool write)
 	}
 	sd_mutex_unlock(&ns->resv_lock);
 
+	if (ret == SD_RES_AGAIN) {
+		/* the host retries once the reservation is loaded */
+		ns_resv_load(ns);
+		return NVME_SC_NS_NOT_READY;
+	}
 	if (ret != SD_RES_SUCCESS) {
 		ctrl_info(ep, "nsid %u tag %#x reservation conflict",
 			  ns->nsid, qe->tag);
@@ -767,6 +816,18 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 	put_vnode_info(vinfo);
 	if (!vnode) {
 		sd_info("VDI %"PRIx32" ('%s'): no cluster nodes yet, "
+			"deferring registration", vid, inode->header.name);
+		free_ns_inode(inode);
+		return -EAGAIN;
+	}
+
+	/*
+	 * Before the target checks I/O against the reservation, which may be
+	 * one from before all nodes stopped, see sheep/resv.c
+	 */
+	ret = vdi_resv_load(vid);
+	if (ret != SD_RES_SUCCESS) {
+		sd_info("VDI %"PRIx32" ('%s'): failed to load the reservation, "
 			"deferring registration", vid, inode->header.name);
 		free_ns_inode(inode);
 		return -EAGAIN;

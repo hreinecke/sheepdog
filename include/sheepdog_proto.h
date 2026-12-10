@@ -256,7 +256,11 @@ struct sd_req {
 			uint8_t		iekey;
 			uint64_t	crkey;
 			uint64_t	nkey; /* NRKEY or PRKEY */
-			/* data: the 16 byte Host Identifier */
+			uint8_t		cptpl; /* of a Register */
+			/*
+			 * data: the 16 byte Host Identifier, or the
+			 * struct vdi_resv_record for SD_RESV_LOAD
+			 */
 		} resv;
 		struct {
 			uint32_t	vid;

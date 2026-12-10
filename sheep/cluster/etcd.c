@@ -1382,17 +1382,21 @@ static int etcd_msg_to_json(struct vdi_op_message *msg,
 			json_object_new_int64((int64_t)req->resv.crkey));
 		json_object_object_add(vdi_obj, "nkey",
 			json_object_new_int64((int64_t)req->resv.nkey));
+		json_object_object_add(vdi_obj, "cptpl",
+			json_object_new_int(req->resv.cptpl));
 		json_object_object_add(req_obj, "resv", vdi_obj);
-		if (data_len == 16) {
-			char hostid[33];
+		/* the Host Identifier, or the record of SD_RESV_LOAD */
+		if (data_len) {
+			char *hex = xmalloc(data_len * 2 + 1);
 
-			for (int i = 0; i < 16; i++)
-				snprintf(hostid + i * 2, 3, "%02x",
+			for (size_t i = 0; i < data_len; i++)
+				snprintf(hex + i * 2, 3, "%02x",
 					 ((uint8_t *)data)[i]);
 			data_obj = json_object_new_object();
-			json_object_object_add(data_obj, "resv_hostid",
-					       json_object_new_string(hostid));
+			json_object_object_add(data_obj, "resv_data",
+					       json_object_new_string(hex));
 			json_object_object_add(obj, "data", data_obj);
+			free(hex);
 		}
 		break;
 	case SD_OP_SHUTDOWN:
@@ -1731,6 +1735,9 @@ static void etcd_json_to_req(struct json_object *obj,
 			if (attr_obj)
 				req->resv.nkey = (uint64_t)
 					json_object_get_int64(attr_obj);
+			attr_obj = json_object_object_get(val_obj, "cptpl");
+			if (attr_obj)
+				req->resv.cptpl = json_object_get_int(attr_obj);
 		} else if (!strcmp(key, "proto_ver")) {
 			req->proto_ver = json_object_get_int(val_obj);
 		} else if (!strcmp(key, "opcode")) {
@@ -1933,16 +1940,16 @@ static void etcd_json_to_data(struct etcd_ctx *ctx, struct json_object *obj,
 				val = json_object_get_string(attr_obj);
 				strcpy(vdi_attr->key, val);
 			}
-		} else if (!strcmp(key, "resv_hostid")) {
+		} else if (!strcmp(key, "resv_data")) {
 			const char *val = json_object_get_string(val_obj);
-			uint8_t *hostid = data;
+			uint8_t *buf = data;
 
-			if (data_length != 16 || strlen(val) != 32) {
-				sd_warn("invalid resv_hostid '%s'", val);
+			if (strlen(val) != data_length * 2) {
+				sd_warn("invalid resv_data '%s'", val);
 				return;
 			}
-			for (int i = 0; i < 16; i++)
-				sscanf(val + i * 2, "%2hhx", &hostid[i]);
+			for (size_t i = 0; i < data_length; i++)
+				sscanf(val + i * 2, "%2hhx", &buf[i]);
 		} else if (!strcmp(key, "vdi_id")) {
 			uint32_t *id = (uint32_t *)data;
 

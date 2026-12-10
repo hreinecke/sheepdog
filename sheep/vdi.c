@@ -1290,9 +1290,34 @@ main_fn int vdi_resv_apply(const struct sd_req *req, const uint8_t *hostid)
 }
 
 /*
+ * Load the reservation 'rec' of the inode of VDI 'vid', see resv_load().
+ * Runs on every node in the same order (SD_OP_VDI_RESV).
+ */
+main_fn int vdi_resv_load_apply(uint32_t vid,
+				const struct vdi_resv_record *rec)
+{
+	struct vdi_state_entry *entry;
+	int ret = SD_RES_NO_VDI;
+
+	sd_write_lock(&vdi_state_lock);
+	entry = vdi_state_search(&vdi_state_root, vid);
+	if (entry) {
+		if (resv_load(&entry->resv, rec) && entry->resv.nr_regs)
+			sd_info("VDI %"PRIx32" has %u registrants, reservation "
+				"type %u, from before the power loss", vid,
+				entry->resv.nr_regs, entry->resv.rtype);
+		ret = SD_RES_SUCCESS;
+	} else
+		sd_err("no vdi state entry of %"PRIx32" found", vid);
+	sd_rw_unlock(&vdi_state_lock);
+	return ret;
+}
+
+/*
  * Whether the host 'hostid' may read resp. write VDI 'vid', see resv_check().
  * '*seq' is set to the number of changes of the reservation this is checked
- * against, see vdi_resv_drain().
+ * against, see vdi_resv_drain().  SD_RES_AGAIN means the reservation isn't
+ * loaded yet, see vdi_resv_load().
  */
 int vdi_resv_check(uint32_t vid, const uint8_t *hostid, bool write,
 		   uint32_t *seq)
@@ -1303,7 +1328,8 @@ int vdi_resv_check(uint32_t vid, const uint8_t *hostid, bool write,
 	sd_read_lock(&vdi_state_lock);
 	entry = vdi_state_search(&vdi_state_root, vid);
 	if (entry) {
-		ret = resv_check(&entry->resv, hostid, write);
+		ret = entry->resv.loaded ?
+			resv_check(&entry->resv, hostid, write) : SD_RES_AGAIN;
 		*seq = entry->resv.seq;
 	} else
 		*seq = 0;
@@ -1340,7 +1366,11 @@ main_fn void vdi_resv_inherit(uint32_t old_vid, uint32_t new_vid)
 	sd_write_lock(&vdi_state_lock);
 	old = vdi_state_search(&vdi_state_root, old_vid);
 	new = vdi_state_search(&vdi_state_root, new_vid);
-	if (old && new && old->resv.nr_regs) {
+	/*
+	 * A reservation not loaded yet gets loaded from the inode of the new
+	 * one, see snapshot_vdi()
+	 */
+	if (old && new && old->resv.loaded) {
 		sd_info("VDI %"PRIx32" takes over the reservation of VDI %"
 			PRIx32, new_vid, old_vid);
 		new->resv = old->resv;
@@ -1429,7 +1459,8 @@ struct vdi_op_log {
 	bool set;			/* VDI_OP_ACL_BUSY */
 	uint64_t cookie;		/* VDI_OP_ACL_BUSY */
 	struct sd_req req;		/* VDI_OP_RESV */
-	uint8_t hostid[16];		/* VDI_OP_RESV */
+	/* VDI_OP_RESV: the Host Identifier, or the record of SD_RESV_LOAD */
+	uint8_t data[sizeof(struct vdi_resv_record)];
 
 	struct list_node list;
 };
@@ -1488,14 +1519,15 @@ void log_vdi_op_acl_busy(uint32_t vid, bool set, uint64_t cookie,
 	op->cookie = cookie;
 }
 
-void log_vdi_op_resv(const struct sd_req *req, const uint8_t *hostid,
+void log_vdi_op_resv(const struct sd_req *req, const void *data,
 		     const struct node_id *sender)
 {
 	struct vdi_op_log *op;
 
 	op = log_vdi_op(VDI_OP_RESV, req->resv.vid, sender, NULL, 0, false);
 	op->req = *req;
-	memcpy(op->hostid, hostid, sizeof(op->hostid));
+	memcpy(op->data, data,
+	       min((size_t)req->data_length, sizeof(op->data)));
 }
 
 void play_logged_vdi_ops(void)
@@ -1526,7 +1558,12 @@ void play_logged_vdi_ops(void)
 							 op->cookie);
 			break;
 		case VDI_OP_RESV:
-			ret = vdi_resv_apply(&op->req, op->hostid);
+			if (op->req.resv.op == SD_RESV_LOAD) {
+				ret = vdi_resv_load_apply(op->state.vid,
+							  (void *)op->data);
+				break;
+			}
+			ret = vdi_resv_apply(&op->req, op->data);
 			/* the outcome is up to the reservation commands */
 			if (ret == SD_RES_RESV_CONFLICT ||
 			    ret == SD_RES_INVALID_PARMS ||
@@ -1947,6 +1984,22 @@ static int hand_over_uuid(uint32_t vid, uint8_t *uuid)
 	return ret == SD_RES_SUCCESS ? ret : SD_RES_VDI_WRITE;
 }
 
+/*
+ * The record of the NVMe reservation of the namespace goes to its new working
+ * VDI 'new', from the inode header 'hdr' of the old one, see sheep/resv.c
+ */
+static void copy_resv_record(struct sd_inode *new, const void *hdr)
+{
+	const struct vdi_resv_record *rec =
+		(const void *)((const char *)hdr + SD_RESV_RECORD_OFFSET);
+
+	if (new->header.vdi_flags & (SD_VDI_FLAG_ACL | SD_VDI_FLAG_MEMBER) ||
+	    rec->magic != SD_RESV_RECORD_MAGIC)
+		return;
+	memcpy((char *)&new->header + SD_RESV_RECORD_OFFSET, rec,
+	       sizeof(*rec));
+}
+
 static int snapshot_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 			uint32_t new_vid, uint32_t base_vid)
 {
@@ -1997,6 +2050,7 @@ static int snapshot_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	/* the flags describe the kind of VDI, so they follow the base */
 	new->header.vdi_flags = base->header.vdi_flags;
 	memcpy(new->header.uuid, uuid, sizeof(uuid));
+	copy_resv_record(new, &base->header);
 	ret = sd_write_object(vid_to_vdi_oid(new_vid), (char *)new,
 			      sizeof(*new), 0, true);
 	if (ret != SD_RES_SUCCESS)
@@ -2032,6 +2086,7 @@ static int rebase_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 		      uint32_t new_vid, uint32_t base_vid, uint32_t cur_vid)
 {
 	struct sd_inode *new = NULL, *base = xzalloc(sizeof(*base));
+	struct sd_inode_header *cur = NULL;
 	uint8_t uuid[sizeof(base->header.uuid)];
 	int ret;
 
@@ -2054,6 +2109,15 @@ static int rebase_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	ret = hand_over_uuid(cur_vid, uuid);
 	if (ret != SD_RES_SUCCESS)
 		goto out;
+
+	/* and so does the reservation, not the one of the snapshot */
+	cur = xzalloc(SD_INODE_HEADER_SIZE);
+	ret = sd_read_object(vid_to_vdi_oid(cur_vid), (char *)cur,
+			     SD_INODE_HEADER_SIZE, 0);
+	if (ret != SD_RES_SUCCESS) {
+		ret = SD_RES_VDI_READ;
+		goto out;
+	}
 
        ret = sd_write_object(vid_to_vdi_oid(cur_vid), (char *)&iocb->time,
                              sizeof(iocb->time),
@@ -2083,12 +2147,14 @@ static int rebase_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	/* the flags describe the kind of VDI, so they follow the base */
 	new->header.vdi_flags = base->header.vdi_flags;
 	memcpy(new->header.uuid, uuid, sizeof(uuid));
+	copy_resv_record(new, cur);
 	ret = sd_write_object(vid_to_vdi_oid(new_vid), (char *)new,
 			      sizeof(*new), 0, true);
 	if (ret != SD_RES_SUCCESS)
 		ret = SD_RES_VDI_WRITE;
 
 out:
+	free(cur);
 	free(new);
 	free(base);
 	return ret;

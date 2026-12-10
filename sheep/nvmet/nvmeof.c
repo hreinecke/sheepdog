@@ -133,6 +133,50 @@ static int set_resv_mask(struct nofuse_queue *ep, struct ep_qe *qe,
 	return 0;
 }
 
+/* The VDI of namespace 'nsid', 0 if there isn't one */
+static uint32_t nsid_to_vid(struct nofuse_queue *ep, uint32_t nsid)
+{
+	struct nofuse_namespace *ns;
+	uint32_t vid = 0;
+
+	if (!nsid || nsid > MAX_NSID)
+		return 0;
+	ns = lookup_namespace(ep->ctrl, nsid);
+	if (!ns)
+		return 0;
+	if (ns->registered)
+		vid = ns->vid;
+	put_namespace(ns);
+	return vid;
+}
+
+/*
+ * Reservation Persistence feature: whether the reservation of the namespace
+ * persists through power loss (see sheep/resv.c), like the CPTPL field of a
+ * Register sets it.  This blocks the admin queue for a cluster request.
+ */
+static int set_resv_persist(struct nofuse_queue *ep, uint32_t nsid,
+			    uint32_t cdw11)
+{
+	uint32_t vid = nsid_to_vid(ep, nsid);
+	struct sd_req req = { };
+	int ret;
+
+	if (!vid)
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+	req.resv.vid = vid;
+	req.resv.op = SD_RESV_SET_PTPL;
+	req.resv.action = cdw11 & 1;
+	ret = vdi_resv_change(&req, ep->ctrl->hostid);
+	if (ret != SD_RES_SUCCESS) {
+		ctrl_err(ep, "nsid %u: failed to set PTPL to %u: %s", nsid,
+			 cdw11 & 1, sd_strerror(ret));
+		return sd_res_to_resv_status(ret);
+	}
+	ctrl_info(ep, "nsid %u: PTPL %u", nsid, cdw11 & 1);
+	return 0;
+}
+
 static int handle_set_features(struct nofuse_queue *ep, struct ep_qe *qe,
 			       struct nvme_command *cmd)
 {
@@ -168,6 +212,9 @@ static int handle_set_features(struct nofuse_queue *ep, struct ep_qe *qe,
 		break;
 	case NVME_FEAT_RESV_MASK:
 		ret = set_resv_mask(ep, qe, le32toh(cmd->common.nsid), cdw11);
+		break;
+	case NVME_FEAT_RESV_PERSIST:
+		ret = set_resv_persist(ep, le32toh(cmd->common.nsid), cdw11);
 		break;
 	default:
 		ret = NVME_SC_FEATURE_NOT_CHANGEABLE;
@@ -252,6 +299,24 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 			pthread_mutex_lock(&ep->ctrl->ctrl_mutex);
 			result = ep->ctrl->resv_mask[nsid - 1];
 			pthread_mutex_unlock(&ep->ctrl->ctrl_mutex);
+		}
+		qe->resp.result.u32 = htole32(result);
+		return 0;
+	}
+	case NVME_FEAT_RESV_PERSIST: {
+		uint32_t vid = nsid_to_vid(ep, le32toh(cmd->common.nsid));
+		struct vdi_resv_state rs;
+
+		if (!vid)
+			return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+		/* saveable no, namespace specific and changeable yes */
+		if (sel == 3)
+			result = 6;
+		else if (sel != 1) {
+			if (vdi_resv_load(vid) != SD_RES_SUCCESS ||
+			    vdi_resv_get(vid, &rs) != SD_RES_SUCCESS)
+				return NVME_SC_NS_NOT_READY;
+			result = rs.ptpl;
 		}
 		qe->resp.result.u32 = htole32(result);
 		return 0;
@@ -558,8 +623,9 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 	id.lbaf[0].ds = __builtin_ctz(ns->blksize);
 	if (ns->readonly)
 		id.nsattr = 1;
-	/* see sheep/resv.c, which doesn't persist through power loss */
-	id.rescap = NVME_PR_SUPPORT_WRITE_EXCLUSIVE |
+	/* see sheep/resv.c */
+	id.rescap = NVME_PR_SUPPORT_PTPL |
+		NVME_PR_SUPPORT_WRITE_EXCLUSIVE |
 		NVME_PR_SUPPORT_EXCLUSIVE_ACCESS |
 		NVME_PR_SUPPORT_WRITE_EXCLUSIVE_REG_ONLY |
 		NVME_PR_SUPPORT_EXCLUSIVE_ACCESS_REG_ONLY |
@@ -1516,6 +1582,7 @@ static int handle_resv_data(struct nofuse_queue *ep, struct ep_qe *qe)
 		rw->req.resv.op = SD_RESV_REGISTER;
 		memcpy(&key, (uint8_t *)qe->data + 8, sizeof(key));
 		rw->req.resv.nkey = le64toh(key);
+		rw->req.resv.cptpl = cdw10 >> 30;
 		break;
 	case nvme_cmd_resv_acquire:
 		rw->req.resv.op = SD_RESV_ACQUIRE;
@@ -1630,7 +1697,13 @@ static int handle_resv_report(struct nofuse_queue *ep, struct ep_qe *qe,
 		return NVME_SC_NS_NOT_READY;
 	}
 	ret = vdi_resv_get(ns->vid, &rs);
+	if (ret == SD_RES_SUCCESS && !rs.loaded) {
+		ns_resv_load(ns);
+		ret = SD_RES_AGAIN;
+	}
 	put_namespace(ns);
+	if (ret == SD_RES_AGAIN)
+		return NVME_SC_NS_NOT_READY;
 	if (ret != SD_RES_SUCCESS)
 		return sd_res_to_nvme_status(ret);
 
@@ -1645,6 +1718,7 @@ static int handle_resv_report(struct nofuse_queue *ep, struct ep_qe *qe,
 	memset(data, 0, len);
 	data->gen = htole32(rs.gen);
 	data->rtype = rs.rtype;
+	data->ptpls = rs.ptpl;
 	data->regctl[0] = rs.nr_regs & 0xff;
 	data->regctl[1] = rs.nr_regs >> 8;
 	for (int i = 0; i < rs.nr_regs; i++, eds++) {

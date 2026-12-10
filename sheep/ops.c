@@ -1795,6 +1795,12 @@ static int cluster_alter_vdi_acl_work(struct request *req)
 		       sd_strerror(ret));
 		return SD_RES_VDI_WRITE;
 	}
+	/*
+	 * The reservation of the namespace goes away with it, see
+	 * vdi_alter_acl(), also the one persisting through power loss
+	 */
+	if (vdi_resv_clear_record(vid, &inode) != SD_RES_SUCCESS)
+		return SD_RES_VDI_WRITE;
 	return ret;
 }
 
@@ -1919,11 +1925,23 @@ static int cluster_vdi_acl_busy(const struct sd_req *req, struct sd_rsp *rsp,
 	return vdi_clear_acl_busy(vid, cookie);
 }
 
-/* see resv_apply() */
+/* see vdi_resv_persist() */
+static int cluster_vdi_resv_work(struct request *req)
+{
+	if (req->rq.resv.op == SD_RESV_LOAD ?
+	    req->rq.data_length != sizeof(struct vdi_resv_record) :
+	    req->rq.data_length != 16)
+		return SD_RES_INVALID_PARMS;
+	return vdi_resv_persist(&req->rq, req->data);
+}
+
+/* see resv_apply() and resv_load() */
 static int cluster_vdi_resv(const struct sd_req *req, struct sd_rsp *rsp,
 			    void *data, const struct sd_node *sender)
 {
-	if (req->data_length != 16)
+	if (req->resv.op == SD_RESV_LOAD ?
+	    req->data_length != sizeof(struct vdi_resv_record) :
+	    req->data_length != 16)
 		return SD_RES_INVALID_PARMS;
 
 	sd_debug("reservation %u/%u of VDI %"PRIx32" from %s", req->resv.op,
@@ -1936,6 +1954,8 @@ static int cluster_vdi_resv(const struct sd_req *req, struct sd_rsp *rsp,
 		return SD_RES_AGAIN;
 	}
 
+	if (req->resv.op == SD_RESV_LOAD)
+		return vdi_resv_load_apply(req->resv.vid, data);
 	return vdi_resv_apply(req, data);
 }
 
@@ -2183,6 +2203,7 @@ static struct sd_op_template sd_ops[] = {
 	[SD_OP_VDI_RESV] = {
 		.name = "VDI_RESV",
 		.type = SD_OP_TYPE_CLUSTER,
+		.process_work = cluster_vdi_resv_work,
 		.process_main = cluster_vdi_resv,
 	},
 

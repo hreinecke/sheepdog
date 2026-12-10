@@ -465,6 +465,8 @@ enum shared_lock_state {
 #define SD_RESV_REGISTER	0
 #define SD_RESV_ACQUIRE		1
 #define SD_RESV_RELEASE		2
+#define SD_RESV_SET_PTPL	3	/* req->resv.action: the new PTPL state */
+#define SD_RESV_LOAD		4	/* data: struct vdi_resv_record */
 
 struct vdi_resv_registrant {
 	uint8_t hostid[16];
@@ -477,9 +479,34 @@ struct vdi_resv_state {
 	uint8_t rtype;		/* 0: not reserved */
 	uint8_t holder;		/* index of the holder in reg[] */
 	uint8_t nr_regs;
-	uint8_t __pad[5];
+	uint8_t ptpl;		/* Persist Through Power Loss */
+	uint8_t loaded;		/* the record of the inode is loaded */
+	uint8_t __pad[3];
 	struct vdi_resv_registrant reg[SD_MAX_RESV_REGISTRANTS];
 };
+
+/*
+ * The reservation as the inode of the VDI keeps it, to persist through power
+ * loss (see sheep/resv.c): at the end of the metadata of the inode header,
+ * which only the VDIs of ACLs and member records use otherwise.
+ */
+#define SD_RESV_RECORD_MAGIC 0x56534552 /* "RESV" */
+
+struct vdi_resv_record {
+	uint32_t magic;
+	uint32_t gen;
+	uint8_t rtype;
+	uint8_t holder;
+	uint8_t nr_regs;
+	uint8_t ptpl;
+	uint32_t __pad;
+	struct vdi_resv_registrant reg[SD_MAX_RESV_REGISTRANTS];
+};
+
+#define SD_RESV_RECORD_OFFSET						\
+	(offsetof(struct sd_inode_header, metadata) +			\
+	 sizeof(((struct sd_inode_header *)0)->metadata) -		\
+	 sizeof(struct vdi_resv_record))
 
 /* the notifications of the hosts a reservation change causes */
 struct resv_events {

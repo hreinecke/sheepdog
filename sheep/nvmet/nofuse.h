@@ -368,6 +368,8 @@ struct nofuse_namespace {
 	struct sd_mutex resv_lock;
 	struct list_head resv_inflight;
 	struct list_node resv_ns_node;
+	/* loading the reservation is queued, see ns_resv_admit() */
+	bool resv_loading;
 	/*
 	 * Held by ns_root (until unregister_namespace() takes it out), by
 	 * each lookup_namespace() caller -- for I/O commands that's qe->ns,
@@ -655,6 +657,7 @@ static inline uint16_t sd_res_to_resv_status(int res)
 }
 
 int ns_resv_admit(struct nofuse_queue *ep, struct ep_qe *qe, bool write);
+void ns_resv_load(struct nofuse_namespace *ns);
 bool is_resv_cmd(int opcode);
 int handle_resv_complete(struct nofuse_queue *ep, struct ep_qe *qe);
 
