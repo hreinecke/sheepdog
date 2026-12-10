@@ -871,6 +871,34 @@ int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
 }
 
 /*
+ * Look up the VDI 'dog nvme' stores the keys of 'hostnqn' in.  It shares
+ * the name space with all other VDIs, and the data_vdi_id[] of anything
+ * but a member VDI must not be taken for key records: treat a VDI of
+ * that name which isn't one like no host VDI at all.  Only the flags are
+ * read, the keys are read as needed.
+ */
+static int lookup_host_vdi(const char *hostnqn, uint32_t *vid)
+{
+	uint32_t vdi_flags;
+	int ret;
+
+	ret = lookup_vdi_name(hostnqn, 0, vid);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
+	ret = sd_read_object(vid_to_vdi_oid(*vid), (char *)&vdi_flags,
+			     sizeof(vdi_flags),
+			     offsetof(struct sd_inode_header, vdi_flags));
+	if (ret != SD_RES_SUCCESS)
+		return ret;
+	if (!(vdi_flags & SD_VDI_FLAG_MEMBER)) {
+		sd_warn("VDI %"PRIx32" named %s is no host VDI, ignoring it",
+			*vid, hostnqn);
+		return SD_RES_NO_VDI;
+	}
+	return SD_RES_SUCCESS;
+}
+
+/*
  * Read the keys 'dog nvme' stored in the VDI of 'hostnqn' whose protocol
  * starts with 'prefix', skipping the expired and revoked ones, into a new
  * array *keys, which the caller frees.  Return their number, or -EIO.
@@ -890,7 +918,7 @@ static int read_host_keys(const char *hostnqn, const char *prefix,
 	int ret;
 
 	*keys = NULL;
-	ret = lookup_vdi_name(hostnqn, 0, &vid);
+	ret = lookup_host_vdi(hostnqn, &vid);
 	if (ret == SD_RES_NO_VDI)
 		return 0;
 	if (ret != SD_RES_SUCCESS) {
@@ -1087,70 +1115,37 @@ size_t format_host_disc_log(const char *hostnqn,
 	return cur;
 }
 
+/*
+ * Check whether 'hostnqn' may connect to 'subsys'. *has_host_vdi is set if
+ * the host has a host VDI.  That alone doesn't mean it may authenticate:
+ * the VDI also holds the retained TLS PSKs of the host.
+ */
 int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
-			 struct sd_inode **host_inode)
+			bool *has_host_vdi)
 {
 	bool allowed = false;
 	int num_allowed_hosts = 0, ret;
 
+	*has_host_vdi = false;
 	num_allowed_hosts = nofuse_check_allowed_hosts(subsys, hostnqn,
 						       &allowed);
 	if (allowed) {
 		uint32_t vid;
 
-		ret = lookup_vdi_name(hostnqn, 0, &vid);
+		ret = lookup_host_vdi(hostnqn, &vid);
 		if (ret == SD_RES_NO_VDI) {
-			/* no inode if authentication is not configured */
+			/* no host VDI if authentication is not configured */
 			ret = SD_RES_SUCCESS;
-		} else if (ret == SD_RES_SUCCESS) {
-			struct sd_inode *inode = xmalloc(sizeof(*inode));
-
-			ret = sd_read_object(vid_to_vdi_oid(vid), (char *)inode,
-					     sizeof(*inode), 0);
-			if (ret != SD_RES_SUCCESS) {
-				sd_warn("failed to read host inode %"PRIx32
-					": %s", vid, sd_strerror(ret));
-				free(inode);
-			} else if (host_inode)
-				*host_inode = inode;
-		}
+		} else if (ret == SD_RES_SUCCESS)
+			*has_host_vdi = true;
+		else
+			sd_warn("failed to look up host %s: %s", hostnqn,
+				sd_strerror(ret));
 	} else
 		ret = SD_RES_NO_VDI;
 	if (!num_allowed_hosts)
 		ret = SD_RES_SUCCESS;
 	return ret;
-}
-
-const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
-				 const char *hostnqn,
-				 const char *subsysnqn,
-				 uint8_t *shash_id,
-				 size_t *key_len)
-{
-	unsigned int num_entries, i;
-	struct nvme_psk_data *psk;
-	uint8_t *key = NULL;
-
-	num_entries = sizeof(inode->data_vdi_id) /
-		sizeof(struct nvme_psk_data);
-	psk = (struct nvme_psk_data *)inode->data_vdi_id;
-	for (i = 0; i < num_entries; i++, psk++) {
-		if (!strlen(psk->protocol))
-			break;
-		if ((psk->flags & NVME_PSK_FLAG_EXPIRED) ||
-		    (psk->flags & NVME_PSK_FLAG_REVOKED))
-			continue;
-		if (sscanf(psk->protocol, "DHHC-1:%02hhx", shash_id) != 1)
-			continue;
-		if (strlen(hostnqn) && strcmp(hostnqn, psk->hostnqn))
-			continue;
-		if (strlen(subsysnqn) && strcmp(subsysnqn, psk->subsysnqn))
-			continue;
-		key = psk->key;
-		*key_len = psk->key_len;
-		break;
-	}
-	return key;
 }
 
 static void copy_dhchap_key(struct nofuse_dhchap_key *key,

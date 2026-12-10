@@ -24,10 +24,12 @@ int connect_queue(struct nofuse_queue *ep, uint16_t cntlid,
 		  const char *hostnqn, const char *subsysnqn)
 {
 	struct nofuse_ctrl *ctrl = NULL;
-	struct sd_inode *host_inode = NULL;
+	bool has_host_vdi = false;
 	struct nofuse_subsystem *subsys = NULL;
 	char nqn[MAX_NQN_SIZE + 1];
 	bool is_discovery = false, keep_ref = false;
+	bool has_host_key = false, has_ctrl_key = false;
+	struct nofuse_queue_auth keys;
 	int ret = 0;
 
 	if (!strcmp(subsysnqn, NVME_DISC_SUBSYS_NAME)) {
@@ -80,13 +82,28 @@ int connect_queue(struct nofuse_queue *ep, uint16_t cntlid,
 	}
 
 	if (!is_discovery) {
-		ret = check_allowed_hosts(subsys, hostnqn, &host_inode);
+		ret = check_allowed_hosts(subsys, hostnqn, &has_host_vdi);
 		if (ret != SD_RES_SUCCESS) {
 			sd_err("rejecting host NQN '%s' for subsys '%s': %s",
 			       hostnqn, nqn, sd_strerror(ret));
 			ret = -EPERM;
 			goto out_unlock;
 		}
+	}
+	if (has_host_vdi) {
+		/*
+		 * Whether the host has to authenticate: rather fail the
+		 * connect than let it in without if the keys can't be read.
+		 */
+		ret = read_dhchap_keys(hostnqn, nqn, &keys);
+		if (ret < 0) {
+			sd_err("failed to read the keys of host NQN '%s'",
+			       hostnqn);
+			goto out_unlock;
+		}
+		has_host_key = keys.host_key.len > 0;
+		has_ctrl_key = keys.ctrl_key.len > 0;
+		memset(&keys, 0, sizeof(keys));
 	}
 	sd_debug("Allocating new controller '%s' for '%s'",
 		hostnqn, nqn);
@@ -107,20 +124,9 @@ int connect_queue(struct nofuse_queue *ep, uint16_t cntlid,
 	sd_debug("using %d queues", ctrl->max_queues);
 	ctrl->subsys = subsys;
 	strcpy(ctrl->hostnqn, hostnqn);
-	ctrl->host_inode = host_inode;
-	if (ctrl->host_inode) {
-		uint8_t shash_id;
-		ctrl->host_key = lookup_dhchap_psk(ctrl->host_inode, hostnqn,
-						   nqn, &shash_id,
-						   &ctrl->host_key_len);
-		if (ctrl->host_key)
-			ctrl->host_key_hash = shash_id;
-		ctrl->ctrl_key = lookup_dhchap_psk(ctrl->host_inode, nqn,
-						   hostnqn, &shash_id,
-						   &ctrl->ctrl_key_len);
-		if (ctrl->ctrl_key)
-			ctrl->ctrl_key_hash = shash_id;
-	}
+	ctrl->host_configured = has_host_key || has_ctrl_key;
+	ctrl->host_key = has_host_key;
+	ctrl->ctrl_key = has_ctrl_key;
 	ep->ctrl = ctrl;
 	ctrl->ep[0] = ep;
 	ctrl->num_queues = 1;

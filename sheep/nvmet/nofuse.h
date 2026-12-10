@@ -395,15 +395,20 @@ struct nofuse_ctrl {
 	pthread_mutex_t ctrl_mutex;
 	struct nofuse_subsystem *subsys;
 	char hostnqn[MAX_NQN_SIZE + 1];
-	struct sd_inode *host_inode;
+	/*
+	 * The host has a DH-HMAC-CHAP key for the subsystem, ie may
+	 * authenticate; its VDI may also just hold retained TLS PSKs.
+	 */
+	bool host_configured;
 	struct nofuse_queue *ep[NVMF_NUM_QUEUES + 1];
 	uint32_t ns_changed_log[1024];
-	const uint8_t *host_key;
-	size_t host_key_len;
-	uint8_t host_key_hash;
-	const uint8_t *ctrl_key;
-	size_t ctrl_key_len;
-	uint8_t ctrl_key_hash;
+	/*
+	 * A DH-HMAC-CHAP key of the host resp. the controller was set at
+	 * connect time, so the host has to authenticate.  The keys
+	 * themselves are read again for each authentication.
+	 */
+	bool host_key;
+	bool ctrl_key;
 	int cntlid;
 	int kato;
 	int kato_countdown;
@@ -606,7 +611,7 @@ void subsys_dealloc_cntlid(struct nofuse_subsystem *subsys,
 			   uint16_t cntlid);
 
 int check_allowed_hosts(struct nofuse_subsystem *subsys, const char *hostnqn,
-			struct sd_inode **host_inode);
+			bool *has_host_vdi);
 int nofuse_check_allowed_hosts(struct nofuse_subsystem *subsys,
 			       const char *hostnqn, bool *found);
 size_t format_host_disc_log(const char *hostnqn, uint8_t *disc_log,
@@ -615,11 +620,6 @@ size_t format_host_disc_log(const char *hostnqn, uint8_t *disc_log,
 bool nofuse_node_in_recovery(void);
 unsigned int nofuse_genctr(void);
 
-const uint8_t *lookup_dhchap_psk(struct sd_inode *inode,
-				 const char *hostnqn,
-				 const char *subsysnqn,
-				 uint8_t *shash_id,
-				 size_t *key_len);
 int read_dhchap_keys(const char *hostnqn, const char *subsysnqn,
 		     struct nofuse_queue_auth *auth);
 int get_tls_psk(const char *identity, void **key);

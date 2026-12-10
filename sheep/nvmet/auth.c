@@ -67,7 +67,7 @@ static uint8_t setup_auth(struct nofuse_queue *ep, struct ep_qe *qe, bool reset)
 	int ret = 0;
 	struct nofuse_ctrl *ctrl = ep->ctrl;
 
-	if (!ctrl->host_inode) {
+	if (!ctrl->host_configured) {
 		ctrl_info(ep, "host %s not configured", ctrl->hostnqn);
 		return NVME_AUTH_DHCHAP_FAILURE_FAILED;
 	}
