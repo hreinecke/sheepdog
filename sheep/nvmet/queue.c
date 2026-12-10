@@ -941,6 +941,11 @@ static void _raise_aen(struct nofuse_ctrl *ctrl, int level)
 		}
 		aen_type = "discovery changed";
 		break;
+	case NOFUSE_AER_RESV:
+		if (!(ctrl->aen_masked & NOFUSE_AEN_RESV))
+			ctrl->aen_pending |= NOFUSE_AEN_RESV;
+		aen_type = "reservation log";
+		break;
 	default:
 		return;
 	}
@@ -1019,6 +1024,95 @@ void raise_disc_changed_aen(struct nofuse_subsystem *subsys)
 	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
 		pthread_mutex_lock(&ctrl->ctrl_mutex);
 		_raise_aen(ctrl, NVME_AER_NOTICE_DISC_CHANGED);
+		pthread_mutex_unlock(&ctrl->ctrl_mutex);
+	}
+	sd_mutex_unlock(&subsys->cntlid_mutex);
+}
+
+/* Must be called with ctrl->ctrl_mutex held, like the kernel target */
+static void add_resv_log(struct nofuse_ctrl *ctrl, uint8_t type,
+			 uint32_t nsid)
+{
+	struct nvme_pr_log *log;
+
+	if (++ctrl->resv_log_count == 0)
+		ctrl->resv_log_count = 1;
+	if (ctrl->resv_log_nr == NOFUSE_RESV_LOG_SIZE) {
+		sd_info("ctrl %d: reservation log entry lost, type %u nsid %u",
+			ctrl->cntlid, type, nsid);
+		ctrl->resv_log_lost++;
+		return;
+	}
+	log = &ctrl->resv_log[(ctrl->resv_log_head + ctrl->resv_log_nr) %
+			      NOFUSE_RESV_LOG_SIZE];
+	memset(log, 0, sizeof(*log));
+	log->count = htole64(ctrl->resv_log_count);
+	log->type = type;
+	log->nsid = htole32(nsid);
+	ctrl->resv_log_nr++;
+}
+
+/*
+ * Return the oldest entry of the Reservation Notification log page of
+ * 'ctrl' in 'log', and remove it, or an empty one.  Its count tells the
+ * host how many entries got lost before it, like on a kernel target.
+ */
+int read_resv_log(struct nofuse_ctrl *ctrl, struct nvme_pr_log *log)
+{
+	uint64_t count, next, lost;
+
+	memset(log, 0, sizeof(*log));
+	pthread_mutex_lock(&ctrl->ctrl_mutex);
+	if (ctrl->resv_log_nr) {
+		*log = ctrl->resv_log[ctrl->resv_log_head];
+		ctrl->resv_log_head = (ctrl->resv_log_head + 1) %
+			NOFUSE_RESV_LOG_SIZE;
+		ctrl->resv_log_nr--;
+		count = le64toh(log->count);
+		if (ctrl->resv_log_nr) {
+			next = le64toh(ctrl->resv_log[ctrl->resv_log_head].count);
+			if (next > count)
+				lost = next - count - 1;
+			else
+				lost = UINT64_MAX - count + next - 1;
+		} else
+			lost = ctrl->resv_log_lost;
+		log->count = htole64(count + lost ? count + lost : 1);
+		ctrl->resv_log_lost -= lost;
+		log->nr_pages = MIN(ctrl->resv_log_nr, 255);
+	}
+	/* reading the log page re-enables the AEN */
+	ctrl->aen_masked &= ~NOFUSE_AEN_RESV;
+	pthread_mutex_unlock(&ctrl->ctrl_mutex);
+	return sizeof(*log);
+}
+
+/*
+ * Notify the controllers of the hosts in 'ev' of a change of the
+ * reservation of namespace 'nsid' of 'subsys', unless they masked the
+ * notification (see sheep/resv.c)
+ */
+void raise_resv_aen(struct nofuse_subsystem *subsys, uint32_t nsid,
+		    const struct resv_events *ev)
+{
+	struct nofuse_ctrl *ctrl;
+
+	sd_mutex_lock(&subsys->cntlid_mutex);
+	list_for_each_entry(ctrl, &subsys->ctrl_list, node) {
+		pthread_mutex_lock(&ctrl->ctrl_mutex);
+		for (int i = 0; i < ev->nr; i++) {
+			if (memcmp(ctrl->hostid, ev->ev[i].hostid,
+				   sizeof(ctrl->hostid)))
+				continue;
+			if (nsid <= MAX_NSID &&
+			    ctrl->resv_mask[nsid - 1] & (1 << ev->ev[i].type))
+				continue;
+			sd_debug("subsys %s ctrl %d nsid %u reservation "
+				 "notification %u", subsys->nqn, ctrl->cntlid,
+				 nsid, ev->ev[i].type);
+			add_resv_log(ctrl, ev->ev[i].type, nsid);
+			_raise_aen(ctrl, NOFUSE_AER_RESV);
+		}
 		pthread_mutex_unlock(&ctrl->ctrl_mutex);
 	}
 	sd_mutex_unlock(&subsys->cntlid_mutex);

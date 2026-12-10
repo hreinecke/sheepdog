@@ -516,7 +516,7 @@ void log_vdi_op_resv(const struct sd_req *req, const uint8_t *hostid,
 
 /* NVMe reservations, see resv.c */
 int resv_apply(struct vdi_resv_state *rs, const uint8_t *hostid,
-	       const struct sd_req *req);
+	       const struct sd_req *req, struct resv_events *ev);
 int resv_check(const struct vdi_resv_state *rs, const uint8_t *hostid,
 	       bool write);
 bool resv_is_holder(const struct vdi_resv_state *rs, int i);
@@ -868,6 +868,8 @@ void nvmet_notify_member_change(uint32_t acl);
 void nvmet_notify_vdi_delete(uint32_t vid);
 /* see vdi_resv_drain() */
 int nvmet_resv_drain(uint32_t vid, uint32_t seq, int timeout_ms);
+/* see resv_apply() */
+void nvmet_notify_resv(uint32_t vid, const struct resv_events *ev);
 #endif
 
 #endif

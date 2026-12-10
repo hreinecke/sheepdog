@@ -1270,16 +1270,22 @@ main_fn void vdi_release_acl_busy(const struct node_id *left)
 main_fn int vdi_resv_apply(const struct sd_req *req, const uint8_t *hostid)
 {
 	struct vdi_state_entry *entry;
+	struct resv_events ev = { 0 };
 	int ret = SD_RES_NO_VDI;
 
 	sd_write_lock(&vdi_state_lock);
 	entry = vdi_state_search(&vdi_state_root, req->resv.vid);
 	if (entry)
-		ret = resv_apply(&entry->resv, hostid, req);
+		ret = resv_apply(&entry->resv, hostid, req, &ev);
 	else
 		sd_err("no vdi state entry of %"PRIx32" found",
 		       req->resv.vid);
 	sd_rw_unlock(&vdi_state_lock);
+#ifdef HAVE_NVMET
+	/* every node notifies the hosts connected to its own target */
+	if (ev.nr)
+		nvmet_notify_resv(req->resv.vid, &ev);
+#endif
 	return ret;
 }
 

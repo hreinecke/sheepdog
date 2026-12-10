@@ -86,6 +86,14 @@ extern struct list_head port_linked_list;
 #define MAX_ALIAS_SIZE		64
 
 #define MAX_NSID		SD_MAX_NSID
+/* entries of the Reservation Notification log page of a controller */
+#define NOFUSE_RESV_LOG_SIZE	64
+/*
+ * ctrl->aen_pending bit of a Reservation Log Page Available AEN, which
+ * has no bit in OAES, and _raise_aen() level for it
+ */
+#define NOFUSE_AEN_RESV		(1U << 30)
+#define NOFUSE_AER_RESV		0x100
 #define MAX_ANAGRPID		64
 
 #define PAGE_SIZE		4096
@@ -436,6 +444,17 @@ struct nofuse_ctrl {
 	bool ctrl_key;
 	/* the Host Identifier, which reservations go by */
 	uuid_t hostid;
+	/*
+	 * The Reservation Notification log page, a FIFO of the entries
+	 * not read yet, and the Reservation Notification Mask of each
+	 * NSID, see raise_resv_aen().  Guarded by ctrl_mutex.
+	 */
+	struct nvme_pr_log resv_log[NOFUSE_RESV_LOG_SIZE];
+	unsigned int resv_log_head;
+	unsigned int resv_log_nr;
+	uint64_t resv_log_count;
+	uint64_t resv_log_lost;
+	uint8_t resv_mask[MAX_NSID];
 	int cntlid;
 	int kato;
 	int kato_countdown;
@@ -518,6 +537,9 @@ void raise_aen(const char *subsysnqn, uint16_t cntlid, int level);
 void raise_ns_changed_aen(struct nofuse_subsystem *subsys, uint32_t nsid);
 void raise_ana_changed_aen(struct nofuse_subsystem *subsys);
 void raise_disc_changed_aen(struct nofuse_subsystem *subsys);
+void raise_resv_aen(struct nofuse_subsystem *subsys, uint32_t nsid,
+		    const struct resv_events *ev);
+int read_resv_log(struct nofuse_ctrl *ctrl, struct nvme_pr_log *log);
 
 void get_random_bytes(uint8_t *bytes, uint32_t len);
 int auth_gen_session_key(struct nofuse_queue_auth *auth,

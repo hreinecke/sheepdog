@@ -481,6 +481,15 @@ struct vdi_resv_state {
 	struct vdi_resv_registrant reg[SD_MAX_RESV_REGISTRANTS];
 };
 
+/* the notifications of the hosts a reservation change causes */
+struct resv_events {
+	int nr;
+	struct {
+		uint8_t hostid[16];
+		uint8_t type;	/* NVMe Reservation Notification Log Page Type */
+	} ev[2 * SD_MAX_RESV_REGISTRANTS];
+};
+
 struct vdi_state {
 	uint32_t vid;
 	uint8_t nr_copies;

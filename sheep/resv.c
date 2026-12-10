@@ -34,6 +34,12 @@
  * of the preempted hosts gets to the VDI any more.  vdi_resv_state.seq
  * counts the changes of the state for that.
  *
+ * A change may have to be notified to hosts (Reservation Notification log
+ * page and AEN): resv_apply() returns the notifications, the same on every
+ * node, and each node hands them to its own NVMe target, which notifies the
+ * controllers of the hosts connected to it (nvmet_notify_resv()).  When the
+ * NVMe target sends them follows the kernel target.
+ *
  * Reservations don't persist through a power loss (PTPL): the state is in
  * memory only, and lost when all nodes stop.
  */
@@ -66,6 +72,26 @@ bool resv_is_holder(const struct vdi_resv_state *rs, int i)
 	return resv_all_regs(rs->rtype) || i == rs->holder;
 }
 
+static void resv_notify(struct resv_events *ev, const uint8_t *hostid,
+			uint8_t type)
+{
+	if (ev->nr >= ARRAY_SIZE(ev->ev))
+		return;
+	memcpy(ev->ev[ev->nr].hostid, hostid, 16);
+	ev->ev[ev->nr].type = type;
+	ev->nr++;
+}
+
+/* The reservation is released: notify the registrants but 'hostid' */
+static void resv_notify_released(const struct vdi_resv_state *rs,
+				 struct resv_events *ev, const uint8_t *hostid)
+{
+	for (int i = 0; i < rs->nr_regs; i++)
+		if (memcmp(rs->reg[i].hostid, hostid, 16))
+			resv_notify(ev, rs->reg[i].hostid,
+				    NVME_PR_LOG_RESERVATION_RELEASED);
+}
+
 static int resv_add(struct vdi_resv_state *rs, const uint8_t *hostid,
 		    uint64_t rkey)
 {
@@ -81,9 +107,13 @@ static int resv_add(struct vdi_resv_state *rs, const uint8_t *hostid,
  * Unregister registrant 'i'.  The reservation of the holder goes away with
  * it, except for the 'all registrants' types, which the others keep holding.
  */
-static void resv_remove(struct vdi_resv_state *rs, int i)
+static void resv_remove(struct vdi_resv_state *rs, int i,
+			struct resv_events *ev)
 {
 	bool holder = resv_is_holder(rs, i);
+	uint8_t rtype = rs->rtype, hostid[16];
+
+	memcpy(hostid, rs->reg[i].hostid, sizeof(hostid));
 
 	memmove(&rs->reg[i], &rs->reg[i + 1],
 		(rs->nr_regs - i - 1) * sizeof(rs->reg[0]));
@@ -99,21 +129,31 @@ static void resv_remove(struct vdi_resv_state *rs, int i)
 		rs->holder = 0;
 	} else if (rs->rtype && i < rs->holder)
 		rs->holder--;
+
+	if (holder && (rtype == NVME_PR_WRITE_EXCLUSIVE_REG_ONLY ||
+		       rtype == NVME_PR_EXCLUSIVE_ACCESS_REG_ONLY))
+		resv_notify_released(rs, ev, hostid);
 }
 
 /*
- * Unregister the registrants with key 'prkey', except 'keep' if it isn't
- * -1.  Returns how many.
+ * Preempt the registrants with key 'prkey', except 'keep' if it isn't NULL,
+ * for the host 'sender'.  Returns how many.
  */
 static int resv_remove_by_key(struct vdi_resv_state *rs, uint64_t prkey,
-			      const uint8_t *keep)
+			      const uint8_t *keep, const uint8_t *sender,
+			      struct resv_events *ev)
 {
+	uint8_t hostid[16];
 	int nr = 0;
 
 	for (int i = 0; i < rs->nr_regs;) {
 		if (rs->reg[i].rkey == prkey &&
 		    (!keep || memcmp(rs->reg[i].hostid, keep, 16))) {
-			resv_remove(rs, i);
+			memcpy(hostid, rs->reg[i].hostid, sizeof(hostid));
+			resv_remove(rs, i, ev);
+			if (memcmp(hostid, sender, 16))
+				resv_notify(ev, hostid,
+					    NVME_PR_LOG_REGISTRATION_PREEMPTED);
 			nr++;
 		} else
 			i++;
@@ -128,7 +168,7 @@ static void resv_set_holder(struct vdi_resv_state *rs, int i, uint8_t rtype)
 }
 
 static int resv_register(struct vdi_resv_state *rs, const uint8_t *hostid,
-			 const struct sd_req *req)
+			 const struct sd_req *req, struct resv_events *ev)
 {
 	int i = resv_find(rs, hostid);
 
@@ -142,7 +182,7 @@ static int resv_register(struct vdi_resv_state *rs, const uint8_t *hostid,
 		if (i < 0 ||
 		    (!req->resv.iekey && rs->reg[i].rkey != req->resv.crkey))
 			return SD_RES_RESV_CONFLICT;
-		resv_remove(rs, i);
+		resv_remove(rs, i, ev);
 		return SD_RES_SUCCESS;
 	case NVME_PR_REGISTER_ACT_REPLACE:
 		if (i >= 0) {
@@ -167,26 +207,33 @@ static int resv_register(struct vdi_resv_state *rs, const uint8_t *hostid,
  * sending it holds the reservation (NVMe Base Specification 2.1, 8.1.22.7)
  */
 static int resv_preempt(struct vdi_resv_state *rs, int i, uint8_t rtype,
-			uint64_t prkey)
+			uint64_t prkey, struct resv_events *ev)
 {
-	uint8_t hostid[16];
+	uint8_t hostid[16], old_rtype = rs->rtype;
 
 	memcpy(hostid, rs->reg[i].hostid, sizeof(hostid));
 
 	if (!rs->rtype)
-		return resv_remove_by_key(rs, prkey, NULL) ?
+		return resv_remove_by_key(rs, prkey, NULL, hostid, ev) ?
 			SD_RES_SUCCESS : SD_RES_RESV_CONFLICT;
 
 	if (resv_all_regs(rs->rtype)) {
 		if (prkey)
-			return resv_remove_by_key(rs, prkey, NULL) ?
+			return resv_remove_by_key(rs, prkey, NULL, hostid,
+						  ev) ?
 				SD_RES_SUCCESS : SD_RES_RESV_CONFLICT;
 		/* take over the reservation, and unregister all others */
 		for (int j = 0; j < rs->nr_regs;) {
-			if (memcmp(rs->reg[j].hostid, hostid, 16))
-				resv_remove(rs, j);
-			else
+			uint8_t other[16];
+
+			if (!memcmp(rs->reg[j].hostid, hostid, 16)) {
 				j++;
+				continue;
+			}
+			memcpy(other, rs->reg[j].hostid, sizeof(other));
+			resv_remove(rs, j, ev);
+			resv_notify(ev, other,
+				    NVME_PR_LOG_REGISTRATION_PREEMPTED);
 		}
 		resv_set_holder(rs, resv_find(rs, hostid), rtype);
 		return SD_RES_SUCCESS;
@@ -198,19 +245,21 @@ static int resv_preempt(struct vdi_resv_state *rs, int i, uint8_t rtype,
 		 * would end it.
 		 */
 		resv_set_holder(rs, i, rtype);
-		resv_remove_by_key(rs, prkey, hostid);
+		resv_remove_by_key(rs, prkey, hostid, hostid, ev);
 		resv_set_holder(rs, resv_find(rs, hostid), rtype);
+		if (old_rtype != rtype)
+			resv_notify_released(rs, ev, hostid);
 		return SD_RES_SUCCESS;
 	}
 
 	if (!prkey)
 		return SD_RES_INVALID_PARMS;
-	return resv_remove_by_key(rs, prkey, NULL) ?
+	return resv_remove_by_key(rs, prkey, NULL, hostid, ev) ?
 		SD_RES_SUCCESS : SD_RES_RESV_CONFLICT;
 }
 
 static int resv_acquire(struct vdi_resv_state *rs, int i,
-			const struct sd_req *req)
+			const struct sd_req *req, struct resv_events *ev)
 {
 	uint8_t rtype = req->resv.rtype;
 
@@ -230,25 +279,35 @@ static int resv_acquire(struct vdi_resv_state *rs, int i,
 		 * the target waits for them to complete, see the top of the
 		 * file.
 		 */
-		return resv_preempt(rs, i, rtype, req->resv.nkey);
+		return resv_preempt(rs, i, rtype, req->resv.nkey, ev);
 	default:
 		return SD_RES_INVALID_PARMS;
 	}
 }
 
 static int resv_release(struct vdi_resv_state *rs, int i,
-			const struct sd_req *req)
+			const struct sd_req *req, struct resv_events *ev)
 {
+	uint8_t hostid[16];
+
+	memcpy(hostid, rs->reg[i].hostid, sizeof(hostid));
 	switch (req->resv.action) {
 	case NVME_PR_RELEASE_ACT_RELEASE:
 		if (!resv_is_holder(rs, i))
 			return SD_RES_SUCCESS;
 		if (rs->rtype != req->resv.rtype)
 			return SD_RES_RESV_CONFLICT;
+		if (rs->rtype != NVME_PR_WRITE_EXCLUSIVE &&
+		    rs->rtype != NVME_PR_EXCLUSIVE_ACCESS)
+			resv_notify_released(rs, ev, hostid);
 		rs->rtype = 0;
 		rs->holder = 0;
 		return SD_RES_SUCCESS;
 	case NVME_PR_RELEASE_ACT_CLEAR:
+		for (int j = 0; j < rs->nr_regs; j++)
+			if (memcmp(rs->reg[j].hostid, hostid, 16))
+				resv_notify(ev, rs->reg[j].hostid,
+					    NVME_PR_LOG_RESERVATION_PREEMPTED);
 		memset(rs->reg, 0, sizeof(rs->reg));
 		rs->nr_regs = 0;
 		rs->rtype = 0;
@@ -263,18 +322,19 @@ static int resv_release(struct vdi_resv_state *rs, int i,
  * Apply the reservation command 'req' of the host 'hostid' to 'rs'.  Runs on
  * every node in the same order, see the top of the file.  Returns
  * SD_RES_SUCCESS, SD_RES_RESV_CONFLICT, SD_RES_INVALID_PARMS for an invalid
- * field, or SD_RES_RESV_FULL.
+ * field, or SD_RES_RESV_FULL.  The notifications of the hosts go to '*ev'.
  */
 int resv_apply(struct vdi_resv_state *rs, const uint8_t *hostid,
-	       const struct sd_req *req)
+	       const struct sd_req *req, struct resv_events *ev)
 {
 	struct vdi_resv_state old = *rs;
 	bool gen = false;
 	int i, ret;
 
+	ev->nr = 0;
 	switch (req->resv.op) {
 	case SD_RESV_REGISTER:
-		ret = resv_register(rs, hostid, req);
+		ret = resv_register(rs, hostid, req, ev);
 		gen = true;
 		break;
 	case SD_RESV_ACQUIRE:
@@ -289,10 +349,10 @@ int resv_apply(struct vdi_resv_state *rs, const uint8_t *hostid,
 		if (i < 0 || rs->reg[i].rkey != req->resv.crkey)
 			return SD_RES_RESV_CONFLICT;
 		if (req->resv.op == SD_RESV_ACQUIRE) {
-			ret = resv_acquire(rs, i, req);
+			ret = resv_acquire(rs, i, req, ev);
 			gen = req->resv.action != NVME_PR_ACQUIRE_ACT_ACQUIRE;
 		} else {
-			ret = resv_release(rs, i, req);
+			ret = resv_release(rs, i, req, ev);
 			gen = req->resv.action == NVME_PR_RELEASE_ACT_CLEAR;
 		}
 		break;
@@ -303,6 +363,7 @@ int resv_apply(struct vdi_resv_state *rs, const uint8_t *hostid,
 	if (ret != SD_RES_SUCCESS) {
 		/* a failed command changes nothing */
 		*rs = old;
+		ev->nr = 0;
 		return ret;
 	}
 	if (gen)

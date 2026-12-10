@@ -96,6 +96,7 @@ enum nofuse_event_type {
 	NOFUSE_EVENT_MEMBER_CHANGE,
 	NOFUSE_EVENT_SUBSYS_REMOVE,
 	NOFUSE_EVENT_VDI_DELETE,
+	NOFUSE_EVENT_RESV,
 };
 
 /* Queued via nvmet_notify_acl_change(), drained by nofuse_main()'s loop. */
@@ -108,6 +109,8 @@ struct nofuse_event {
 	uint32_t vid;
 	uint32_t old_acl;
 	uint32_t new_acl;
+	/* NOFUSE_EVENT_RESV */
+	struct resv_events resv;
 };
 
 static int subsys_cmp(const struct nofuse_subsystem *a,
@@ -1571,6 +1574,49 @@ void nvmet_notify_vdi_delete(uint32_t vid)
 		free(ev);
 }
 
+/*
+ * Notify the hosts connected to this node of a change of the reservation
+ * of VDI 'vid', see resv_apply().  Called from the main thread, which
+ * mustn't wait for the locks of the controllers.
+ */
+void nvmet_notify_resv(uint32_t vid, const struct resv_events *resv)
+{
+	struct nofuse_event *ev;
+
+	if (!this_ctx)
+		return;
+
+	ev = xzalloc(sizeof(*ev));
+	ev->type = NOFUSE_EVENT_RESV;
+	ev->vid = vid;
+	ev->resv = *resv;
+
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
+}
+
+static void process_resv_event(struct nofuse_event *ev)
+{
+	struct nofuse_namespace *ns, **found = NULL;
+	int nr = 0;
+
+	sd_mutex_lock(&this_ctx->ns_lock);
+	rb_for_each_entry(ns, &this_ctx->ns_root, rb) {
+		if (ns->vid != ev->vid)
+			continue;
+		refcount_inc(&ns->refcnt);
+		found = xrealloc(found, (nr + 1) * sizeof(*found));
+		found[nr++] = ns;
+	}
+	sd_mutex_unlock(&this_ctx->ns_lock);
+
+	for (int i = 0; i < nr; i++) {
+		raise_resv_aen(found[i]->subsys, found[i]->nsid, &ev->resv);
+		put_namespace(found[i]);
+	}
+	free(found);
+}
+
 void nvmet_notify_recovery_change(bool recovery)
 {
 	if (!this_ctx)
@@ -2005,6 +2051,10 @@ static void process_nofuse_event(struct nofuse_event *ev)
 	case NOFUSE_EVENT_VDI_DELETE:
 		sd_debug("process 'VDI DELETE' event");
 		process_vdi_delete_event(ev);
+		break;
+	case NOFUSE_EVENT_RESV:
+		sd_debug("process 'RESV' event");
+		process_resv_event(ev);
 		break;
 	default:
 		sd_warn("Unhandled event %d", ev->type);

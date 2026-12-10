@@ -91,6 +91,48 @@ static int handle_property_get(struct nofuse_queue *ep, struct ep_qe *qe,
 	return 0;
 }
 
+#define NOFUSE_RESV_MASK_ALL \
+	(1 << NVME_PR_NOTIFY_BIT_REG_PREEMPTED | \
+	 1 << NVME_PR_NOTIFY_BIT_RESV_RELEASED | \
+	 1 << NVME_PR_NOTIFY_BIT_RESV_PREEMPTED)
+
+/* Whether 'nsid' is a namespace of the controller of 'ep' */
+static bool valid_nsid(struct nofuse_queue *ep, uint32_t nsid)
+{
+	struct nofuse_namespace *ns;
+
+	if (!nsid || nsid > MAX_NSID)
+		return false;
+	ns = lookup_namespace(ep->ctrl, nsid);
+	if (!ns)
+		return false;
+	put_namespace(ns);
+	return true;
+}
+
+/*
+ * Reservation Notification Mask feature, of each namespace for the
+ * controller (see raise_resv_aen()), or of all with NSID FFFFFFFFh
+ */
+static int set_resv_mask(struct nofuse_queue *ep, struct ep_qe *qe,
+			 uint32_t nsid, uint32_t mask)
+{
+	struct nofuse_ctrl *ctrl = ep->ctrl;
+
+	if (mask & ~NOFUSE_RESV_MASK_ALL)
+		return NVME_SC_INVALID_FIELD;
+	if (nsid != NVME_NSID_ALL && !valid_nsid(ep, nsid))
+		return NVME_SC_INVALID_FIELD;
+	pthread_mutex_lock(&ctrl->ctrl_mutex);
+	if (nsid == NVME_NSID_ALL)
+		memset(ctrl->resv_mask, mask, sizeof(ctrl->resv_mask));
+	else
+		ctrl->resv_mask[nsid - 1] = mask;
+	pthread_mutex_unlock(&ctrl->ctrl_mutex);
+	qe->resp.result.u32 = htole32(mask);
+	return 0;
+}
+
 static int handle_set_features(struct nofuse_queue *ep, struct ep_qe *qe,
 			       struct nvme_command *cmd)
 {
@@ -123,6 +165,9 @@ static int handle_set_features(struct nofuse_queue *ep, struct ep_qe *qe,
 	case NVME_FEAT_KATO:
 		/* cdw11 / kato is in msecs */
 		ep->ctrl->kato = cdw11 / ep->kato_interval;
+		break;
+	case NVME_FEAT_RESV_MASK:
+		ret = set_resv_mask(ep, qe, le32toh(cmd->common.nsid), cdw11);
 		break;
 	default:
 		ret = NVME_SC_FEATURE_NOT_CHANGEABLE;
@@ -195,6 +240,22 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 			break;
 		}
 		break;
+	case NVME_FEAT_RESV_MASK: {
+		uint32_t nsid = le32toh(cmd->common.nsid);
+
+		if (!valid_nsid(ep, nsid))
+			return NVME_SC_INVALID_FIELD;
+		/* saveable no, namespace specific and changeable yes */
+		if (sel == 3)
+			result = 6;
+		else if (sel != 1) {
+			pthread_mutex_lock(&ep->ctrl->ctrl_mutex);
+			result = ep->ctrl->resv_mask[nsid - 1];
+			pthread_mutex_unlock(&ep->ctrl->ctrl_mutex);
+		}
+		qe->resp.result.u32 = htole32(result);
+		return 0;
+	}
 	default:
 		break;
 	}
@@ -971,11 +1032,23 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 			log_page[NVME_LOG_SMART] = htole32(1);
 			log_page[NVME_LOG_CHANGED_NS] = htole32(1);
 			log_page[NVME_LOG_ANA] = htole32(1);
+			log_page[NVME_LOG_RESERVATION] = htole32(1);
 		} else
 			log_page[NVME_LOG_DISC] = htole32(1);
 
 		log_len = qe->data_len;
 		break;
+	case NVME_LOG_RESERVATION: {
+		struct nvme_pr_log resv_log;
+
+		/* Reservation Notification log, one entry per read */
+		if (ep->ctrl->subsys->type != NVME_NQN_NVM)
+			return NVME_SC_INVALID_LOG_PAGE | NVME_SC_DNR;
+		log_len = read_resv_log(ep->ctrl, &resv_log);
+		log_len = MIN((uint64_t)log_len, qe->data_len);
+		memcpy(qe->data, &resv_log, log_len);
+		break;
+	}
 	case NVME_LOG_SMART:
 		/* SMART Log */
 		log_len = qe->data_len;
@@ -1771,6 +1844,12 @@ int handle_aen(struct nofuse_queue *ep, struct ep_qe *qe)
 		type = NVME_AER_NOTICE_DISC_CHANGED;
 		log_page = NVME_LOG_DISC;
 		ep->ctrl->aen_masked |= NVME_AEN_CFG_DISC_CHANGE;
+	} else if (pending & NOFUSE_AEN_RESV) {
+		/* an I/O command set specific event, see raise_resv_aen() */
+		level = NVME_AER_CSS;
+		type = NVME_AEN_RESV_LOG_PAGE_AVAILABLE;
+		log_page = NVME_LOG_RESERVATION;
+		ep->ctrl->aen_masked |= NOFUSE_AEN_RESV;
 	} else {
 		ctrl_info(ep, "invalid aen %#x", pending);
 		ep->ctrl->aen_masked |= pending;
