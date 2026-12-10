@@ -132,6 +132,11 @@
 #define SD_FLAG_CMD_FUA      0x0200
 /* drop the references of overwritten data_vdi_id entries before returning */
 #define SD_FLAG_CMD_SYNC_RECLAIM 0x0400
+/*
+ * data_vdi_id[] of the inode written to holds no VIDs of data objects,
+ * but the slots of an ACL or the keys of a host: don't count references
+ */
+#define SD_FLAG_CMD_NO_REFCNT 0x0800
 
 /* flags for VDI attribute operations */
 #define SD_FLAG_CMD_CREAT    0x0100

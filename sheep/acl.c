@@ -171,8 +171,10 @@ static int acl_find_slot(const struct acl_table *t, uint32_t vid)
 
 static int acl_write_slot(struct acl_table *t, uint32_t idx, uint32_t vid)
 {
-	int ret = sd_write_object(vid_to_vdi_oid(t->acl), (char *)&vid,
-				  sizeof(vid), data_vid_offset(idx), false);
+	/* the slots are no data object VIDs, see SD_FLAG_CMD_NO_REFCNT */
+	int ret = sd_write_object_fwd(vid_to_vdi_oid(t->acl), (char *)&vid,
+				      sizeof(vid), data_vid_offset(idx),
+				      false, SD_FLAG_CMD_NO_REFCNT);
 
 	if (ret != SD_RES_SUCCESS)
 		sd_err("failed to write slot %"PRIu32" of ACL %"PRIx32": %s",

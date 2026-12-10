@@ -314,7 +314,8 @@ static int nvme_import_psk(int argc, char **argv)
 	ret = dog_write_object(vid_to_vdi_oid(vid), 0,
 			       free_psk, sizeof(*free_psk),
 			       (char *)free_psk - (char *)inode,
-			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT,
+			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT |
+			       SD_FLAG_CMD_NO_REFCNT,
 			       SD_MAX_COPIES, 0, false);
 	if (ret != SD_RES_SUCCESS) {
 		sd_err("failed to update host inode %"PRIx64": %s",
@@ -560,7 +561,8 @@ static int nvme_import_dhchap(int argc, char **argv)
 	ret = dog_write_object(vid_to_vdi_oid(vid), 0,
 			       free_psk, sizeof(*free_psk),
 			       (char *)free_psk - (char *)inode,
-			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT,
+			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT |
+			       SD_FLAG_CMD_NO_REFCNT,
 			       SD_MAX_COPIES, 0, false);
 	if (ret != SD_RES_SUCCESS) {
 		sd_err("failed to update host inode %"PRIx64": %s",
@@ -681,7 +683,8 @@ static int nvme_set_dhchap(int argc, char **argv)
 	}
 	ret = dog_write_object(vid_to_vdi_oid(vid), 0, psk, sizeof(*psk),
 			       (char *)psk - (char *)inode,
-			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT,
+			       SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_TGT |
+			       SD_FLAG_CMD_NO_REFCNT,
 			       SD_MAX_COPIES, 0, false);
 	if (ret != SD_RES_SUCCESS) {
 		sd_err("failed to update host inode %"PRIx64": %s",

@@ -842,6 +842,18 @@ static void async_update_obj_refcnt_done(struct work *work)
 	free(w);
 }
 
+/*
+ * A write to data_vdi_id[] drops the references to the data objects it
+ * overwrites, and reclaims those no longer referenced -- unless the
+ * entries are no VIDs of data objects at all, see SD_FLAG_CMD_NO_REFCNT:
+ * slot N of an ACL would reclaim object N of the VDI it held.
+ */
+static bool counts_data_refs(const struct sd_req *hdr)
+{
+	return is_data_vid_update(hdr) &&
+		!(hdr->flags & SD_FLAG_CMD_NO_REFCNT);
+}
+
 int gateway_write_obj(struct request *req)
 {
 	uint64_t oid = req->rq.obj.oid;
@@ -861,7 +873,7 @@ int gateway_write_obj(struct request *req)
 	if (oid_is_readonly(oid))
 		return SD_RES_READONLY;
 
-	if (is_data_vid_update(hdr)) {
+	if (counts_data_refs(hdr)) {
 		invalidate_other_nodes(oid_to_vid(oid));
 
 		/* read the previous vids to discard their references later */
@@ -891,7 +903,7 @@ int gateway_write_obj(struct request *req)
 	if (ret != SD_RES_SUCCESS)
 		goto out;
 
-	if (is_data_vid_update(hdr)) {
+	if (counts_data_refs(hdr)) {
 		uint64_t offset;
 		int start;
 
