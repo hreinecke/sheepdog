@@ -1856,43 +1856,10 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 
 #define FOR_EACH_VDI(nr, vdis) FOR_EACH_BIT(nr, vdis, SD_NR_VDIS)
 
-/* Returns the number of inodes which couldn't be read */
-static int register_ns_root(struct nofuse_subsystem *subsys,
-			    unsigned long *vdi_inuse,
-			    unsigned long *vdi_deleted)
-{
-	unsigned long vid;
-	struct sd_inode_header *hdr = xmalloc(sizeof(*hdr));
-	int nr_failed = 0;
-
-	FOR_EACH_VDI(vid, vdi_inuse) {
-		uint64_t oid;
-		int ret;
-
-		if (test_bit(vid, vdi_deleted))
-			continue;
-
-		oid = vid_to_vdi_oid(vid);
-		ret = sd_read_object(oid, (char *)hdr, sizeof(*hdr), 0);
-		if (ret != SD_RES_SUCCESS) {
-			sd_debug("Failed to read inode header");
-			nr_failed++;
-			continue;
-		}
-
-		/* this VDI has been deleted, and no need to handle it */
-		if (!strlen(hdr->name))
-			continue;
-		/* We are only interested in VDIs which belong to this ACL */
-		if (vdi_is_acl(hdr) || hdr->acl_id != subsys->id)
-			continue;
-
-		if (register_namespace(subsys, vid) == -EAGAIN)
-			nr_failed++;
-	}
-	free(hdr);
-	return nr_failed;
-}
+struct ns_candidate {
+	uint32_t vid;
+	uint32_t acl_id;
+};
 
 /*
  * Register the subsystems and namespaces of all ACLs.  Inodes which can't
@@ -1900,12 +1867,18 @@ static int register_ns_root(struct nofuse_subsystem *subsys,
  * membership is known, are skipped and rescan_subsystems is set, so the
  * next node change scans again; registering a subsystem or namespace twice
  * is harmless.
+ *
+ * Every inode header is read once: the subsystems are registered on the
+ * way, the VDIs of an ACL once all subsystems are known, since an ACL
+ * may come after its VDIs.
  */
 static int register_subsystems(unsigned int agid)
 {
 	int ret, nr_failed = 0;
 	uint32_t vid;
 	struct sd_inode_header *inode = NULL;
+	struct ns_candidate *ns = NULL;
+	size_t nr_ns = 0, ns_size = 0;
 	struct sd_req req;
 	static DECLARE_BITMAP(vdi_inuse, SD_NR_VDIS);
 	static DECLARE_BITMAP(vdi_deleted, SD_NR_VDIS);
@@ -1959,11 +1932,21 @@ static int register_subsystems(unsigned int agid)
 		}
 
 		/* this VDI has been deleted, and no need to handle it */
-		if (inode->name[0] == '\0')
+		if (inode->name[0] == '\0' || vdi_is_member(inode))
 			continue;
-		/* We are only interested in ACL VDIs */
-		if (!vdi_is_acl(inode))
+		/* A VDI of an ACL, registered once all ACLs are */
+		if (!vdi_is_acl(inode)) {
+			if (!inode->acl_id)
+				continue;
+			if (nr_ns == ns_size) {
+				ns_size = ns_size ? ns_size * 2 : 64;
+				ns = xrealloc(ns, ns_size * sizeof(*ns));
+			}
+			ns[nr_ns].vid = vid;
+			ns[nr_ns].acl_id = inode->acl_id;
+			nr_ns++;
 			continue;
+		}
 
 		uatomic_inc(&genctr);
 
@@ -1984,12 +1967,23 @@ static int register_subsystems(unsigned int agid)
 		subsys->inode = inode;
 		sd_mutex_unlock(&subsys->inode_lock);
 
-		nr_failed += register_ns_root(subsys, vdi_inuse, vdi_deleted);
 		put_subsystem(subsys);
 		inode = NULL;
 	}
-
 	free(inode);
+
+	for (size_t i = 0; i < nr_ns; i++) {
+		struct nofuse_subsystem *subsys;
+
+		subsys = lookup_subsystem_by_id(ns[i].acl_id);
+		if (!subsys)
+			continue;
+		if (register_namespace(subsys, ns[i].vid) == -EAGAIN)
+			nr_failed++;
+		put_subsystem(subsys);
+	}
+	free(ns);
+
 	this_ctx->rescan_subsystems = nr_failed > 0;
 	if (this_ctx->rescan_subsystems)
 		sd_info("%d namespaces could not be registered, scanning again"
