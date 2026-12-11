@@ -24,7 +24,7 @@ for node in $(seq 0 4); do
     docker compose --env-file ${ENV} -f ${SHEEP} up -d sheep${node}
 done
 
-$DOG cluster format -l
+$DOG cluster format -l -U
 [ "${format_only}" ] && exit 0
 $DOG acl create nqn.subsys-1
 $DOG vdi create nqn.ns-1 512M
