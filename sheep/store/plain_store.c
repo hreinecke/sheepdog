@@ -874,14 +874,37 @@ static int default_write_existing(struct store_cache_entry *entry,
 				  const struct siocb *iocb)
 {
 	struct siocb wiocb = *iocb;
+	size_t obj_size;
+	char *buf;
+	int ret;
 
 	if (iocb->cow) {
 		wiocb.buf = (char *)iocb->buf +
 			(iocb->cow_offset - iocb->offset);
 		wiocb.offset = iocb->cow_offset;
 		wiocb.length = iocb->cow_length;
+		return __default_write(entry, &wiocb);
 	}
-	return __default_write(entry, &wiocb);
+
+	/*
+	 * An inode is created with the data up to its last byte which isn't
+	 * zero only (see create_inode_object()), the rest of a new object
+	 * reads as zeros.  So does it of one which exists already, like left
+	 * from a creation which failed.
+	 */
+	obj_size = get_objsize(entry->oid,
+			       get_vdi_object_size(oid_to_vid(entry->oid)));
+	if (!is_vdi_obj(entry->oid) || iocb->offset ||
+	    iocb->length >= obj_size)
+		return __default_write(entry, &wiocb);
+
+	buf = xzalloc(obj_size);
+	memcpy(buf, iocb->buf, iocb->length);
+	wiocb.buf = buf;
+	wiocb.length = obj_size;
+	ret = __default_write(entry, &wiocb);
+	free(buf);
+	return ret;
 }
 
 int default_create_and_write(uint64_t oid, const struct siocb *iocb)

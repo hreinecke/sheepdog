@@ -1867,6 +1867,29 @@ static struct sd_inode *alloc_inode(const struct vdi_iocb *iocb,
 	return new;
 }
 
+/*
+ * Create the inode object of VDI 'vid' from 'inode'.  Most of an inode is
+ * data_vdi_id[] and gref[], which are zero but for the data objects it has,
+ * and a new object reads as zeros where it isn't written: so only send the
+ * inode up to its last 4 KiB block which isn't zero to the replicas,
+ * rather than all of its 12 MB.  The stores fill in the rest with zeros,
+ * also of an object which exists already (see default_write_existing()).
+ */
+static int create_inode_object(uint32_t vid, struct sd_inode *inode)
+{
+	const uint64_t *p = (const uint64_t *)inode;
+	size_t n = sizeof(*inode) / sizeof(*p), len;
+
+	while (n > 0 && !p[n - 1])
+		n--;
+	len = round_up(n * sizeof(*p), 4096);
+	len = MAX(len, SD_INODE_HEADER_SIZE);
+	len = MIN(len, sizeof(*inode));
+
+	return sd_write_object(vid_to_vdi_oid(vid), (char *)inode, len, 0,
+			       true);
+}
+
 /* Create a fresh vdi */
 static int create_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 		      uint32_t new_vid)
@@ -1881,8 +1904,7 @@ static int create_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 		  iocb->nr_copies, new_snapid, new->header.copy_policy,
 		  new->header.store_policy, iocb->block_size_shift);
 
-	ret = sd_write_object(vid_to_vdi_oid(new_vid), (char *)new,
-			      sizeof(*new), 0, true);
+	ret = create_inode_object(new_vid, new);
 	if (ret != SD_RES_SUCCESS)
 		ret = SD_RES_VDI_WRITE;
 
@@ -1945,8 +1967,7 @@ static int clone_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 			  base->gref);
 	/* the flags describe the kind of VDI, so they follow the base */
 	new->header.vdi_flags = base->header.vdi_flags;
-	ret = sd_write_object(vid_to_vdi_oid(new_vid), (char *)new,
-			      sizeof(*new), 0, true);
+	ret = create_inode_object(new_vid, new);
 	if (ret != SD_RES_SUCCESS)
 		ret = SD_RES_VDI_WRITE;
 
@@ -2062,8 +2083,7 @@ static int snapshot_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	new->header.vdi_flags = base->header.vdi_flags;
 	memcpy(new->header.uuid, uuid, sizeof(uuid));
 	copy_resv_record(new, &base->header);
-	ret = sd_write_object(vid_to_vdi_oid(new_vid), (char *)new,
-			      sizeof(*new), 0, true);
+	ret = create_inode_object(new_vid, new);
 	if (ret != SD_RES_SUCCESS)
 		ret = SD_RES_VDI_WRITE;
 
@@ -2159,8 +2179,7 @@ static int rebase_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	new->header.vdi_flags = base->header.vdi_flags;
 	memcpy(new->header.uuid, uuid, sizeof(uuid));
 	copy_resv_record(new, cur);
-	ret = sd_write_object(vid_to_vdi_oid(new_vid), (char *)new,
-			      sizeof(*new), 0, true);
+	ret = create_inode_object(new_vid, new);
 	if (ret != SD_RES_SUCCESS)
 		ret = SD_RES_VDI_WRITE;
 
