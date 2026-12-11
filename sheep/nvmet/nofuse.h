@@ -460,6 +460,11 @@ struct nofuse_ctrl {
 	int cntlid;
 	int kato;
 	int kato_countdown;
+	/*
+	 * When the controller started to go away, ie its commands to quiesce
+	 * (see disconnect_ctrl_queues()); guarded by ctrl_mutex.
+	 */
+	uint64_t quiesce_start;
 	uint16_t num_queues;
 	uint16_t max_queues;
 	uint32_t aen_enabled;
@@ -618,6 +623,16 @@ void put_namespace(struct nofuse_namespace *ns);
 struct nofuse_namespace *qe_get_ns(struct nofuse_queue *ep, struct ep_qe *qe,
 				   uint32_t nsid);
 void qe_put_ns(struct ep_qe *qe);
+uint16_t nvmet_cqt(void);
+
+/*
+ * The queue is going away (see disconnect_queue()): don't submit any more
+ * I/O for its commands, but fail them, so that they quiesce within CQT.
+ */
+static inline bool queue_quiescing(struct nofuse_queue *ep)
+{
+	return uatomic_is_true(&ep->terminate);
+}
 struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 					  uint32_t nsid);
 int lookup_vdi_name(const char *vdiname, uint32_t acl, uint32_t *vid);

@@ -519,6 +519,7 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 		id.anatt = 10;
 		id.anagrpmax = htole32(MAX_ANAGRPID);
 		id.nanagrpid = htole32(MAX_ANAGRPID);
+		id.cqt = htole16(nvmet_cqt());
 	}
 	if (len > sizeof(id))
 		len = sizeof(id);

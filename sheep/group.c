@@ -1827,6 +1827,7 @@ main_fn void sd_leave_handler(const struct sd_node *left,
  */
 static uint64_t lease_deadline;
 static int lease_fenced;
+static unsigned int lease_ttl;
 
 void sys_lease_renewed(uint64_t start, unsigned int ttl)
 {
@@ -1837,8 +1838,19 @@ void sys_lease_renewed(uint64_t start, unsigned int ttl)
 		return;
 	__atomic_store_n(&lease_deadline, start + term - margin,
 			 __ATOMIC_RELEASE);
+	uatomic_set(&lease_ttl, ttl);
 	if (uatomic_xchg(&lease_fenced, 0))
 		sd_notice("lease renewed, serving I/O again");
+}
+
+/*
+ * The term of the lease in seconds, 0 without one: a node cut off from the
+ * lease server refuses I/O at the latest that long after it last could talk
+ * to it, see the NVMe CQT (nvmet_cqt()).
+ */
+unsigned int sys_lease_ttl(void)
+{
+	return uatomic_read(&lease_ttl);
 }
 
 bool sys_lease_expired(void)

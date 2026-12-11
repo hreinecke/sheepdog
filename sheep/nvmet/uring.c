@@ -179,6 +179,13 @@ static void uring_refresh_done(struct nofuse_refresh_waiter *w, int result)
 		container_of(w, struct uring_refresh_ctx, waiter);
 	struct ep_qe *qe = ctx->qe;
 
+	if (result == SD_RES_SUCCESS && queue_quiescing(qe->ep)) {
+		qe->async_status = NVME_SC_CTRL_PATH_ERROR;
+		free(ctx);
+		if (refcount_dec(&qe->async_pending) == 0)
+			uring_complete(qe->ep, qe);
+		return;
+	}
 	if (result != SD_RES_SUCCESS) {
 		ctrl_err(qe->ep, "tag %d VDI %"PRIx32" inode refresh failed: %s",
 			 qe->tag, qe->ns->vid, sd_strerror(result));

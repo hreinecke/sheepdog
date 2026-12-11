@@ -675,6 +675,25 @@ int nvmet_resv_drain(uint32_t vid, uint32_t seq, int timeout_ms)
 	return SD_RES_SUCCESS;
 }
 
+/*
+ * The Commands Quiesce Time of TP4129, in ms: how long after the host has lost
+ * a controller its commands may still be processed.  A host waits for KATO and
+ * then CQT before it retries them on another controller.
+ *
+ * Without a lease nothing bounds that.  With one, a node which has lost the
+ * cluster -- and maybe the host with it -- refuses all I/O once its lease has
+ * expired, which is at most its TTL after it last talked to the lease server
+ * (see sys_lease_expired()).  A node which only lost the host terminates the
+ * controller once it notices, and its commands quiesce well within that, see
+ * disconnect_queue().
+ */
+uint16_t nvmet_cqt(void)
+{
+	uint64_t ms = (uint64_t)sys_lease_ttl() * 1000;
+
+	return ms > UINT16_MAX ? UINT16_MAX : ms;
+}
+
 /* How long nvmet_reset_ctrls() waits for the controllers to go away */
 #define RESET_CTRLS_TIMEOUT_MS 10000
 

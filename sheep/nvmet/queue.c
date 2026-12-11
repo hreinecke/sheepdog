@@ -182,9 +182,34 @@ static void wait_for_pending_io(struct nofuse_queue *ep)
 static void disconnect_queue(struct nofuse_queue *ep)
 {
 	struct nofuse_ctrl *ctrl = ep->ctrl;
+	/* the queue went away on its own, rather than being terminated */
+	bool lost = uatomic_set_true(&ep->terminate);
+	uint64_t start = 0, ms = 0;
 	int qnum = 0;
 
+	/*
+	 * The connection broke, KATO expired, or the host closed it: either
+	 * way the association is gone, so terminate the other queues of the
+	 * controller as well, rather than have them process commands until
+	 * they notice themselves.
+	 */
+	if (ctrl && lost)
+		disconnect_ctrl_queues(ctrl);
+
 	wait_for_pending_io(ep);
+
+	if (ctrl) {
+		pthread_mutex_lock(&ctrl->ctrl_mutex);
+		start = ctrl->quiesce_start;
+		pthread_mutex_unlock(&ctrl->ctrl_mutex);
+	}
+	/* not when only the I/O queues go, see disconnect_ctrl_io_queues() */
+	if (start) {
+		ms = (clock_get_monotonic() - start) / 1000000;
+		if (nvmet_cqt() && ms > nvmet_cqt())
+			ctrl_err(ep, "commands quiesced only after %"PRIu64
+				 " ms, CQT is %u ms", ms, nvmet_cqt());
+	}
 
 	ep->ops->destroy_queue(ep);
 
@@ -206,8 +231,8 @@ static void disconnect_queue(struct nofuse_queue *ep)
 		unsigned int cntlid = ctrl->cntlid;
 
 		sd_mutex_lock(&subsys->cntlid_mutex);
-		sd_debug("ctrl %u qid %d: deleting controller",
-			 cntlid, ep->qid);
+		sd_info("ctrl %u qid %d: deleting controller, commands "
+			"quiesced after %"PRIu64" ms", cntlid, ep->qid, ms);
 		list_del(&ctrl->node);
 		free(ctrl);
 		subsys_dealloc_cntlid(subsys, cntlid);
@@ -848,12 +873,17 @@ void disconnect_ctrl_io_queues(struct nofuse_ctrl *ctrl)
 }
 
 /* Disconnect all controllers of a subsystem which is being removed */
-/* Disconnect all queues of the controller; it goes away with the last one */
+/*
+ * Disconnect all queues of the controller; it goes away with the last one.
+ * Its commands quiesce from now on, see disconnect_queue().
+ */
 void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl)
 {
 	int p;
 
 	pthread_mutex_lock(&ctrl->ctrl_mutex);
+	if (!ctrl->quiesce_start)
+		ctrl->quiesce_start = clock_get_monotonic();
 	for (p = 0; p < NVMF_NUM_QUEUES; p++) {
 		if (ctrl->ep[p])
 			terminate_queue(ctrl->ep[p]);

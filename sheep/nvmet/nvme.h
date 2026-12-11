@@ -297,7 +297,9 @@ struct nvme_id_ctrl {
 	__u8			anacap;
 	__u32			anagrpmax;
 	__u32			nanagrpid;
-	__u8			rsvd352[160];
+	__u8			rsvd352[34];
+	__u16			cqt;
+	__u8			rsvd388[124];
 	__u8			sqes;
 	__u8			cqes;
 	__u16			maxcmd;

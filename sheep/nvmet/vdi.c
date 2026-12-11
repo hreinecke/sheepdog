@@ -75,6 +75,10 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 			old_oid = 0;
 			create = false;
 
+			/* see queue_quiescing() */
+			if (retry && queue_quiescing(ep))
+				return NVME_SC_CTRL_PATH_ERROR;
+
 			sd_mutex_lock(&ns->inode_lock);
 			inode_vid = ns->inode->header.vdi_id;
 			data_vid = sd_inode_get_vid(ns->inode, idx);
@@ -133,6 +137,9 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 			sd_inode_set_vid(ns->inode, idx, inode_vid);
 			sd_mutex_unlock(&ns->inode_lock);
 			for (retry = 0; retry < INODE_MAX_RETRY; retry++) {
+				/* see queue_quiescing() */
+				if (retry && queue_quiescing(ep))
+					return NVME_SC_CTRL_PATH_ERROR;
 				ret = sd_inode_write_vid(ns->inode, idx,
 							 ns->vid,
 							 ns->vid,
