@@ -19,35 +19,120 @@
 #include "nvme.h"
 #include "firmware.h"
 
+/*
+ * Whether CC describes a configuration the controller supports: CAP only
+ * advertises the NVM command set, with 4k pages, round robin arbitration,
+ * and the NVM queue entry sizes for the I/O queues (which a discovery
+ * controller doesn't have; like Linux, don't insist on them being zero).
+ */
+static bool cc_valid(struct nofuse_ctrl *ctrl, uint32_t cc)
+{
+	if (ctrl->subsys->type == NVME_NQN_NVM &&
+	    (((cc >> NVME_CC_IOSQES_SHIFT) & 0xf) != NVME_NVM_IOSQES ||
+	     ((cc >> NVME_CC_IOCQES_SHIFT) & 0xf) != NVME_NVM_IOCQES))
+		return false;
+	if (((cc >> NVME_CC_MPS_SHIFT) & 0xf) != 0 ||
+	    (cc & (7 << NVME_CC_AMS_SHIFT)) != NVME_CC_AMS_RR ||
+	    (cc & NVME_CC_CSS_MASK) != NVME_CC_CSS_NVM)
+		return false;
+	return true;
+}
+
+/*
+ * Act on the transitions of CC.EN and CC.SHN only, as the Linux target does:
+ * - EN 0->1 enables the controller (RDY, or CFS for a bad configuration);
+ * - EN 1->0 is a Controller Level Reset: RDY cleared, SHST left alone;
+ * - SHN 0->non-zero is a shutdown: RDY cleared, shutdown complete;
+ * - SHN non-zero->0 clears the shutdown status again.
+ * Nothing re-enables a controller after a shutdown but a reset (EN 1->0)
+ * followed by EN 0->1, and nothing re-enables one which the target stopped
+ * (see ctrl_stop()). Both shutdown and reset terminate the I/O queues;
+ * the admin queue stays for the host to read CSTS.
+ */
+static void update_cc(struct nofuse_ctrl *ctrl, uint32_t new)
+{
+	uint32_t old;
+	bool teardown = false;
+
+	pthread_mutex_lock(&ctrl->ctrl_mutex);
+	old = ctrl->cc;
+	ctrl->cc = new;
+
+	if ((new & NVME_CC_ENABLE) && !(old & NVME_CC_ENABLE) &&
+	    !ctrl->quiesce_start) {
+		if (cc_valid(ctrl, new))
+			ctrl->csts |= NVME_CSTS_RDY;
+		else
+			ctrl->csts |= NVME_CSTS_CFS;
+	}
+	if (!(new & NVME_CC_ENABLE) && (old & NVME_CC_ENABLE)) {
+		ctrl->csts &= ~(NVME_CSTS_RDY | NVME_CSTS_CFS);
+		teardown = true;
+	}
+	if ((new & NVME_CC_SHN_MASK) && !(old & NVME_CC_SHN_MASK)) {
+		ctrl->csts &= ~NVME_CSTS_RDY;
+		ctrl->csts |= NVME_CSTS_SHST_CMPLT;
+		teardown = true;
+	}
+	if (!(new & NVME_CC_SHN_MASK) && (old & NVME_CC_SHN_MASK))
+		ctrl->csts &= ~NVME_CSTS_SHST_MASK;
+	pthread_mutex_unlock(&ctrl->ctrl_mutex);
+
+	if (teardown)
+		disconnect_ctrl_io_queues(ctrl);
+}
+
+/*
+ * Commands other than Fabrics commands need an enabled and ready controller,
+ * as with nvmet_check_ctrl_status() of the Linux target. A host sending them
+ * before enabling it, or after shutting it down or resetting it, gets a
+ * Command Sequence Error. But when the target stopped the controller (see
+ * ctrl_stop()), the commands still arriving until its queues are gone fail
+ * with a path error, for the host to retry them on another path.
+ */
+static int check_ctrl_status(struct nofuse_queue *ep, struct nvme_command *cmd)
+{
+	struct nofuse_ctrl *ctrl = ep->ctrl;
+	uint64_t cc, csts;
+
+	if (!ctrl) {
+		ctrl_err(ep, "cmd %#x before connect", cmd->common.opcode);
+		return NVME_SC_CMD_SEQ_ERROR | NVME_SC_DNR;
+	}
+	/*
+	 * Not under ctrl_mutex, for every I/O command: a command racing
+	 * with a change of the state might go either way, as it would
+	 * have when arriving a little earlier or later.
+	 */
+	if (uatomic_read(&ctrl->quiesce_start))
+		return NVME_SC_CTRL_PATH_ERROR;
+	cc = uatomic_read(&ctrl->cc);
+	csts = uatomic_read(&ctrl->csts);
+	if (!(cc & NVME_CC_ENABLE) || !(csts & NVME_CSTS_RDY)) {
+		ctrl_err(ep, "cmd %#x while not ready, cc %"PRIx64" csts %"
+			 PRIx64, cmd->common.opcode, cc, csts);
+		return NVME_SC_CMD_SEQ_ERROR | NVME_SC_DNR;
+	}
+	return 0;
+}
+
 static int handle_property_set(struct nofuse_queue *ep, struct ep_qe *qe,
 			       struct nvme_command *cmd)
 {
 	int ret = 0;
 	const char *reg_str = "unknown";
 
+	if (!ep->ctrl)
+		return NVME_SC_CMD_SEQ_ERROR | NVME_SC_DNR;
 	if (cmd->prop_set.offset == NVME_REG_CC) {
 		reg_str = "cc";
-		ep->ctrl->cc = le64toh(cmd->prop_set.value);
-		if (ep->ctrl->cc & NVME_CC_SHN_MASK) {
-			/* Initiate controller shutdown */
-			disconnect_ctrl_io_queues(ep->ctrl);
-			ep->ctrl->csts = NVME_CSTS_SHST_CMPLT;
-		} else {
-			if (ep->ctrl->cc & NVME_CC_ENABLE) {
-				/* Enable controller */
-				ep->ctrl->csts = NVME_CSTS_RDY;
-			} else {
-				/* Initiate a controller reset */
-				disconnect_ctrl_io_queues(ep->ctrl);
-				ep->ctrl->csts = NVME_CSTS_SHST_CMPLT;
-			}
-		}
+		update_cc(ep->ctrl, (uint32_t)le64toh(cmd->prop_set.value));
 	} else
 		ret = NVME_SC_INVALID_FIELD;
 
-	ctrl_info(ep, "nvme_fabrics_type_property_set %x (%s) = %llx",
-		  cmd->prop_set.offset, reg_str, cmd->prop_set.value);
-
+	ctrl_info(ep, "nvme_fabrics_type_property_set %x (%s) = %llx, csts %"
+		  PRIx64, cmd->prop_set.offset, reg_str,
+		  cmd->prop_set.value, ep->ctrl->csts);
 
 	return ret;
 }
@@ -58,9 +143,13 @@ static int handle_property_get(struct nofuse_queue *ep, struct ep_qe *qe,
 	uint64_t value;
 	const char *reg_str = "unknown";
 
+	if (!ep->ctrl)
+		return NVME_SC_CMD_SEQ_ERROR | NVME_SC_DNR;
 	if (cmd->prop_get.offset == NVME_REG_CSTS) {
 		reg_str = "csts";
+		pthread_mutex_lock(&ep->ctrl->ctrl_mutex);
 		value = ep->ctrl->csts;
+		pthread_mutex_unlock(&ep->ctrl->ctrl_mutex);
 	} else if (cmd->prop_get.offset == NVME_REG_CAP) {
 		uint16_t mqes = (NVMF_SQ_DEPTH - 1);
 		uint8_t rdy_timeout = 4; /* 2 seconds */
@@ -71,7 +160,9 @@ static int handle_property_get(struct nofuse_queue *ep, struct ep_qe *qe,
 			((uint64_t)rdy_timeout << 24) | ((uint64_t)css << 37);
 	} else if (cmd->prop_get.offset == NVME_REG_CC) {
 		reg_str = "cc";
+		pthread_mutex_lock(&ep->ctrl->ctrl_mutex);
 		value = ep->ctrl->cc;
+		pthread_mutex_unlock(&ep->ctrl->ctrl_mutex);
 	} else if (cmd->prop_get.offset == NVME_REG_VS) {
 		reg_str = "vs";
 		value = NOFUSE_NVME_VER;
@@ -1794,6 +1885,12 @@ int handle_request(struct nofuse_queue *ep, struct ep_qe *qe,
 	}
 
 	kato_reset_counter(ep->ctrl);
+
+	if (cmd->common.opcode != nvme_fabrics_command) {
+		ret = check_ctrl_status(ep, cmd);
+		if (ret)
+			goto out_rsp;
+	}
 
 	if (cmd->common.opcode == nvme_fabrics_command) {
 		switch (cmd->fabrics.fctype) {

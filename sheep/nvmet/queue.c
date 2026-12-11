@@ -201,7 +201,7 @@ static void disconnect_queue(struct nofuse_queue *ep)
 	 */
 	if (ctrl && lost) {
 		if (ep->qid == 0)
-			disconnect_ctrl_queues(ctrl);
+			disconnect_ctrl_queues(ctrl, CTRL_STOP_FATAL);
 		else
 			disconnect_ctrl_io_queues(ctrl);
 	}
@@ -882,18 +882,55 @@ void disconnect_ctrl_io_queues(struct nofuse_ctrl *ctrl)
 	pthread_mutex_unlock(&ctrl->ctrl_mutex);
 }
 
-/* Disconnect all controllers of a subsystem which is being removed */
 /*
- * Disconnect all queues of the controller; it goes away with the last one.
- * Its commands quiesce from now on, see disconnect_queue().
+ * The target stops the controller: its commands quiesce from now on, see
+ * disconnect_queue(), and CSTS tells why, like a real controller would:
+ * the Fatal Status of a lost association, a Controller Level Reset which
+ * leaves the shutdown status alone, or a completed shutdown when the
+ * subsystem or the node goes away. Commands still arriving until the
+ * queues are gone fail with a path error (see check_ctrl_status()).
+ * Only the first reason counts. Must be called with ctrl_mutex held.
  */
-void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl)
+static void __ctrl_stop(struct nofuse_ctrl *ctrl, enum nofuse_ctrl_stop how)
+{
+	if (ctrl->quiesce_start)
+		return;
+	ctrl->quiesce_start = clock_get_monotonic();
+	ctrl->csts &= ~NVME_CSTS_RDY;
+	switch (how) {
+	case CTRL_STOP_FATAL:
+		/* not after the host shut it down or disabled it itself */
+		if (!(ctrl->csts & NVME_CSTS_SHST_MASK) &&
+		    (ctrl->cc & NVME_CC_ENABLE))
+			ctrl->csts |= NVME_CSTS_CFS;
+		break;
+	case CTRL_STOP_RESET:
+		break;
+	case CTRL_STOP_SHUTDOWN:
+		ctrl->csts &= ~NVME_CSTS_SHST_MASK;
+		ctrl->csts |= NVME_CSTS_SHST_CMPLT;
+		break;
+	}
+	sd_debug("ctrl %u: stopped (%s), csts %"PRIx64, ctrl->cntlid,
+		 how == CTRL_STOP_FATAL ? "fatal" :
+		 how == CTRL_STOP_RESET ? "reset" : "shutdown", ctrl->csts);
+}
+
+void ctrl_stop(struct nofuse_ctrl *ctrl, enum nofuse_ctrl_stop how)
+{
+	pthread_mutex_lock(&ctrl->ctrl_mutex);
+	__ctrl_stop(ctrl, how);
+	pthread_mutex_unlock(&ctrl->ctrl_mutex);
+}
+
+/* Disconnect all queues of the controller; it goes away with the last one */
+void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl,
+			    enum nofuse_ctrl_stop how)
 {
 	int p;
 
 	pthread_mutex_lock(&ctrl->ctrl_mutex);
-	if (!ctrl->quiesce_start)
-		ctrl->quiesce_start = clock_get_monotonic();
+	__ctrl_stop(ctrl, how);
 	for (p = 0; p < NVMF_NUM_QUEUES; p++) {
 		if (ctrl->ep[p])
 			terminate_queue(ctrl->ep[p]);
@@ -901,14 +938,15 @@ void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl)
 	pthread_mutex_unlock(&ctrl->ctrl_mutex);
 }
 
-void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys)
+/* Disconnect all controllers of a subsystem, which is removed or reset */
+void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys,
+			     enum nofuse_ctrl_stop how)
 {
 	struct nofuse_ctrl *ctrl;
 
 	sd_mutex_lock(&subsys->cntlid_mutex);
-	/* The controllers go away with the subsystem */
 	list_for_each_entry(ctrl, &subsys->ctrl_list, node)
-		disconnect_ctrl_queues(ctrl);
+		disconnect_ctrl_queues(ctrl, how);
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
 

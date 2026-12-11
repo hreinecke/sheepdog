@@ -470,6 +470,7 @@ struct nofuse_ctrl {
 	uint32_t aen_enabled;
 	uint32_t aen_masked;
 	uint32_t aen_pending;
+	/* the controller registers, guarded by ctrl_mutex */
 	uint64_t csts;
 	uint64_t cc;
 	bool authenticated;
@@ -591,8 +592,22 @@ void *epoll_queue_thread(void *arg);
 #ifdef HAVE_IO_URING
 void *uring_queue_thread(void *arg);
 #endif
-void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys);
-void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl);
+/*
+ * Why the target stops a controller, which decides what CSTS reports to a
+ * host still reading it, see ctrl_stop()
+ */
+enum nofuse_ctrl_stop {
+	CTRL_STOP_FATAL,	/* association lost: CSTS.CFS */
+	CTRL_STOP_RESET,	/* Controller Level Reset: CSTS.RDY cleared */
+	CTRL_STOP_SHUTDOWN,	/* subsystem or node going away: CSTS.SHST */
+};
+
+void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys,
+			     enum nofuse_ctrl_stop how);
+void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl,
+			    enum nofuse_ctrl_stop how);
+void ctrl_stop(struct nofuse_ctrl *ctrl, enum nofuse_ctrl_stop how);
+void nvmet_shutdown_ctrls(void);
 void disconnect_ctrl_io_queues(struct nofuse_ctrl *ctrl);
 void terminate_stale_ctrls(struct nofuse_subsystem *subsys,
 			   uint16_t cntlid_min, uint16_t cntlid_max);

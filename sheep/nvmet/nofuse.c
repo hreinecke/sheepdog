@@ -734,7 +734,7 @@ int nvmet_reset_ctrls(void)
 
 	sd_mutex_lock(&this_ctx->subsys_lock);
 	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb)
-		disconnect_subsys_ctrls(subsys);
+		disconnect_subsys_ctrls(subsys, CTRL_STOP_RESET);
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 
 	for (ms = 0; (nr = nr_ctrls()) > 0; ms += 10) {
@@ -747,6 +747,29 @@ int nvmet_reset_ctrls(void)
 	}
 	sd_info("reset all controllers");
 	return SD_RES_SUCCESS;
+}
+
+/*
+ * The node shuts down: stop_port() is about to cancel the queues of every
+ * controller, which then go away as if their association was lost. Report
+ * a completed shutdown instead, and fail the commands still arriving until
+ * then with a path error, for the hosts to retry them on another node.
+ */
+void nvmet_shutdown_ctrls(void)
+{
+	struct nofuse_subsystem *subsys;
+	struct nofuse_ctrl *ctrl;
+
+	if (!this_ctx)
+		return;
+	sd_mutex_lock(&this_ctx->subsys_lock);
+	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+		sd_mutex_lock(&subsys->cntlid_mutex);
+		list_for_each_entry(ctrl, &subsys->ctrl_list, node)
+			ctrl_stop(ctrl, CTRL_STOP_SHUTDOWN);
+		sd_mutex_unlock(&subsys->cntlid_mutex);
+	}
+	sd_mutex_unlock(&this_ctx->subsys_lock);
 }
 
 static void free_namespace(struct nofuse_namespace *ns)
@@ -1901,7 +1924,7 @@ static void disconnect_disallowed_ctrls(struct nofuse_subsystem *subsys,
 		sd_info("host '%s' no longer allowed for subsys '%s', "
 			"disconnecting ctrl %u", ctrl->hostnqn,
 			subsys->nqn, ctrl->cntlid);
-		disconnect_ctrl_queues(ctrl);
+		disconnect_ctrl_queues(ctrl, CTRL_STOP_FATAL);
 	}
 	sd_mutex_unlock(&subsys->cntlid_mutex);
 }
@@ -2297,7 +2320,7 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 	uatomic_inc(&genctr);
 
-	disconnect_subsys_ctrls(subsys);
+	disconnect_subsys_ctrls(subsys, CTRL_STOP_SHUTDOWN);
 
 	ev = xzalloc(sizeof(*ev));
 	ev->type = NOFUSE_EVENT_SUBSYS_REMOVE;
@@ -2631,6 +2654,7 @@ out_stop:
 	 */
 out_close:
 	if (port) {
+		nvmet_shutdown_ctrls();
 		stop_port(port);
 		del_port(port);
 	}
