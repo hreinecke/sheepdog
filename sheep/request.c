@@ -293,10 +293,11 @@ void wakeup_requests_on_oid(uint64_t oid)
 /*
  * Wake up the requests sleeping in wait_for_requests_drain().
  *
- * This is called from the main thread every time a request is freed, so the
- * lock is taken only when someone is actually waiting for the drain.
+ * This is called every time a request is freed (on the main thread) and every
+ * time an NVMe command completes (on the queue threads), so the callers take
+ * the lock only when someone is actually waiting for the drain.
  */
-static main_fn void wakeup_drain_waiters(void)
+void wakeup_drain_waiters(void)
 {
 	sd_mutex_lock(&sys->drain_lock);
 	sd_cond_broadcast(&sys->drain_cond);
@@ -306,7 +307,7 @@ static main_fn void wakeup_drain_waiters(void)
 /*
  * Wait until this node has no outstanding request left, that is until every
  * request it has accepted has been processed and its reply has been sent back
- * to the requester.
+ * to the requester, and until every NVMe command on its namespaces is done.
  *
  * 'req' is the request asking for the drain.  It is excluded from the
  * accounting, as are the other drain requests running in parallel, otherwise
@@ -330,8 +331,9 @@ worker_fn int wait_for_requests_drain(const struct request *req, int timeout)
 	sd_mutex_lock(&sys->drain_lock);
 	uatomic_inc(&sys->nr_drain_waiters);
 
-	while ((nr = uatomic_read(&sys->nr_outstanding_reqs)) >
-	       uatomic_read(&sys->nr_drain_reqs)) {
+	while ((nr = uatomic_read(&sys->nr_outstanding_reqs) -
+		     uatomic_read(&sys->nr_drain_reqs) +
+		     uatomic_read(&sys->nr_nvmet_cmds)) > 0) {
 		if (time(NULL) >= deadline) {
 			sd_err("timed out waiting for %d outstanding requests",
 			       nr);

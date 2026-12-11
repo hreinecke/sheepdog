@@ -703,6 +703,19 @@ void put_namespace(struct nofuse_namespace *ns)
 	free_namespace(ns);
 }
 
+/*
+ * Look up namespace 'nsid' for an I/O command, and account the command in
+ * sys->nr_nvmet_cmds until qe_put_ns(): SD_OP_RESET waits for these, too.
+ */
+struct nofuse_namespace *qe_get_ns(struct nofuse_queue *ep, struct ep_qe *qe,
+				   uint32_t nsid)
+{
+	qe->ns = lookup_namespace(ep->ctrl, nsid);
+	if (qe->ns)
+		uatomic_inc(&sys->nr_nvmet_cmds);
+	return qe->ns;
+}
+
 /* Drop the namespace reference of a command, when its tag is released */
 void qe_put_ns(struct ep_qe *qe)
 {
@@ -716,6 +729,9 @@ void qe_put_ns(struct ep_qe *qe)
 	}
 	put_namespace(qe->ns);
 	qe->ns = NULL;
+	uatomic_dec(&sys->nr_nvmet_cmds);
+	if (unlikely(uatomic_read(&sys->nr_drain_waiters) > 0))
+		wakeup_drain_waiters();
 }
 
 /*

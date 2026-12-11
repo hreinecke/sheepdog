@@ -215,6 +215,12 @@ struct system_info {
 	struct sd_cond drain_cond;
 	int nr_drain_waiters;	/* # of requests waiting for the drain */
 	int nr_drain_reqs;	/* # of SD_OP_RESET in nr_outstanding_reqs */
+	/*
+	 * # of NVMe commands in flight on a namespace of this node, which
+	 * aren't in nr_outstanding_reqs: they go through local requests
+	 * (see qe_get_ns()).
+	 */
+	int nr_nvmet_cmds;
 
 	bool gateway_only;
 	bool nosync;
@@ -576,6 +582,7 @@ void wakeup_requests_on_epoch(void);
 void wakeup_requests_on_oid(uint64_t oid);
 void wakeup_all_requests(void);
 int wait_for_requests_drain(const struct request *req, int timeout);
+void wakeup_drain_waiters(void);
 void resume_suspended_recovery(void);
 
 int create_cluster(int port, int64_t zone, int nr_vnodes,

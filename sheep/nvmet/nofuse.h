@@ -372,7 +372,7 @@ struct nofuse_namespace {
 	bool resv_loading;
 	/*
 	 * Held by ns_root (until unregister_namespace() takes it out), by
-	 * each lookup_namespace() caller -- for I/O commands that's qe->ns,
+	 * each lookup_namespace() caller -- for I/O commands through qe_get_ns(),
 	 * dropped by qe_put_ns() when the tag is released -- and by each
 	 * inode refresh read in flight. The last put_namespace() frees it.
 	 */
@@ -615,6 +615,8 @@ void refresh_inode_async(struct nofuse_namespace *ns);
 void refresh_inode_async_wait(struct nofuse_namespace *ns,
 			      struct nofuse_refresh_waiter *w);
 void put_namespace(struct nofuse_namespace *ns);
+struct nofuse_namespace *qe_get_ns(struct nofuse_queue *ep, struct ep_qe *qe,
+				   uint32_t nsid);
 void qe_put_ns(struct ep_qe *qe);
 struct nofuse_namespace *lookup_namespace(struct nofuse_ctrl *ctrl,
 					  uint32_t nsid);

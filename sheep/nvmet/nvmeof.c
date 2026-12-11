@@ -1205,7 +1205,7 @@ static int handle_read(struct nofuse_queue *ep, struct ep_qe *qe,
 	uint32_t nsid = le32toh(cmd->rw.nsid);
 	int status;
 
-	qe->ns = lookup_namespace(ep->ctrl, nsid);
+	qe_get_ns(ep, qe, nsid);
 	if (!qe->ns) {
 		ctrl_err(ep, "invalid nsid %u", nsid);
 		return NVME_SC_INVALID_NS;
@@ -1278,7 +1278,7 @@ static int handle_write(struct nofuse_queue *ep, struct ep_qe *qe,
 	uint32_t cdw12 = le64toh(cmd->common.cdw12);
 	int ret, status;
 
-	qe->ns = lookup_namespace(ep->ctrl, nsid);
+	qe_get_ns(ep, qe, nsid);
 	if (!qe->ns) {
 		ctrl_err(ep, "invalid namespace %d", nsid);
 		status = NVME_SC_INVALID_NS;
@@ -1361,7 +1361,7 @@ static int handle_dsm(struct nofuse_queue *ep, struct ep_qe *qe,
 	uint32_t nsid = le32toh(cmd->dsm.nsid);
 	int ret, status;
 
-	qe->ns = lookup_namespace(ep->ctrl, nsid);
+	qe_get_ns(ep, qe, nsid);
 	if (!qe->ns) {
 		ctrl_err(ep, "dsm: invalid namespace %d", nsid);
 		status = NVME_SC_INVALID_NS;
@@ -1493,7 +1493,7 @@ static int handle_flush(struct nofuse_queue *ep, struct ep_qe *qe,
 	uint32_t nsid = le32toh(cmd->common.nsid);
 	int status;
 
-	qe->ns = lookup_namespace(ep->ctrl, nsid);
+	qe_get_ns(ep, qe, nsid);
 	if (!qe->ns) {
 		ctrl_err(ep, "flush: invalid namespace %d", nsid);
 		return NVME_SC_INVALID_NS;
@@ -1628,7 +1628,7 @@ static int handle_resv(struct nofuse_queue *ep, struct ep_qe *qe,
 	size_t len = cmd->common.opcode == nvme_cmd_resv_release ? 8 : 16;
 	int ret, status;
 
-	qe->ns = lookup_namespace(ep->ctrl, nsid);
+	qe_get_ns(ep, qe, nsid);
 	if (!qe->ns) {
 		ctrl_err(ep, "resv: invalid namespace %d", nsid);
 		status = NVME_SC_INVALID_NS | NVME_SC_DNR;
