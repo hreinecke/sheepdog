@@ -698,6 +698,8 @@ bool is_gateway_op(const struct sd_op_template *op);
 bool is_force_op(const struct sd_op_template *op);
 bool is_logging_op(const struct sd_op_template *op);
 bool has_process_work(const struct sd_op_template *op);
+bool has_prepare_work(const struct sd_op_template *op);
+void do_prepare_work(struct work *work);
 bool has_process_fast(const struct sd_op_template *op);
 void do_process_fast(struct work *work);
 bool has_process_main(const struct sd_op_template *op);

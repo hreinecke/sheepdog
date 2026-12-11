@@ -59,6 +59,15 @@ struct sd_op_template {
 	 * succeed only with an outcome the cluster operation could have had.
 	 */
 	int (*process_fast)(struct request *req);
+
+	/*
+	 * For a cluster operation: run in a worker thread on the local node
+	 * before the cluster operation is queued, ie before the cluster is
+	 * blocked for it, see queue_request().  The cluster operation only
+	 * runs if this returns SD_RES_SUCCESS, else the request fails with
+	 * its result.
+	 */
+	int (*prepare_work)(struct request *req);
 };
 
 /*
@@ -431,8 +440,12 @@ bool get_cluster_uuid(const struct cluster_info *cinfo, uint8_t *uuid)
  * command is in flight anymore once the data is gone.  This node is drained
  * directly, leaving out this request, which would keep an SD_OP_RESET to this
  * node from ever draining it.
+ *
+ * Before the cluster is blocked for the format: a cluster operation queued on
+ * any node -- a reservation an NVMe command waits for, say -- couldn't finish
+ * while it is, and the drain would time out.
  */
-static int cluster_make_fs_work(struct request *req)
+static int cluster_make_fs_prepare(struct request *req)
 {
 	struct vnode_info *vinfo = get_vnode_info();
 	struct sd_node *n;
@@ -489,7 +502,7 @@ static int cluster_make_fs(const struct sd_req *req, struct sd_rsp *rsp,
 	}
 
 #ifdef HAVE_NVMET
-	/* the controllers are reset, see cluster_make_fs_work() */
+	/* the controllers are reset, see cluster_make_fs_prepare() */
 	nvmet_reset_subsystems();
 #endif
 
@@ -1188,7 +1201,7 @@ static int local_flush_and_del(struct request *req)
 static int local_reset(struct request *req)
 {
 #ifdef HAVE_NVMET
-	/* see cluster_make_fs_work() */
+	/* see cluster_make_fs_prepare() */
 	if (req->rq.flags & SD_FLAG_CMD_SUBSYS_RESET)
 		return wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT,
 					       nvmet_subsys_reset_ctrls);
@@ -2168,7 +2181,7 @@ static struct sd_op_template sd_ops[] = {
 		.force = true,
 		.is_admin_op = true,
 #ifdef HAVE_NVMET
-		.process_work = cluster_make_fs_work,
+		.prepare_work = cluster_make_fs_prepare,
 #endif
 		.process_main = cluster_make_fs,
 	},
@@ -2752,6 +2765,18 @@ void do_process_fast(struct work *work)
 	struct request *req = container_of(work, struct request, work);
 
 	req->rp.result = req->op->process_fast(req);
+}
+
+bool has_prepare_work(const struct sd_op_template *op)
+{
+	return op != NULL && !!op->prepare_work;
+}
+
+void do_prepare_work(struct work *work)
+{
+	struct request *req = container_of(work, struct request, work);
+
+	req->rp.result = req->op->prepare_work(req);
 }
 
 bool has_process_work(const struct sd_op_template *op)

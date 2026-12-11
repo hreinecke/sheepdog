@@ -758,7 +758,7 @@ int nvmet_reset_ctrls(void)
 
 /*
  * The same with an NVM Subsystem Reset, before the cluster is formatted
- * (SD_FLAG_CMD_SUBSYS_RESET, see cluster_make_fs_work()): so no command is
+ * (SD_FLAG_CMD_SUBSYS_RESET, see cluster_make_fs_prepare()): so no command is
  * in flight anymore when the format removes the subsystems, see
  * nvmet_reset_subsystems().
  */
@@ -2407,7 +2407,7 @@ int nvmet_unregister_subsystem(uint32_t subsys_id, enum nofuse_ctrl_stop how)
  * stays, but its controllers are reset too, as its NQN changes with the
  * cluster UUID (see disc_nqn()).
  *
- * The controllers have been reset before (see cluster_make_fs_work()), so
+ * The controllers have been reset before (see cluster_make_fs_prepare()), so
  * this only stops those of hosts which connected again in the meantime.
  */
 void nvmet_reset_subsystems(void)

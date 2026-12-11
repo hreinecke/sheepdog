@@ -597,6 +597,30 @@ static main_fn void fast_op_done(struct work *work)
 	queue_cluster_request(req);
 }
 
+static main_fn void prepare_op_done(struct work *work)
+{
+	struct request *req = container_of(work, struct request, work);
+
+	if (req->rp.result != SD_RES_SUCCESS) {
+		sd_err("%s: %s", op_name(req->op), sd_strerror(req->rp.result));
+		put_request(req);
+		return;
+	}
+	queue_cluster_request(req);
+}
+
+/*
+ * Prepare a cluster operation on this node before it blocks the cluster, see
+ * sd_op_template.prepare_work
+ */
+static void queue_prepare_request(struct request *req)
+{
+	sd_debug("%s", op_name(req->op));
+	req->work.fn = do_prepare_work;
+	req->work.done = prepare_op_done;
+	queue_work(sys->io_wqueue, &req->work);
+}
+
 /*
  * Try a cluster operation which only reads on this node first, see
  * sd_op_template.process_fast
@@ -764,6 +788,8 @@ void queue_request(struct request *req)
 		hdr->epoch = sys->cinfo.epoch;
 		if (has_process_fast(req->op))
 			queue_fast_request(req);
+		else if (has_prepare_work(req->op))
+			queue_prepare_request(req);
 		else
 			queue_cluster_request(req);
 	} else {
