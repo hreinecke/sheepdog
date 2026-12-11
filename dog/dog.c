@@ -21,6 +21,17 @@
 #include "util.h"
 #include "sockfd_cache.h"
 
+#ifdef HAVE_GNUTLS
+#include <gnutls/gnutls.h>
+
+/*
+ * Don't initialize gnutls when dog starts, which takes most of the time of
+ * a dog command: the few commands which need it initialize it on first use,
+ * see crypto_init() in lib/crypto-gnutls.c.
+ */
+GNUTLS_SKIP_GLOBAL_INIT
+#endif
+
 #define EPOLL_SIZE 4096
 
 static const char program_name[] = "dog";

@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,25 @@
 #include "base64.h"
 #include "crypto.h"
 
+/*
+ * Initialize gnutls on first use: dog skips the implicit initialization
+ * when gnutls is loaded (GNUTLS_SKIP_GLOBAL_INIT in dog/dog.c), which costs
+ * most of the startup time of every dog command, and only the few commands
+ * dealing with NVMe keys get here.  gnutls_global_init() counts its callers,
+ * so this is harmless where gnutls is initialized already, like in sheep.
+ */
+static void crypto_global_init(void)
+{
+	gnutls_global_init();
+}
+
+static void crypto_init(void)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+	pthread_once(&once, crypto_global_init);
+}
+
 static unsigned char default_hmac(size_t key_len)
 {
 	unsigned char hmac = NVME_HMAC_ALG_NONE;
@@ -58,6 +78,7 @@ static gnutls_mac_algorithm_t select_hmac(int hmac, size_t *hmac_len)
 {
 	gnutls_mac_algorithm_t mac = GNUTLS_MAC_UNKNOWN;
 
+	crypto_init();
 	switch (hmac) {
 	case NVME_HMAC_ALG_SHA2_256:
 		mac = GNUTLS_MAC_SHA256;
@@ -122,6 +143,7 @@ static int derive_retained_key(int hmac, const char *hostnqn,
 	char *pos;
 	int ret;
 
+	crypto_init();
 	if (hmac == NVME_HMAC_ALG_NONE) {
 		memcpy(retained, configured, key_len);
 		return key_len;
@@ -219,6 +241,7 @@ static int derive_tls_key(int version, unsigned char cipher,
 	char *pos;
 	int ret;
 
+	crypto_init();
 	if (key_len > USHRT_MAX)
 		return -EINVAL;
 
@@ -313,6 +336,7 @@ int nvme_gen_dhchap_key(const char *hostnqn, enum nvme_hmac_alg hmac,
 	size_t len;
 	int ret = -ENOMEM;
 
+	crypto_init();
 	switch (hmac) {
 	case NVME_HMAC_ALG_NONE:
 		memcpy(key, secret, key_len);
@@ -361,6 +385,7 @@ static int derive_psk_digest(const char *hostnqn, const char *subsysnqn,
 	size_t hmac_len;
 	int ret;
 
+	crypto_init();
 	psk_ctx = malloc(key_len);
 	if (!psk_ctx)
 		return -ENOMEM;
