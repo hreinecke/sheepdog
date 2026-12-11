@@ -313,12 +313,17 @@ void wakeup_drain_waiters(void)
  * accounting, as are the other drain requests running in parallel, otherwise
  * two concurrent SD_OP_RESETs would wait for each other forever.
  *
- * Note that the drain doesn't stop the node from accepting new requests, so on
- * a node which is kept busy by its clients this can time out.  Return
- * SD_RES_SUCCESS when the node got drained, SD_RES_SYSTEM_ERROR when 'timeout'
+ * While waiting, queue_request() fails new requests with SD_RES_RESET.  Once
+ * the node is drained, 'drained' (if not NULL) runs with that still in force,
+ * so nothing can have started in the meantime, and its result is returned.
+ *
+ * On a node which is kept busy by its clients the drain can time out, as their
+ * requests in flight may take a while.  Return SD_RES_SUCCESS (or the result
+ * of 'drained') when the node got drained, SD_RES_TIMEOUT when 'timeout'
  * seconds elapsed before that happened.
  */
-worker_fn int wait_for_requests_drain(const struct request *req, int timeout)
+worker_fn int wait_for_requests_drain(const struct request *req, int timeout,
+				      int (*drained)(void))
 {
 	/* local requests are not accounted in nr_outstanding_reqs */
 	bool accounted = !req->local;
@@ -347,9 +352,16 @@ worker_fn int wait_for_requests_drain(const struct request *req, int timeout)
 		 */
 		sd_cond_wait_timeout(&sys->drain_cond, &sys->drain_lock, 1);
 	}
+	/*
+	 * Not under drain_lock: the requests and NVMe commands completing
+	 * meanwhile take it to wake us up.
+	 */
+	sd_mutex_unlock(&sys->drain_lock);
+
+	if (ret == SD_RES_SUCCESS && drained)
+		ret = drained();
 
 	uatomic_dec(&sys->nr_drain_waiters);
-	sd_mutex_unlock(&sys->drain_lock);
 
 	if (accounted)
 		uatomic_dec(&sys->nr_drain_reqs);

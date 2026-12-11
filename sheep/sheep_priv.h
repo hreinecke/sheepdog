@@ -581,7 +581,8 @@ int get_zones_nr_from(struct rb_root *nroot);
 void wakeup_requests_on_epoch(void);
 void wakeup_requests_on_oid(uint64_t oid);
 void wakeup_all_requests(void);
-int wait_for_requests_drain(const struct request *req, int timeout);
+int wait_for_requests_drain(const struct request *req, int timeout,
+			    int (*drained)(void));
 void wakeup_drain_waiters(void);
 void resume_suspended_recovery(void);
 
@@ -880,6 +881,8 @@ void nvmet_notify_member_change(uint32_t acl);
 void nvmet_notify_vdi_delete(uint32_t vid);
 /* see vdi_resv_drain() */
 int nvmet_resv_drain(uint32_t vid, uint32_t seq, int timeout_ms);
+/* see local_reset() */
+int nvmet_reset_ctrls(void);
 /* see resv_apply() */
 void nvmet_notify_resv(uint32_t vid, const struct resv_events *ev);
 #endif

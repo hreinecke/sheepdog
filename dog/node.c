@@ -507,8 +507,9 @@ static int do_node_reset(const struct node_id *nid)
 }
 
 /*
- * Wait for the requests a node is working on to complete.  Without an
- * argument, the node dog is talking to is reset.
+ * Wait for the requests a node is working on to complete, and have it reset
+ * its NVMe controllers.  Without an argument, the node dog is talking to is
+ * reset.
  */
 static int node_reset(int argc, char **argv)
 {
@@ -1074,7 +1075,8 @@ static struct subcommand node_cmd[] = {
 	{"stat", NULL, "aprwhT", "show stat information about the node", NULL,
 	 0, node_stat, node_options},
 	{"reset", "[node id]", "aprAhT",
-	 "wait for the outstanding requests of the node to complete", NULL,
+	 "wait for the outstanding requests of the node to complete, "
+	 "then reset its NVMe controllers", NULL,
 	 CMD_NEED_NODELIST, node_reset, node_options},
 	{"log", NULL, "aphT", "show or set log level of the node", node_log_cmd,
 	 CMD_NEED_ROOT|CMD_NEED_ARG, node_log},

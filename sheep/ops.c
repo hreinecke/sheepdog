@@ -1080,13 +1080,19 @@ static int local_flush_and_del(struct request *req)
 #define RESET_DRAIN_TIMEOUT 30 /* seconds */
 
 /*
- * Wait for all the requests this node is working on to complete.  The reply is
- * sent only once the node is drained, so a client can use it as a barrier
- * against every request it, or anybody else, has already sent to this node.
+ * Wait for all the requests this node is working on to complete, and then
+ * reset all the NVMe controllers on it (see nvmet_reset_ctrls()).  The reply is
+ * sent only once that is done, so a client can use it as a barrier against
+ * every request it, or anybody else, has already sent to this node.
  */
 static int local_reset(struct request *req)
 {
-	return wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT);
+#ifdef HAVE_NVMET
+	return wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT,
+				       nvmet_reset_ctrls);
+#else
+	return wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT, NULL);
+#endif
 }
 
 static int local_trace_enable(const struct sd_req *req, struct sd_rsp *rsp,

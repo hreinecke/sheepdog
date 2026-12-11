@@ -371,6 +371,15 @@ static int handle_connect(struct nofuse_queue *ep, struct ep_qe *qe,
 		return NVME_SC_CONNECT_CTRL_BUSY;
 	}
 	/*
+	 * The node is being reset, which resets all controllers (see
+	 * nvmet_reset_ctrls()): without DNR, the host connects again later.
+	 */
+	if (uatomic_read(&sys->nr_drain_waiters) > 0) {
+		ctrl_info(ep, "ctrl %d qid %d: node is being reset",
+			  cntlid, qid);
+		return NVME_SC_CONNECT_CTRL_BUSY;
+	}
+	/*
 	 * SQSIZE is a 0's based value (actual queue depth is sqsize + 1,
 	 * same convention the host side uses to fill it in): ep->qsize,
 	 * and everything that bounds-checks a qe's fixed ep->qes[] index

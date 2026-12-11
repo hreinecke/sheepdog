@@ -675,6 +675,61 @@ int nvmet_resv_drain(uint32_t vid, uint32_t seq, int timeout_ms)
 	return SD_RES_SUCCESS;
 }
 
+/* How long nvmet_reset_ctrls() waits for the controllers to go away */
+#define RESET_CTRLS_TIMEOUT_MS 10000
+
+static int nr_ctrls(void)
+{
+	struct nofuse_subsystem *subsys;
+	struct nofuse_ctrl *ctrl;
+	int nr = 0;
+
+	sd_mutex_lock(&this_ctx->subsys_lock);
+	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+		sd_mutex_lock(&subsys->cntlid_mutex);
+		list_for_each_entry(ctrl, &subsys->ctrl_list, node)
+			nr++;
+		sd_mutex_unlock(&subsys->cntlid_mutex);
+	}
+	sd_mutex_unlock(&this_ctx->subsys_lock);
+	return nr;
+}
+
+/*
+ * A Controller Level Reset of every controller on this node, for SD_OP_RESET:
+ * terminate their associations, and wait for them to go away.  The hosts see
+ * their outstanding commands aborted and connect again, but only once the
+ * reset is over (see handle_connect()).
+ *
+ * This runs once the node is drained, while new requests still fail with
+ * SD_RES_RESET: so none of the commands the hosts retry on another path can
+ * still be in flight here, which is what TP4129 expects of a controller reset.
+ */
+int nvmet_reset_ctrls(void)
+{
+	struct nofuse_subsystem *subsys;
+	int nr, ms;
+
+	if (!this_ctx)
+		return SD_RES_SUCCESS;
+
+	sd_mutex_lock(&this_ctx->subsys_lock);
+	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb)
+		disconnect_subsys_ctrls(subsys);
+	sd_mutex_unlock(&this_ctx->subsys_lock);
+
+	for (ms = 0; (nr = nr_ctrls()) > 0; ms += 10) {
+		if (ms >= RESET_CTRLS_TIMEOUT_MS) {
+			sd_err("%d controllers still connected after reset",
+			       nr);
+			return SD_RES_TIMEOUT;
+		}
+		usleep(10000);
+	}
+	sd_info("reset all controllers");
+	return SD_RES_SUCCESS;
+}
+
 static void free_namespace(struct nofuse_namespace *ns)
 {
 	/*
