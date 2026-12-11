@@ -111,6 +111,8 @@ struct nofuse_event {
 	uint32_t new_acl;
 	/* NOFUSE_EVENT_RESV */
 	struct resv_events resv;
+	/* NOFUSE_EVENT_SUBSYS_REMOVE: the cluster was formatted */
+	bool formatted;
 };
 
 static int subsys_cmp(const struct nofuse_subsystem *a,
@@ -724,7 +726,7 @@ static int nr_ctrls(void)
  * SD_RES_RESET: so none of the commands the hosts retry on another path can
  * still be in flight here, which is what TP4129 expects of a controller reset.
  */
-int nvmet_reset_ctrls(void)
+static int reset_ctrls(enum nofuse_ctrl_stop how)
 {
 	struct nofuse_subsystem *subsys;
 	int nr, ms;
@@ -734,7 +736,7 @@ int nvmet_reset_ctrls(void)
 
 	sd_mutex_lock(&this_ctx->subsys_lock);
 	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb)
-		disconnect_subsys_ctrls(subsys, CTRL_STOP_RESET);
+		disconnect_subsys_ctrls(subsys, how);
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 
 	for (ms = 0; (nr = nr_ctrls()) > 0; ms += 10) {
@@ -747,6 +749,22 @@ int nvmet_reset_ctrls(void)
 	}
 	sd_info("reset all controllers");
 	return SD_RES_SUCCESS;
+}
+
+int nvmet_reset_ctrls(void)
+{
+	return reset_ctrls(CTRL_STOP_RESET);
+}
+
+/*
+ * The same with an NVM Subsystem Reset, before the cluster is formatted
+ * (SD_FLAG_CMD_SUBSYS_RESET, see cluster_make_fs_work()): so no command is
+ * in flight anymore when the format removes the subsystems, see
+ * nvmet_reset_subsystems().
+ */
+int nvmet_subsys_reset_ctrls(void)
+{
+	return reset_ctrls(CTRL_STOP_SUBSYS_RESET);
 }
 
 /*
@@ -1024,11 +1042,15 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 	return ret;
 }
 
-/* Unregister the namespace of VDI 'vid' */
-static int unregister_namespace(uint32_t subsys_id, uint32_t vid)
+/*
+ * Unregister the namespace of VDI 'vid', and unregister this node from the
+ * VDI if 'unlock' -- not after the cluster was formatted, which dropped the
+ * state of all VDIs.
+ */
+static int unregister_namespace(uint32_t subsys_id, uint32_t vid, bool unlock)
 {
 	struct nofuse_namespace *ns, *found = NULL;
-	int ret;
+	int ret = 0;
 
 	sd_debug("unregister VDI %06x", vid);
 	sd_mutex_lock(&this_ctx->ns_lock);
@@ -1046,7 +1068,8 @@ static int unregister_namespace(uint32_t subsys_id, uint32_t vid)
 		sd_warn("namespace of VDI '%06x' not found", vid);
 		return -ENODEV;
 	}
-	ret = register_vdi(ns, true);
+	if (unlock)
+		ret = register_vdi(ns, true);
 	if (ret < 0)
 		sd_warn("Failed to unregister namespace %u", ns->nsid);
 
@@ -1841,7 +1864,7 @@ static void process_acl_event(struct nofuse_event *ev)
 			sd_err("failed to register namespace %"PRIx32
 			       " with nvmet", ev->vid);
 		put_subsystem(subsys);
-	} else if (unregister_namespace(ev->old_acl, ev->vid) < 0)
+	} else if (unregister_namespace(ev->old_acl, ev->vid, true) < 0)
 		sd_err("failed to unregister namespace %"PRIx32
 		       " with nvmet", ev->vid);
 }
@@ -2113,7 +2136,7 @@ static void sync_acl_namespaces(struct nofuse_subsystem *subsys,
 	for (int i = 0; i < nr_gone; i++) {
 		sd_info("VDI %"PRIx32" was taken out of ACL %"PRIx32
 			", unregistering its namespace", gone[i], subsys->id);
-		unregister_namespace(subsys->id, gone[i]);
+		unregister_namespace(subsys->id, gone[i], true);
 	}
 	free(gone);
 
@@ -2186,7 +2209,7 @@ static void process_subsys_remove_event(struct nofuse_event *ev)
 	sd_mutex_unlock(&this_ctx->ns_lock);
 
 	for (int i = 0; i < nr; i++)
-		unregister_namespace(ev->old_acl, nsids[i]);
+		unregister_namespace(ev->old_acl, nsids[i], !ev->formatted);
 	free(nsids);
 }
 
@@ -2225,7 +2248,7 @@ static void process_vdi_delete_event(struct nofuse_event *ev)
 	sync.new_acl = subsys_id;
 	process_member_event(&sync);
 	if (ns_subsys_of_vid(ev->vid))
-		unregister_namespace(subsys_id, ev->vid);
+		unregister_namespace(subsys_id, ev->vid, true);
 }
 
 static void process_nofuse_event(struct nofuse_event *ev)
@@ -2335,7 +2358,7 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
  * namespaces.  The subsystem is freed once the last controller and
  * namespace dropped their references.
  */
-int nvmet_unregister_subsystem(uint32_t subsys_id)
+int nvmet_unregister_subsystem(uint32_t subsys_id, enum nofuse_ctrl_stop how)
 {
 	struct nofuse_subsystem *subsys;
 	struct nofuse_event *ev;
@@ -2362,17 +2385,56 @@ int nvmet_unregister_subsystem(uint32_t subsys_id)
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 	uatomic_inc(&genctr);
 
-	disconnect_subsys_ctrls(subsys, CTRL_STOP_SHUTDOWN);
+	disconnect_subsys_ctrls(subsys, how);
 
 	ev = xzalloc(sizeof(*ev));
 	ev->type = NOFUSE_EVENT_SUBSYS_REMOVE;
 	ev->old_acl = subsys_id;
+	ev->formatted = how == CTRL_STOP_SUBSYS_RESET;
 	if (nofuse_queue_event(ev) < 0)
 		free(ev);
 
 	/* drop the reference of subsys_root */
 	put_subsystem(subsys);
 	return 0;
+}
+
+/*
+ * Called on the main thread of every node when the cluster is formatted,
+ * which is an NVM Subsystem Reset of all subsystems: their ACLs go away with
+ * all the other data, so remove them like nvmet_unregister_subsystem(), but
+ * stop their controllers with a subsystem reset.  The discovery subsystem
+ * stays, but its controllers are reset too, as its NQN changes with the
+ * cluster UUID (see disc_nqn()).
+ *
+ * The controllers have been reset before (see cluster_make_fs_work()), so
+ * this only stops those of hosts which connected again in the meantime.
+ */
+void nvmet_reset_subsystems(void)
+{
+	struct nofuse_subsystem *subsys;
+	uint32_t *ids = NULL;
+	int nr = 0;
+
+	if (!this_ctx)
+		return;
+
+	sd_mutex_lock(&this_ctx->subsys_lock);
+	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
+		if (subsys->type == NVME_NQN_CUR) {
+			disconnect_subsys_ctrls(subsys,
+						CTRL_STOP_SUBSYS_RESET);
+			continue;
+		}
+		ids = xrealloc(ids, sizeof(*ids) * (nr + 1));
+		ids[nr++] = subsys->id;
+	}
+	sd_mutex_unlock(&this_ctx->subsys_lock);
+
+	for (int i = 0; i < nr; i++)
+		nvmet_unregister_subsystem(ids[i], CTRL_STOP_SUBSYS_RESET);
+	free(ids);
+	sd_notice("cluster formatted, reset %d subsystems", nr);
 }
 
 #define FOR_EACH_VDI(nr, vdis) FOR_EACH_BIT(nr, vdis, SD_NR_VDIS)

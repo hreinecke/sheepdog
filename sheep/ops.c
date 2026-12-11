@@ -276,7 +276,7 @@ static int post_cluster_del_vdi(const struct sd_req *req, struct sd_rsp *rsp,
 
 #ifdef HAVE_NVMET
 	if (rsp->vdi.vdi_flags & SD_VDI_FLAG_ACL) {
-		ret = nvmet_unregister_subsystem(vid);
+		ret = nvmet_unregister_subsystem(vid, CTRL_STOP_SHUTDOWN);
 		if (ret < 0)
 			ret = SD_RES_SYSTEM_ERROR;
 	} else if (ret == SD_RES_SUCCESS)
@@ -420,6 +420,55 @@ bool get_cluster_uuid(const struct cluster_info *cinfo, uint8_t *uuid)
 	return true;
 }
 
+/* How long SD_OP_RESET waits for the node to become idle */
+#define RESET_DRAIN_TIMEOUT 30 /* seconds */
+
+#ifdef HAVE_NVMET
+/*
+ * Formatting the cluster is an NVM Subsystem Reset: before cluster_make_fs()
+ * removes the subsystems on every node, have every node drain and drop all its
+ * NVMe controllers (SD_OP_RESET with SD_FLAG_CMD_SUBSYS_RESET), so that no
+ * command is in flight anymore once the data is gone.  This node is drained
+ * directly, leaving out this request, which would keep an SD_OP_RESET to this
+ * node from ever draining it.
+ */
+static int cluster_make_fs_work(struct request *req)
+{
+	struct vnode_info *vinfo = get_vnode_info();
+	struct sd_node *n;
+	struct sd_req hdr;
+	int ret = SD_RES_SUCCESS, err;
+
+	if (!vinfo)
+		return wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT,
+					       nvmet_subsys_reset_ctrls);
+	rb_for_each_entry(n, &vinfo->nroot, rb) {
+		if (node_is_local(n)) {
+			err = wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT,
+						nvmet_subsys_reset_ctrls);
+		} else {
+			sd_init_req(&hdr, SD_OP_RESET);
+			hdr.flags = SD_FLAG_CMD_SUBSYS_RESET;
+			err = sheep_exec_req(&n->nid, &hdr, NULL);
+			/* a node we can't reach is about to be left out */
+			if (err < 0) {
+				sd_warn("can't reset %s: %s", node_to_str(n),
+					strerror(-err));
+				continue;
+			}
+		}
+		if (err != SD_RES_SUCCESS) {
+			sd_err("failed to reset the NVMe subsystems on %s: %s",
+			       node_to_str(n), sd_strerror(err));
+			ret = err;
+			break;
+		}
+	}
+	put_vnode_info(vinfo);
+	return ret;
+}
+#endif
+
 static int cluster_make_fs(const struct sd_req *req, struct sd_rsp *rsp,
 			   void *data, const struct sd_node *sender)
 {
@@ -438,6 +487,11 @@ static int cluster_make_fs(const struct sd_req *req, struct sd_rsp *rsp,
 		ret = SD_RES_NO_STORE;
 		goto out;
 	}
+
+#ifdef HAVE_NVMET
+	/* the controllers are reset, see cluster_make_fs_work() */
+	nvmet_reset_subsystems();
+#endif
 
 	pstrcpy((char *)sys->cinfo.default_store,
 		sizeof(sys->cinfo.default_store), store_name);
@@ -1125,9 +1179,6 @@ static int local_flush_and_del(struct request *req)
 	return SD_RES_SUCCESS;
 }
 
-/* How long SD_OP_RESET waits for the node to become idle */
-#define RESET_DRAIN_TIMEOUT 30 /* seconds */
-
 /*
  * Wait for all the requests this node is working on to complete, and then
  * reset all the NVMe controllers on it (see nvmet_reset_ctrls()).  The reply is
@@ -1137,6 +1188,10 @@ static int local_flush_and_del(struct request *req)
 static int local_reset(struct request *req)
 {
 #ifdef HAVE_NVMET
+	/* see cluster_make_fs_work() */
+	if (req->rq.flags & SD_FLAG_CMD_SUBSYS_RESET)
+		return wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT,
+					       nvmet_subsys_reset_ctrls);
 	return wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT,
 				       nvmet_reset_ctrls);
 #else
@@ -2112,6 +2167,9 @@ static struct sd_op_template sd_ops[] = {
 		.type = SD_OP_TYPE_CLUSTER,
 		.force = true,
 		.is_admin_op = true,
+#ifdef HAVE_NVMET
+		.process_work = cluster_make_fs_work,
+#endif
 		.process_main = cluster_make_fs,
 	},
 

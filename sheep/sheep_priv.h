@@ -871,8 +871,21 @@ void rdma_destroy_connection(struct client_info *ci);
 #endif
 
 #ifdef HAVE_NVMET
+/*
+ * Why the target stops a controller, which decides what CSTS reports to a
+ * host still reading it, see ctrl_stop()
+ */
+enum nofuse_ctrl_stop {
+	CTRL_STOP_FATAL,	/* association lost: CSTS.CFS */
+	CTRL_STOP_RESET,	/* Controller Level Reset: CSTS.RDY cleared */
+	CTRL_STOP_SHUTDOWN,	/* subsystem or node going away: CSTS.SHST */
+	CTRL_STOP_SUBSYS_RESET,	/* NVM Subsystem Reset: CSTS.NSSRO */
+};
+
 int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn);
-int nvmet_unregister_subsystem(uint32_t subsys_id);
+int nvmet_unregister_subsystem(uint32_t subsys_id, enum nofuse_ctrl_stop how);
+/* the cluster is formatted, see cluster_make_fs() */
+void nvmet_reset_subsystems(void);
 /*
  * Queues (vid, old_acl, new_acl) for the nofuse thread's own event
  * loop to pick up and pass to nvmet_register_namespace()/
@@ -890,6 +903,7 @@ void nvmet_notify_vdi_delete(uint32_t vid);
 int nvmet_resv_drain(uint32_t vid, uint32_t seq, int timeout_ms);
 /* see local_reset() */
 int nvmet_reset_ctrls(void);
+int nvmet_subsys_reset_ctrls(void);
 /* see resv_apply() */
 void nvmet_notify_resv(uint32_t vid, const struct resv_events *ev);
 #endif

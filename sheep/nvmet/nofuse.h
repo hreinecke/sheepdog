@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+#include "sheep_priv.h"
 #include <string.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -592,16 +594,6 @@ void *epoll_queue_thread(void *arg);
 #ifdef HAVE_IO_URING
 void *uring_queue_thread(void *arg);
 #endif
-/*
- * Why the target stops a controller, which decides what CSTS reports to a
- * host still reading it, see ctrl_stop()
- */
-enum nofuse_ctrl_stop {
-	CTRL_STOP_FATAL,	/* association lost: CSTS.CFS */
-	CTRL_STOP_RESET,	/* Controller Level Reset: CSTS.RDY cleared */
-	CTRL_STOP_SHUTDOWN,	/* subsystem or node going away: CSTS.SHST */
-};
-
 void disconnect_subsys_ctrls(struct nofuse_subsystem *subsys,
 			     enum nofuse_ctrl_stop how);
 void disconnect_ctrl_queues(struct nofuse_ctrl *ctrl,

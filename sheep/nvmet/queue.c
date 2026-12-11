@@ -914,10 +914,15 @@ static void __ctrl_stop(struct nofuse_ctrl *ctrl, enum nofuse_ctrl_stop how)
 		ctrl->csts &= ~NVME_CSTS_SHST_MASK;
 		ctrl->csts |= NVME_CSTS_SHST_CMPLT;
 		break;
+	case CTRL_STOP_SUBSYS_RESET:
+		ctrl->csts |= NVME_CSTS_NSSRO;
+		break;
 	}
 	sd_debug("ctrl %u: stopped (%s), csts %"PRIx64, ctrl->cntlid,
 		 how == CTRL_STOP_FATAL ? "fatal" :
-		 how == CTRL_STOP_RESET ? "reset" : "shutdown", ctrl->csts);
+		 how == CTRL_STOP_RESET ? "reset" :
+		 how == CTRL_STOP_SHUTDOWN ? "shutdown" : "subsystem reset",
+		 ctrl->csts);
 }
 
 void ctrl_stop(struct nofuse_ctrl *ctrl, enum nofuse_ctrl_stop how)

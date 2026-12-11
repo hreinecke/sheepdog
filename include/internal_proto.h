@@ -139,6 +139,8 @@
  * but the slots of an ACL or the keys of a host: don't count references
  */
 #define SD_FLAG_CMD_NO_REFCNT 0x0800
+/* SD_OP_RESET: an NVM Subsystem Reset, see local_reset() */
+#define SD_FLAG_CMD_SUBSYS_RESET 0x1000
 
 /* flags for VDI attribute operations */
 #define SD_FLAG_CMD_CREAT    0x0100
