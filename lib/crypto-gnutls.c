@@ -25,12 +25,6 @@
 
 #include <gnutls/crypto.h>
 
-#ifdef HAVE_KEYUTILS
-#include <keyutils.h>
-
-#define NVME_TLS_DEFAULT_KEYRING ".nvme"
-#endif
-
 #include "crc32.h"
 #include "base64.h"
 #include "crypto.h"
@@ -616,114 +610,6 @@ out_free:
 	free(psk);
 	return ret;
 }
-
-#ifdef HAVE_KEYUTILS
-int nvme_lookup_keyring(const char *keyring, long *key)
-{
-	key_serial_t keyring_id;
-
-	if (!keyring)
-		keyring = NVME_TLS_DEFAULT_KEYRING;
-	keyring_id = find_key_by_type_and_desc("keyring", keyring, 0);
-	if (keyring_id < 0)
-		return -errno;
-
-	*key = keyring_id;
-	return 0;
-}
-
-char *nvme_describe_key_serial(long key_id)
-{
-	char *str = NULL, *serial;
-	char *last;
-
-	if (keyctl_describe_alloc(key_id, &str) < 0)
-		return NULL;
-
-	last = strrchr(str, ';');
-	if (!last) {
-		free(str);
-		return NULL;
-	}
-
-	last++;
-	if (strlen(last) == 0) {
-		free(str);
-		return NULL;
-	}
-	serial = strdup(last);
-	free(str);
-	return serial;
-}
-
-int nvme_lookup_key(const char *type,
-		    const char *identity, long *keyp)
-{
-	key_serial_t key;
-
-	key = keyctl_search(KEY_SPEC_SESSION_KEYRING, type, identity, 0);
-	if (key < 0)
-		return -errno;
-
-	*keyp = key;
-	return 0;
-}
-
-int nvme_set_keyring(long key_id)
-{
-	long err;
-
-	if (key_id == 0) {
-		if (nvme_lookup_keyring(NULL, &key_id))
-			return -ENOKEY;
-	}
-
-	err = keyctl_link(key_id, KEY_SPEC_SESSION_KEYRING);
-	if (err < 0)
-		return -errno;
-	return 0;
-}
-
-int nvme_read_key(long keyring_id, long key_id,
-		  int *len, unsigned char **key)
-{
-	void *buffer;
-	int ret;
-
-	ret = nvme_set_keyring(keyring_id);
-	if (ret < 0)
-		return ret;
-
-	ret = keyctl_read_alloc(key_id, &buffer);
-	if (ret < 0)
-		return ret;
-
-	*len = ret;
-	*key = buffer;
-	return 0;
-}
-
-int nvme_update_key(long keyring_id, const char *key_type,
-		    const char *identity,
-		    unsigned char *key_data, int key_len, long *keyp)
-{
-	long key;
-
-	key = keyctl_search(keyring_id, key_type, identity, 0);
-	if (key > 0) {
-		if (keyctl_revoke(key) < 0)
-			return -errno;
-	}
-	key = add_key(key_type, identity,
-		      key_data, key_len, keyring_id);
-	if (key < 0)
-		return -errno;
-
-	*keyp = key;
-	return 0;
-}
-
-#endif
 
 /*
  * PSK Interchange Format
