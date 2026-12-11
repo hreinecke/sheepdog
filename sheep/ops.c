@@ -51,6 +51,14 @@ struct sd_op_template {
 	int (*process_work)(struct request *req);
 	int (*process_main)(const struct sd_req *req, struct sd_rsp *rsp,
 			    void *data, const struct sd_node *sender);
+
+	/*
+	 * For a cluster operation which only reads: tried in a worker thread
+	 * on the local node before the cluster operation, which only runs if
+	 * this doesn't return SD_RES_SUCCESS, see queue_request().  It may
+	 * succeed only with an outcome the cluster operation could have had.
+	 */
+	int (*process_fast)(struct request *req);
 };
 
 /*
@@ -284,8 +292,11 @@ static int post_cluster_del_vdi(const struct sd_req *req, struct sd_rsp *rsp,
  * while sheep snapshots the vdi, sheep can return SD_RES_NO_VDI.  To
  * avoid this problem, SD_OP_GET_INFO must be ordered with
  * SD_OP_NEW_VDI.
+ *
+ * But only a failed lookup can see such a change in progress, see
+ * local_get_vdi_info_fast().
  */
-static int cluster_get_vdi_info(struct request *req)
+static int get_vdi_info(struct request *req, bool fast)
 {
 	const struct sd_req *hdr = &req->rq;
 	struct sd_rsp *rsp = &req->rp;
@@ -305,6 +316,9 @@ static int cluster_get_vdi_info(struct request *req)
 	ret = vdi_lookup(&iocb, &info);
 	if (ret != SD_RES_SUCCESS)
 		return ret;
+	/* this node hasn't applied the creation of the VDI yet */
+	if (fast && !vdi_state_exists(info.vid))
+		return SD_RES_AGAIN;
 
 	rsp->vdi.vdi_id = info.vid;
 	rsp->vdi.copies = get_vdi_copy_number(info.vid);
@@ -312,6 +326,31 @@ static int cluster_get_vdi_info(struct request *req)
 	rsp->vdi.vdi_flags = info.vdi_flags;
 
 	return ret;
+}
+
+static int cluster_get_vdi_info(struct request *req)
+{
+	return get_vdi_info(req, false);
+}
+
+/*
+ * The lookup without blocking the cluster, which nvmet and dog do a lot: the
+ * changes of the VDIs a lookup must not see half done are made by the
+ * process_work() of cluster operations, which block the cluster, see
+ * snapshot_vdi(), rebase_vdi() and delete_vdi().  But a lookup only succeeds
+ * once it has read the inode of a VDI of the name which is the working VDI
+ * resp. the snapshot asked for, and the inodes are read from the replicas,
+ * which the changes have written before they complete.  A change in
+ * progress makes the old working VDI a snapshot before it adds the new one
+ * to the bitmap of the VDIs (the snapshot and the rollback), or takes the
+ * name off the inode (the deletion), so the lookup fails then, and so it
+ * does on a node which hasn't applied a completed creation yet.  So a
+ * successful lookup is one which could have been made right before the
+ * change, and only a failed one has to be repeated as the cluster operation.
+ */
+static int local_get_vdi_info_fast(struct request *req)
+{
+	return get_vdi_info(req, true);
 }
 
 static int remove_epoch(uint32_t epoch)
@@ -2127,6 +2166,7 @@ static struct sd_op_template sd_ops[] = {
 		.name = "GET_VDI_INFO",
 		.type = SD_OP_TYPE_CLUSTER,
 		.process_work = cluster_get_vdi_info,
+		.process_fast = local_get_vdi_info_fast,
 	},
 
 	[SD_OP_LOCK_VDI] = {
@@ -2631,6 +2671,19 @@ bool is_force_op(const struct sd_op_template *op)
 bool is_logging_op(const struct sd_op_template *op)
 {
 	return op != NULL && op->is_admin_op;
+}
+
+bool has_process_fast(const struct sd_op_template *op)
+{
+	return op != NULL && !!op->process_fast;
+}
+
+/* see sd_op_template.process_fast */
+void do_process_fast(struct work *work)
+{
+	struct request *req = container_of(work, struct request, work);
+
+	req->rp.result = req->op->process_fast(req);
 }
 
 bool has_process_work(const struct sd_op_template *op)

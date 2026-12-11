@@ -582,6 +582,34 @@ end_request:
 	return;
 }
 
+static main_fn void fast_op_done(struct work *work)
+{
+	struct request *req = container_of(work, struct request, work);
+
+	if (req->rp.result == SD_RES_SUCCESS) {
+		put_request(req);
+		return;
+	}
+	/* make the cluster operation after all, as if this didn't happen */
+	sd_debug("%s: %s, ordering it with the cluster", op_name(req->op),
+		 sd_strerror(req->rp.result));
+	req->rp = req->fast_rp;
+	queue_cluster_request(req);
+}
+
+/*
+ * Try a cluster operation which only reads on this node first, see
+ * sd_op_template.process_fast
+ */
+static void queue_fast_request(struct request *req)
+{
+	sd_debug("%s", op_name(req->op));
+	req->fast_rp = req->rp;
+	req->work.fn = do_process_fast;
+	req->work.done = fast_op_done;
+	queue_work(sys->io_wqueue, &req->work);
+}
+
 static void queue_local_request(struct request *req)
 {
 	sd_debug("%s", op_name(req->op));
@@ -734,7 +762,10 @@ void queue_request(struct request *req)
 		queue_local_request(req);
 	} else if (is_cluster_op(req->op)) {
 		hdr->epoch = sys->cinfo.epoch;
-		queue_cluster_request(req);
+		if (has_process_fast(req->op))
+			queue_fast_request(req);
+		else
+			queue_cluster_request(req);
 	} else {
 		sd_err("unknown operation %d", hdr->opcode);
 		rsp->result = SD_RES_SYSTEM_ERROR;

@@ -124,6 +124,8 @@ typedef void (*local_req_cb_t)(struct request *req);
 struct request {
 	struct sd_req rq;
 	struct sd_rsp rp;
+	/* rp before sd_op_template.process_fast, see queue_fast_request() */
+	struct sd_rsp fast_rp;
 
 	const struct sd_op_template *op;
 
@@ -472,6 +474,7 @@ int fill_vdi_lock_state(const struct sd_req *hdr,
 bool oid_is_readonly(uint64_t oid);
 bool vid_is_snapshot(uint32_t vid);
 int get_vdi_copy_number(uint32_t vid);
+bool vdi_state_exists(uint32_t vid);
 int get_vdi_copy_policy(uint32_t vid);
 uint32_t get_vdi_object_size(uint32_t vid);
 uint8_t get_vdi_block_size_shift(uint32_t vid);
@@ -694,6 +697,8 @@ bool is_gateway_op(const struct sd_op_template *op);
 bool is_force_op(const struct sd_op_template *op);
 bool is_logging_op(const struct sd_op_template *op);
 bool has_process_work(const struct sd_op_template *op);
+bool has_process_fast(const struct sd_op_template *op);
+void do_process_fast(struct work *work);
 bool has_process_main(const struct sd_op_template *op);
 void do_process_work(struct work *work);
 int do_process_main(const struct sd_op_template *op, const struct sd_req *req,

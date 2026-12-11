@@ -325,6 +325,17 @@ bool oid_is_readonly(uint64_t oid)
 	return vid_is_snapshot(oid_to_vid(oid));
 }
 
+/* Whether this node has the state of VDI 'vid' */
+bool vdi_state_exists(uint32_t vid)
+{
+	bool found;
+
+	sd_read_lock(&vdi_state_lock);
+	found = !!vdi_state_search(&vdi_state_root, vid);
+	sd_rw_unlock(&vdi_state_lock);
+	return found;
+}
+
 int get_vdi_copy_number(uint32_t vid)
 {
 	struct vdi_state_entry *entry;
