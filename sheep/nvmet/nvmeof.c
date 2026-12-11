@@ -585,7 +585,7 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 	id.cqes = (0x4 << 4) | 0x4;
 	oui = htole32(NOFUSE_OUI);
 	memcpy(id.ieee, &oui, sizeof(id.ieee));
-	strcpy(id.subnqn, ep->ctrl->subsys->nqn);
+	subsys_nqn(ep->ctrl->subsys, id.subnqn, sizeof(id.subnqn));
 	strcpy(id.fr, firmware_rev);
 	strcpy(id.mn, "sheepdog");
 	sprintf(id.sn, "SHEEPDOG%06X", ep->ctrl->subsys->id);

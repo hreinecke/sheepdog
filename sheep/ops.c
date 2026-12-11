@@ -395,6 +395,31 @@ static int get_vnodes(struct vnode_info *vinfo, int *nr_vnodes)
 	return SD_RES_SUCCESS;
 }
 
+/*
+ * The UUID of the cluster in 'uuid' (16 bytes), if it was formatted with
+ * SD_CLUSTER_FLAG_STORE_UUID ('dog cluster format --uuid'), from its flags,
+ * protocol version, block size, store and creation time: so it is the same on
+ * every node.  Return false if the cluster has no UUID.
+ */
+bool get_cluster_uuid(const struct cluster_info *cinfo, uint8_t *uuid)
+{
+	const char *store = (const char *)cinfo->default_store;
+	size_t len = strnlen(store, 8);
+	uint32_t p;
+
+	if (!(cinfo->flags & SD_CLUSTER_FLAG_STORE_UUID))
+		return false;
+
+	memset(uuid, 0, 16);
+	p = (uint32_t)cinfo->flags << 8;
+	p |= (uint32_t)cinfo->proto_ver << 24;
+	p |= (uint32_t)cinfo->block_size_shift << 16;
+	memcpy(uuid, &p, 4);
+	memcpy(uuid + 8 - len, store, len);
+	memcpy(uuid + 8, &cinfo->ctime, sizeof(cinfo->ctime));
+	return true;
+}
+
 static int cluster_make_fs(const struct sd_req *req, struct sd_rsp *rsp,
 			   void *data, const struct sd_node *sender)
 {
@@ -631,23 +656,8 @@ static int local_stat_cluster(struct request *req)
 			elog->nr_copies = sys->cinfo.nr_copies;
 			elog->copy_policy = sys->cinfo.copy_policy;
 			elog->flags = sys->cinfo.flags;
-			if (sys->cinfo.flags & SD_CLUSTER_FLAG_STORE_UUID) {
-				char *store =
-					(char *)sys->cinfo.default_store;
-				uint32_t p;
-				int o;
-
-				p = (uint32_t)sys->cinfo.flags << 8;
-				p |= (uint32_t)sys->cinfo.proto_ver << 24;
-				p |= (uint32_t)sys->cinfo.block_size_shift << 16;
-				memcpy(elog->drv_name, &p, 4);
-				o = 8 - strlen(store);
-				memcpy(elog->drv_name + o, store,
-				       strlen(store));
-				memcpy(elog->drv_name + 8,
-				       (char *)&sys->cinfo.ctime,
-				       sizeof(sys->cinfo.ctime));
-			} else
+			if (!get_cluster_uuid(&sys->cinfo,
+					      (uint8_t *)elog->drv_name))
 				pstrcpy(elog->drv_name, STORE_LEN,
 					(char *)sys->cinfo.default_store);
 		}

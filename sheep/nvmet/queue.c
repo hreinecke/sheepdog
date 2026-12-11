@@ -32,18 +32,22 @@ int connect_queue(struct nofuse_queue *ep, uint16_t cntlid,
 	struct nofuse_queue_auth keys;
 	int ret = 0;
 
-	if (!strcmp(subsysnqn, NVME_DISC_SUBSYS_NAME)) {
-		/* TODO: unique discovery subsystem NQNs */
-		strcpy(nqn, subsysnqn);
-		is_discovery = true;
-	} else
-		strcpy(nqn, subsysnqn);
-
-	subsys = lookup_subsystem_by_nqn(nqn);
+	/*
+	 * The discovery subsystem (ID 0) may have a unique NQN (see
+	 * disc_nqn()), but hosts may still use the well-known one.
+	 */
+	disc_nqn(nqn, sizeof(nqn));
+	if (!strcmp(subsysnqn, NVME_DISC_SUBSYS_NAME) ||
+	    !strcmp(subsysnqn, nqn))
+		subsys = lookup_subsystem_by_id(0);
+	else
+		subsys = lookup_subsystem_by_nqn(subsysnqn);
 	if (!subsys) {
-		sd_err("subsystem '%s' not found", nqn);
+		sd_err("subsystem '%s' not found", subsysnqn);
 		return -EBUSY;
 	}
+	is_discovery = subsys->type == NVME_NQN_CUR;
+	strcpy(nqn, subsys->nqn);
 	sd_mutex_lock(&subsys->cntlid_mutex);
 	if (ep->qid > 0) {
 		struct nofuse_ctrl *c;

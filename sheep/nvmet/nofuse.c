@@ -1308,7 +1308,7 @@ static void format_disc_entry(struct nvmf_disc_rsp_page_entry *entry,
 	entry->asqsz = htole16(NVMF_AQ_DEPTH);
 	entry->subtype = subsys->type;
 	entry->portid = htole16(portid);
-	strncpy(entry->subnqn, subsys->nqn, sizeof(entry->subnqn));
+	subsys_nqn(subsys, entry->subnqn, sizeof(entry->subnqn));
 	pstrcpy(entry->traddr, sizeof(entry->traddr),
 		addr_to_str(nid->io_addr, 0));
 	snprintf(entry->trsvcid, sizeof(entry->trsvcid), "%u", nid->io_port);
@@ -1383,11 +1383,19 @@ static size_t format_port_disc_log(const struct node_id *nid, uint16_t portid,
 			struct nvmf_disc_rsp_page_entry *entry =
 				(struct nvmf_disc_rsp_page_entry *)
 				(log + cur);
+			char dnqn[NVMF_NQN_FIELD_LEN];
 			bool tls = false;
 
-			for (int i = 0; i < nr_psks && !tls; i++)
+			if (subsys->type == NVME_NQN_CUR)
+				disc_nqn(dnqn, sizeof(dnqn));
+			for (int i = 0; i < nr_psks && !tls; i++) {
 				tls = tls_psk_matches(&psks[i], psks[i].protocol,
 						      subsys->nqn, NULL);
+				/* or for the unique discovery NQN */
+				if (!tls && subsys->type == NVME_NQN_CUR)
+					tls = tls_psk_matches(&psks[i],
+						psks[i].protocol, dnqn, NULL);
+			}
 			format_disc_entry(entry, nid, portid, subsys, tls);
 		}
 		cur += sizeof(struct nvmf_disc_rsp_page_entry);
@@ -1861,6 +1869,39 @@ static void change_subsys_cntlid(struct nofuse_subsystem *subsys,
 
 static int register_subsystems(unsigned int agid);
 
+/*
+ * The NQN of the discovery subsystem (ID 0): a unique one from the cluster
+ * UUID if the cluster has one, which is the same on every node, so that hosts
+ * can tell this cluster's discovery controllers from others.  Otherwise the
+ * well-known discovery NQN, which hosts may connect with in either case (see
+ * connect_queue()), and which is the NQN in disc_subsys->nqn.
+ *
+ * Taken from the cluster info whenever needed, so it is there once the
+ * cluster is formatted, or this node has joined.  Reformatting the cluster
+ * changes it, but that resets all subsystems anyway.
+ */
+void disc_nqn(char *nqn, size_t len)
+{
+	uint8_t uuid[16];
+	char uuid_str[UUID_STR_LEN];
+
+	if (!get_cluster_uuid(&sys->cinfo, uuid) || uuid_is_null(uuid)) {
+		pstrcpy(nqn, len, NVME_DISC_SUBSYS_NAME);
+		return;
+	}
+	uuid_unparse_lower(uuid, uuid_str);
+	snprintf(nqn, len, "nqn.2014-08.org.nvmexpress:uuid:%s", uuid_str);
+}
+
+/* The NQN of 'subsys' to report to hosts, in 'nqn' */
+void subsys_nqn(const struct nofuse_subsystem *subsys, char *nqn, size_t len)
+{
+	if (subsys->type == NVME_NQN_CUR)
+		disc_nqn(nqn, len);
+	else
+		pstrcpy(nqn, len, subsys->nqn);
+}
+
 static void process_node_event(struct nofuse_event *ev)
 {
 	struct nofuse_subsystem *subsys;
@@ -2230,6 +2271,7 @@ static void process_nofuse_event(struct nofuse_event *ev)
 		sd_debug("process 'RESV' event");
 		process_resv_event(ev);
 		break;
+
 	default:
 		sd_warn("Unhandled event %d", ev->type);
 		break;
