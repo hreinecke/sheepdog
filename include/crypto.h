@@ -150,30 +150,6 @@ int nvme_update_key(long keyring_id, const char *key_type, const char *identity,
 		unsigned char *key_data, int key_len, long *key);
 
 /**
- * nvme_insert_tls_key() - Derive and insert TLS key
- * @keyring:    Keyring to use
- * @key_type:	Type of the resulting key
- * @hostnqn:	Host NVMe Qualified Name
- * @subsysnqn:	Subsystem NVMe Qualified Name
- * @version:	Key version to use
- * @hmac:	HMAC algorithm
- * @configured_key:	Configured key data to derive the key from
- * @key_len:	Length of @configured_key
- * @key:	Key serial to return
- *
- * Derives a 'retained' TLS key as specified in NVMe TCP 1.0a (if
- * @version s set to '0') or NVMe TP8028 (if @version is set to '1) and
- * stores it as type @key_type in the keyring specified by @keyring.
- *
- * Return: 0 on success, negative error code otherwise.
- */
-int nvme_insert_tls_key(const char *keyring, const char *key_type,
-			const char *hostnqn, const char *subsysnqn,
-			int version, int hmac,
-			unsigned char *configured_key, int key_len,
-			long *key);
-
-/**
  * nvme_derive_tls_key() - Derive NVMe TLS key
  * @hostnqn:	Host NVMe Qualified Name
  * @subsysnqn:	Subsystem NVMe Qualified Name
@@ -220,17 +196,6 @@ int nvme_derive_tls_key(const char *hostnqn, const char *subsysnqn,
 int nvme_derive_generated_tls_key(const char *hostnqn, const char *subsysnqn,
 		int hmac, unsigned char *generated, int key_len,
 		char **identity, unsigned char **tls_key);
-
-/**
- * nvme_revoke_tls_key() - Revoke TLS key from keyring
- * @keyring:    Keyring to use
- * @key_type:    Type of the key to revoke
- * @identity:    Key identity string
- *
- * Return: 0 on success, negative error code otherwise.
- */
-int nvme_revoke_tls_key(const char *keyring,
-		const char *key_type, const char *identity);
 
 /**
  * nvme_export_tls_key() - Export a TLS pre-shared key
