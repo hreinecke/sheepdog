@@ -188,13 +188,23 @@ static void disconnect_queue(struct nofuse_queue *ep)
 	int qnum = 0;
 
 	/*
-	 * The connection broke, KATO expired, or the host closed it: either
-	 * way the association is gone, so terminate the other queues of the
-	 * controller as well, rather than have them process commands until
-	 * they notice themselves.
+	 * The connection broke, KATO expired, or the host closed it: if
+	 * that was the admin queue the association is gone, so terminate
+	 * the other queues of the controller as well, rather than have them
+	 * process commands until they notice themselves.
+	 * An I/O queue going away doesn't end the association: a host
+	 * shutting down the controller tears down its I/O queues first and
+	 * only then sends the CC.SHN Property Set on the admin queue, which
+	 * would never be answered (and time out on the host) if the admin
+	 * queue were terminated here. Only take the other I/O queues along;
+	 * if the host is really gone, KATO expiry ends the admin queue.
 	 */
-	if (ctrl && lost)
-		disconnect_ctrl_queues(ctrl);
+	if (ctrl && lost) {
+		if (ep->qid == 0)
+			disconnect_ctrl_queues(ctrl);
+		else
+			disconnect_ctrl_io_queues(ctrl);
+	}
 
 	wait_for_pending_io(ep);
 
