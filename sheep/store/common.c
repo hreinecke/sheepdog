@@ -729,11 +729,12 @@ static int __sd_write_object(uint64_t oid, uint64_t cow_oid,
 	/*
 	 * An invalidated inode is the coherence protocol at work, not a
 	 * failure: SD_FLAG_CMD_TGT callers refresh and retry.  Likewise
-	 * a read-only object for nvmet writes: the VDI has just become a
-	 * snapshot and the namespace is about to switch to the new
-	 * working VDI (see ns_readonly_status()).
+	 * for nvmet writes a read-only object, as the VDI has just become
+	 * a snapshot and the namespace is about to switch to the new
+	 * working VDI (see ns_readonly_status()), and a node being reset,
+	 * which the host retries.
 	 */
-	if (ret == SD_RES_READONLY &&
+	if ((ret == SD_RES_READONLY || ret == SD_RES_RESET) &&
 	    (flags & (SD_FLAG_CMD_TGT | SD_FLAG_CMD_SYNC_RECLAIM)))
 		sd_debug("failed to write object %016" PRIx64 ", %s", oid,
 			 sd_strerror(ret));

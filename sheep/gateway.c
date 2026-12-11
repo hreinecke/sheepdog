@@ -478,8 +478,13 @@ again:
 		}
 		ret = rsp->result;
 		if (ret != SD_RES_SUCCESS) {
-			sd_err("fail %016"PRIx64", %s", req->rq.obj.oid,
-			       sd_strerror(ret));
+			/* a node being reset aborts every request */
+			if (ret == SD_RES_RESET)
+				sd_debug("fail %016"PRIx64", %s",
+					 req->rq.obj.oid, sd_strerror(ret));
+			else
+				sd_err("fail %016"PRIx64", %s",
+				       req->rq.obj.oid, sd_strerror(ret));
 			err_ret = ret;
 			err_epoch = rsp->epoch;
 		}

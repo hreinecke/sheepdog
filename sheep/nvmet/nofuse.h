@@ -635,10 +635,24 @@ static inline uint16_t sd_res_to_nvme_status(int res)
 		return NVME_SC_CMD_INTERRUPTED;
 	case SD_RES_KILLED:
 	case SD_RES_SHUTDOWN:
+	/*
+	 * This node, or the one with a replica, is being reset (see
+	 * queue_request()): retry once that is over.
+	 */
+	case SD_RES_RESET:
 		return NVME_SC_CTRL_PATH_ERROR;
 	default:
 		return NVME_SC_INTERNAL | NVME_SC_DNR;
 	}
+}
+
+/*
+ * Whether to log a failed sheep request as an error: not if it failed only
+ * because a node is being reset, which the host retries.
+ */
+static inline bool sd_res_log_err(int res)
+{
+	return res != SD_RES_RESET;
 }
 
 /* NVMe status for the outcome of a reservation change, see resv.c */

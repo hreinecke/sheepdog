@@ -122,9 +122,10 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 		if (ret == SD_RES_READONLY)
 			return ns_readonly_status(ns, oid);
 		if (ret != SD_RES_SUCCESS) {
-			ctrl_err(ep, "tag %d VDI oid %"PRIx64
-				 " off %lu size %lu write error %s",
-				 tag, oid, off, len, sd_strerror(ret));
+			if (sd_res_log_err(ret))
+				ctrl_err(ep, "tag %d VDI oid %"PRIx64
+					 " off %lu size %lu write error %s",
+					 tag, oid, off, len, sd_strerror(ret));
 			return sd_res_to_nvme_status(ret);
 		}
 		if (create) {
@@ -238,9 +239,10 @@ static int vdi_submit_read(struct nofuse_queue *ep, struct ep_qe *qe)
 			ret = SD_RES_SUCCESS;
 		}
 		if (ret != SD_RES_SUCCESS) {
-			ctrl_err(ep, "tag %d VDI oid %"PRIx64
-				 " off %lu size %lu read error %s",
-				 qe->tag, oid, off, len, sd_strerror(ret));
+			if (sd_res_log_err(ret))
+				ctrl_err(ep, "tag %d VDI oid %"PRIx64
+					 " off %lu size %lu read error %s",
+					 qe->tag, oid, off, len, sd_strerror(ret));
 			return sd_res_to_nvme_status(ret);
 		}
 		data += len;

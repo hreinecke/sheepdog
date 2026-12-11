@@ -59,9 +59,10 @@ static void uring_io_finish(struct ep_qe *qe, uint64_t oid,
 		return;
 	}
 	if (result != SD_RES_SUCCESS) {
-		ctrl_err(qe->ep, "tag %d VDI oid %"PRIx64
-			 " off %lu size %lu I/O error %s",
-			 qe->tag, oid, off, len, sd_strerror(result));
+		if (sd_res_log_err(result))
+			ctrl_err(qe->ep, "tag %d VDI oid %"PRIx64
+				 " off %lu size %lu I/O error %s",
+				 qe->tag, oid, off, len, sd_strerror(result));
 		qe->async_status = sd_res_to_nvme_status(result);
 	}
 }
@@ -358,7 +359,8 @@ static void uring_write_object_complete(struct request *req)
 	}
 	if (req->rp.result != SD_RES_SUCCESS) {
 		/* SD_RES_READONLY is expected while it gets replaced */
-		if (req->rp.result != SD_RES_READONLY)
+		if (req->rp.result != SD_RES_READONLY &&
+		    sd_res_log_err(req->rp.result))
 			ctrl_err(qe->ep, "tag %d VDI %"PRIx32
 				 " idx %"PRIx64" write failed: %s",
 				 qe->tag, qe->ns->vid, idx,
