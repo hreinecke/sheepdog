@@ -2381,16 +2381,38 @@ int nvmet_register_subsystem(uint32_t subsys_id, const char *subsysnqn)
 }
 
 /*
+ * Remove 'subsys', which the caller took out of subsys_root: its controllers
+ * are disconnected and the nofuse thread unregisters its namespaces.  The
+ * subsystem is freed once the last controller and namespace dropped their
+ * references.
+ */
+static void remove_subsystem(struct nofuse_subsystem *subsys,
+			     enum nofuse_ctrl_stop how)
+{
+	struct nofuse_event *ev;
+
+	uatomic_inc(&genctr);
+
+	disconnect_subsys_ctrls(subsys, how);
+
+	ev = xzalloc(sizeof(*ev));
+	ev->type = NOFUSE_EVENT_SUBSYS_REMOVE;
+	ev->old_acl = subsys->id;
+	ev->formatted = how == CTRL_STOP_SUBSYS_RESET;
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
+
+	/* drop the reference of subsys_root */
+	put_subsystem(subsys);
+}
+
+/*
  * Called on the main thread of every node when the ACL of the subsystem is
- * deleted.  New connections and lookups no longer find the subsystem, its
- * controllers are disconnected and the nofuse thread unregisters its
- * namespaces.  The subsystem is freed once the last controller and
- * namespace dropped their references.
+ * deleted.  New connections and lookups no longer find the subsystem.
  */
 int nvmet_unregister_subsystem(uint32_t subsys_id, enum nofuse_ctrl_stop how)
 {
 	struct nofuse_subsystem *subsys;
-	struct nofuse_event *ev;
 
 	if (!this_ctx) {
 		sd_warn("%s: ignoring for subsystem '%06x', nvmet not running",
@@ -2412,19 +2434,8 @@ int nvmet_unregister_subsystem(uint32_t subsys_id, enum nofuse_ctrl_stop how)
 	}
 	rb_erase(&subsys->rb, &this_ctx->subsys_root);
 	sd_mutex_unlock(&this_ctx->subsys_lock);
-	uatomic_inc(&genctr);
 
-	disconnect_subsys_ctrls(subsys, how);
-
-	ev = xzalloc(sizeof(*ev));
-	ev->type = NOFUSE_EVENT_SUBSYS_REMOVE;
-	ev->old_acl = subsys_id;
-	ev->formatted = how == CTRL_STOP_SUBSYS_RESET;
-	if (nofuse_queue_event(ev) < 0)
-		free(ev);
-
-	/* drop the reference of subsys_root */
-	put_subsystem(subsys);
+	remove_subsystem(subsys, how);
 	return 0;
 }
 
@@ -2441,24 +2452,21 @@ int nvmet_unregister_subsystem(uint32_t subsys_id, enum nofuse_ctrl_stop how)
 void nvmet_reset_subsystems(void)
 {
 	struct nofuse_subsystem *subsys;
-	uint32_t *ids = NULL;
 	int nr = 0;
 
-	if (!this_ctx)
+	if (!this_ctx || uatomic_read(&stopped) > 1)
 		return;
 
 	sd_mutex_lock(&this_ctx->subsys_lock);
 	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
 		if (subsys->type == NVME_NQN_CUR)
 			continue;
-		ids = xrealloc(ids, sizeof(*ids) * (nr + 1));
-		ids[nr++] = subsys->id;
+		rb_erase(&subsys->rb, &this_ctx->subsys_root);
+		remove_subsystem(subsys, CTRL_STOP_SUBSYS_RESET);
+		nr++;
 	}
 	sd_mutex_unlock(&this_ctx->subsys_lock);
 
-	for (int i = 0; i < nr; i++)
-		nvmet_unregister_subsystem(ids[i], CTRL_STOP_SUBSYS_RESET);
-	free(ids);
 	uatomic_set(&subsys_reset_start, 0);
 	sd_notice("cluster formatted, reset %d subsystems", nr);
 }
