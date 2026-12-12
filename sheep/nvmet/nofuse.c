@@ -696,6 +696,32 @@ uint16_t nvmet_cqt(void)
 	return ms > UINT16_MAX ? UINT16_MAX : ms;
 }
 
+/*
+ * When the NVM Subsystem Reset of a format started on this node (see
+ * nvmet_subsys_reset_ctrls()), or 0: until nvmet_reset_subsystems() has
+ * removed the subsystems, no host may connect, see nvmet_connect_status().
+ */
+static uint64_t subsys_reset_start;
+
+/*
+ * The status to fail a Connect with while the subsystems are reset, or 0.
+ * Busy for RESET_DRAIN_TIMEOUT, ie while the format may still go on; if
+ * it hasn't finished by then, it failed, or the node which started it went
+ * away, and the subsystems are in an undefined state: fail every Connect
+ * for good then, until the cluster is formatted again.
+ */
+uint16_t nvmet_connect_status(void)
+{
+	uint64_t start = uatomic_read(&subsys_reset_start);
+
+	if (!start)
+		return 0;
+	if (clock_get_monotonic() - start <
+	    RESET_DRAIN_TIMEOUT * 1000000000ULL)
+		return NVME_SC_CONNECT_CTRL_BUSY;
+	return NVME_SC_CONNECT_CTRL_BUSY | NVME_SC_DNR;
+}
+
 /* How long nvmet_reset_ctrls() waits for the controllers to go away */
 #define RESET_CTRLS_TIMEOUT_MS 10000
 
@@ -734,6 +760,9 @@ static int reset_ctrls(enum nofuse_ctrl_stop how)
 	if (!this_ctx)
 		return SD_RES_SUCCESS;
 
+	if (how == CTRL_STOP_SUBSYS_RESET)
+		uatomic_set(&subsys_reset_start, clock_get_monotonic());
+
 	sd_mutex_lock(&this_ctx->subsys_lock);
 	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb)
 		disconnect_subsys_ctrls(subsys, how);
@@ -760,7 +789,7 @@ int nvmet_reset_ctrls(void)
  * The same with an NVM Subsystem Reset, before the cluster is formatted
  * (SD_FLAG_CMD_SUBSYS_RESET, see cluster_make_fs_prepare()): so no command is
  * in flight anymore when the format removes the subsystems, see
- * nvmet_reset_subsystems().
+ * nvmet_reset_subsystems().  No host may connect again until then.
  */
 int nvmet_subsys_reset_ctrls(void)
 {
@@ -2402,13 +2431,12 @@ int nvmet_unregister_subsystem(uint32_t subsys_id, enum nofuse_ctrl_stop how)
 /*
  * Called on the main thread of every node when the cluster is formatted,
  * which is an NVM Subsystem Reset of all subsystems: their ACLs go away with
- * all the other data, so remove them like nvmet_unregister_subsystem(), but
- * stop their controllers with a subsystem reset.  The discovery subsystem
- * stays, but its controllers are reset too, as its NQN changes with the
- * cluster UUID (see disc_nqn()).
+ * all the other data, so remove them like nvmet_unregister_subsystem().
+ * The discovery subsystem stays.
  *
- * The controllers have been reset before (see cluster_make_fs_prepare()), so
- * this only stops those of hosts which connected again in the meantime.
+ * The controllers of all subsystems have been reset before, and no host
+ * could connect again since (see nvmet_subsys_reset_ctrls()): so let them
+ * connect again once the subsystems are gone.
  */
 void nvmet_reset_subsystems(void)
 {
@@ -2421,11 +2449,8 @@ void nvmet_reset_subsystems(void)
 
 	sd_mutex_lock(&this_ctx->subsys_lock);
 	rb_for_each_entry(subsys, &this_ctx->subsys_root, rb) {
-		if (subsys->type == NVME_NQN_CUR) {
-			disconnect_subsys_ctrls(subsys,
-						CTRL_STOP_SUBSYS_RESET);
+		if (subsys->type == NVME_NQN_CUR)
 			continue;
-		}
 		ids = xrealloc(ids, sizeof(*ids) * (nr + 1));
 		ids[nr++] = subsys->id;
 	}
@@ -2434,6 +2459,7 @@ void nvmet_reset_subsystems(void)
 	for (int i = 0; i < nr; i++)
 		nvmet_unregister_subsystem(ids[i], CTRL_STOP_SUBSYS_RESET);
 	free(ids);
+	uatomic_set(&subsys_reset_start, 0);
 	sd_notice("cluster formatted, reset %d subsystems", nr);
 }
 

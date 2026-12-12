@@ -631,6 +631,7 @@ struct nofuse_namespace *qe_get_ns(struct nofuse_queue *ep, struct ep_qe *qe,
 				   uint32_t nsid);
 void qe_put_ns(struct ep_qe *qe);
 uint16_t nvmet_cqt(void);
+uint16_t nvmet_connect_status(void);
 void disc_nqn(char *nqn, size_t len);
 void subsys_nqn(const struct nofuse_subsystem *subsys, char *nqn, size_t len);
 

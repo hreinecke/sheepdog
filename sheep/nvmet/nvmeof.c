@@ -470,6 +470,17 @@ static int handle_connect(struct nofuse_queue *ep, struct ep_qe *qe,
 			  cntlid, qid);
 		return NVME_SC_CONNECT_CTRL_BUSY;
 	}
+	/* The cluster is being formatted, see nvmet_connect_status() */
+	ret = nvmet_connect_status();
+	if (ret & NVME_SC_DNR) {
+		ctrl_err(ep, "ctrl %d qid %d: subsystem reset did not finish",
+			 cntlid, qid);
+		return ret;
+	} else if (ret) {
+		ctrl_info(ep, "ctrl %d qid %d: subsystems are being reset",
+			  cntlid, qid);
+		return ret;
+	}
 	/*
 	 * SQSIZE is a 0's based value (actual queue depth is sqsize + 1,
 	 * same convention the host side uses to fill it in): ep->qsize,

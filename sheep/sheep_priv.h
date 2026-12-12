@@ -872,6 +872,9 @@ void rdma_send_reply(struct client_info *ci);
 void rdma_destroy_connection(struct client_info *ci);
 #endif
 
+/* How long SD_OP_RESET waits for the node to become idle */
+#define RESET_DRAIN_TIMEOUT 30 /* seconds */
+
 #ifdef HAVE_NVMET
 /*
  * Why the target stops a controller, which decides what CSTS reports to a

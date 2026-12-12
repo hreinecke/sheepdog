@@ -429,9 +429,6 @@ bool get_cluster_uuid(const struct cluster_info *cinfo, uint8_t *uuid)
 	return true;
 }
 
-/* How long SD_OP_RESET waits for the node to become idle */
-#define RESET_DRAIN_TIMEOUT 30 /* seconds */
-
 #ifdef HAVE_NVMET
 /*
  * Formatting the cluster is an NVM Subsystem Reset: before cluster_make_fs()
