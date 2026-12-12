@@ -62,10 +62,11 @@ struct nofuse_context {
 	unsigned int portid;
 	uatomic_bool in_recovery;
 	/*
-	 * Set while register_subsystems() could not read all ACL and
-	 * namespace inodes, eg because it ran before this sheep had joined
-	 * the cluster; process_node_event() then scans again.  Only used by
-	 * the nofuse thread.
+	 * Set while the subsystems are not scanned yet as this sheep has not
+	 * joined a formatted cluster (see scan_subsystems()), or while
+	 * register_subsystems() could not read all ACL and namespace inodes;
+	 * process_node_event() then scans again.  Only used by the nofuse
+	 * thread.
 	 */
 	bool rescan_subsystems;
 };
@@ -1919,7 +1920,7 @@ static void change_subsys_cntlid(struct nofuse_subsystem *subsys,
 	terminate_stale_ctrls(subsys, cntlid_min, cntlid_max);
 }
 
-static int register_subsystems(unsigned int agid);
+static int scan_subsystems(void);
 
 /*
  * The NQN of the discovery subsystem (ID 0): a unique one from the cluster
@@ -1978,7 +1979,7 @@ static void process_node_event(struct nofuse_event *ev)
 
 	if (this_ctx->rescan_subsystems) {
 		sd_debug("rescanning for subsystems");
-		if (register_subsystems(this_ctx->portid) < 0)
+		if (scan_subsystems() < 0)
 			sd_err("failed to register ACL VDIs");
 	}
 
@@ -2609,6 +2610,24 @@ static int register_subsystems(unsigned int agid)
 }
 
 /*
+ * Register the subsystems once this sheep is part of a formatted cluster,
+ * and has collected the VDI bitmaps of the other nodes (see get_vdis()):
+ * before, the inodes can't be read, and VDIs would be missed.  Otherwise
+ * scan when this sheep joins: the node change is queued once sys->cinfo is
+ * set and the VDI bitmaps are being collected.
+ */
+static int scan_subsystems(void)
+{
+	if (sys_get_status() != SD_STATUS_OK) {
+		sd_debug("not joined a formatted cluster yet, scanning later");
+		this_ctx->rescan_subsystems = true;
+		return 0;
+	}
+	wait_get_vdis_done();
+	return register_subsystems(this_ctx->portid);
+}
+
+/*
  * Free the context.  Must only be called once no other thread can reach it
  * anymore, ie after nofuse_main() has been joined (or was never started).
  */
@@ -2733,7 +2752,7 @@ static void *nofuse_main(void *arg)
 		disc_subsys = new;
 	}
 
-	ret = register_subsystems(agid);
+	ret = scan_subsystems();
 	if (ret < 0) {
 		sd_err("failed to register ACL VDIs");
 		goto out_close;
