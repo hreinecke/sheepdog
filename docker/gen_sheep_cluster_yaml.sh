@@ -56,10 +56,22 @@ for i in $(seq ${NUM_NODES}); do
     echo "      - SHEEP_TRANSPORT=\${SHEEP_TRANSPORT}"
     echo "      - SHEEP_TRADDR=127.0.0.1"
     echo "      - SHEEP_TRSVCID=${disc_port}"
-    echo "      - SHEEP_HTTP=host=\${SHEEP${node}_IP},port=8000,swift,s3"
+    echo "      - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3"
     echo "      - VALGRIND=\${VALGRIND}"
     echo "    command: \${VALGRIND} /usr/sbin/sheep -f"
 done
+
+# nginx serving the KV/S3 interface of the sheep (nginx.conf): it runs in
+# the host network namespace, so that its 'fastcgi_pass 127.0.0.1:800N'
+# reaches the HTTP port of sheepN published on the host, and serves it on
+# port 80+N there.
+cat <<EOF
+  nginx:
+    image: nginx
+    network_mode: host
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+EOF
 
 echo
 echo "volumes:"
