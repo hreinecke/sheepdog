@@ -33,7 +33,7 @@ sheep_SOURCES		= sheep.c group.c request.c gateway.c vdi.c acl.c resv.c \
 
 if BUILD_HTTP
 sheep_SOURCES		+= http/http.c http/kv.c http/s3.c http/swift.c \
-			   http/oalloc.c
+			   http/oalloc.c http/api.c
 endif
 
 if BUILD_NVMET
@@ -138,7 +138,17 @@ if BUILD_RDMA
 noinst_HEADERS		+= rdma.h
 endif
 
-EXTRA_DIST		=
+EXTRA_DIST		= http/openapi.json
+
+# The OpenAPI document of the 'api' http driver, as a C string (see api.c)
+BUILT_SOURCES		= http/openapi.inc
+CLEANFILES		= http/openapi.inc
+AM_CPPFLAGS		+= -I$(builddir)/http
+
+http/openapi.inc: $(srcdir)/http/openapi.json
+	@mkdir -p http
+	sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$$/\\n"/' \
+		$< > $@
 
 if BUILD_EARTHQUAKE
 sheep_LDADD		+= -leq_embed

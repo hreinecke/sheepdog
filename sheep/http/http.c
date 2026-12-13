@@ -231,8 +231,9 @@ static int http_init_request(struct http_request *req)
 	return request_init_operation(req);
 }
 
-/* This function does nothing if we have already printed a status code. */
-void http_response_header(struct http_request *req, enum http_status status)
+/* These functions do nothing if we have already printed a status code. */
+void http_response_header_type(struct http_request *req,
+			       enum http_status status, const char *type)
 {
 	if (req->status != UNKNOWN)
 		return;
@@ -242,7 +243,12 @@ void http_response_header(struct http_request *req, enum http_status status)
 	if (req->opcode == HTTP_GET || req->opcode == HTTP_HEAD)
 		http_request_writef(req, "Content-Length: %"PRIu64"\r\n",
 				    req->data_length);
-	http_request_writes(req, "Content-type: text/plain;\r\n\r\n");
+	http_request_writef(req, "Content-type: %s;\r\n\r\n", type);
+}
+
+void http_response_header(struct http_request *req, enum http_status status)
+{
+	http_response_header_type(req, status, "text/plain");
 }
 
 static void http_end_request(struct http_request *req)

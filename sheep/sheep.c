@@ -74,6 +74,7 @@ static const char http_help[] =
 "\tprefix=: specify the common prefix of the API paths (default: sheepdog)\n"
 "\tswift: enable swift API, below /<prefix>/v1\n"
 "\ts3: enable S3 API, below /<prefix>/s3\n"
+"\tapi: enable the read-only admin API, below /<prefix>/api\n"
 "Example:\n\t$ sheep -r host=localhost,port=7001,buffer=64M,swift ...\n"
 "This tries to enable Swift API and use localhost:7001 to\n"
 "communicate with http server, using 64MB buffer.\n";
