@@ -19,6 +19,8 @@
 
 static const char *http_host = "localhost";
 static const char *http_port = "8000";
+/* The common prefix of the paths of all APIs, without leading/trailing '/' */
+static const char *http_prefix = "sheepdog";
 
 LIST_HEAD(http_drivers);
 static LIST_HEAD(http_enabled_drivers);
@@ -359,6 +361,39 @@ static int http_opt_port_parser(const char *s)
 	return 0;
 }
 
+static int http_opt_prefix_parser(const char *s)
+{
+	char *prefix;
+	size_t len;
+
+	while (*s == '/')
+		s++;
+	prefix = xstrdup(s);
+	len = strlen(prefix);
+	while (len > 0 && prefix[len - 1] == '/')
+		prefix[--len] = '\0';
+	http_prefix = prefix;
+	return 0;
+}
+
+/*
+ * The path of 'uri' below the prefix (see the 'prefix=' option), or NULL if
+ * it isn't below the prefix.
+ */
+const char *http_strip_prefix(const char *uri)
+{
+	size_t len = strlen(http_prefix);
+
+	while (*uri == '/')
+		uri++;
+	if (len == 0)
+		return uri;
+	if (strncmp(uri, http_prefix, len) ||
+	    (uri[len] != '\0' && uri[len] != '/'))
+		return NULL;
+	return uri + len;
+}
+
 static int http_opt_buffer_parser(const char *s)
 {
 	const uint64_t max_buffer_size = SD_DATA_OBJ_SIZE * 256;
@@ -408,6 +443,7 @@ static int http_opt_default_parser(const char *s)
 static struct option_parser http_opt_parsers[] = {
 	{ "host=", http_opt_host_parser },
 	{ "port=", http_opt_port_parser },
+	{ "prefix=", http_opt_prefix_parser },
 	{ "buffer=", http_opt_buffer_parser },
 	{ "", http_opt_default_parser },
 	{ NULL, NULL },

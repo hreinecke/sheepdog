@@ -71,8 +71,9 @@ static const char http_help[] =
 "\thost=: specify a host to communicate with http server (default: localhost)\n"
 "\tport=: specify a port to communicate with http server (default: 8000)\n"
 "\tbuffer=: specify buffer size for http request (default: 32M)\n"
-"\tswift: enable swift API, below /sheepdog/v1\n"
-"\ts3: enable S3 API, below /sheepdog/s3\n"
+"\tprefix=: specify the common prefix of the API paths (default: sheepdog)\n"
+"\tswift: enable swift API, below /<prefix>/v1\n"
+"\ts3: enable S3 API, below /<prefix>/s3\n"
 "Example:\n\t$ sheep -r host=localhost,port=7001,buffer=64M,swift ...\n"
 "This tries to enable Swift API and use localhost:7001 to\n"
 "communicate with http server, using 64MB buffer.\n";

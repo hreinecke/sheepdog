@@ -110,6 +110,7 @@ void http_response_header(struct http_request *req, enum http_status status);
 int http_request_read(struct http_request *req, void *buf, int len);
 int http_request_write(struct http_request *req, const void *buf, int len);
 int http_request_writes(struct http_request *req, const char *str);
+const char *http_strip_prefix(const char *uri);
 __printf(2, 3)
 int http_request_writef(struct http_request *req, const char *fmt, ...);
 
