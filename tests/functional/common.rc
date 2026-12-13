@@ -637,6 +637,22 @@ _start_sheep()
     STORE=${store}
 }
 
+# Start nginx serving the HTTP interface of the sheep (see nginx.conf).
+# With the etcd driver, that's the nginx container of the docker setup
+# (docker/nginx.conf), which _cleanup() removes again with the sheep.
+_start_nginx()
+{
+    if [[ "$DRIVER" == etcd* ]]; then
+	docker compose --env-file ${DOCKER_ENV} -f ${DOCKER_YAML} up -d nginx 2> /dev/null ||
+	    _die "cannot start nginx"
+    else
+	which nginx > /dev/null || _notrun "Require nginx but it's not running"
+	pkill nginx > /dev/null
+	sleep 2
+	nginx -c `pwd`/nginx.conf
+    fi
+}
+
 _kill_all_dogs()
 {
     pkill -f "$DOG_PROG (cluster|vdi|node|debug)"
