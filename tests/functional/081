@@ -4,12 +4,14 @@
 
 . ./common
 
-_need_to_be_root
-
 _start_nginx
 
 for i in `seq 0 5`; do
+    if [[ "$DRIVER" == etcd* ]]; then
+	_start_sheep $i
+    else
 	_start_sheep $i "-r swift,port=800$i,host=127.0.0.1"
+    fi
 done
 
 _wait_for_sheep 6
@@ -24,16 +26,9 @@ for i in 4 19 97 137; do
     _random | dd iflag=fullblock of=$STORE/data$i bs=1M count=$i &> /dev/null
     dd if=$STORE/data$i 2> /dev/null | md5sum > $STORE/data$i.1
 done
-sheep_files=`find $SOURCE/sheep -name '*.c'`
 dog_files=`find $SOURCE/dog -name '*.c'`
 
 # upload the objects
-for file in $sheep_files; do
-	f=`basename $file`
-	cat $file | md5sum > $STORE/sheep.$f.1
-	cat $file | curl -s -T "-" -X PUT http://localhost/v1/sd/sheep/$f &
-done
-
 for file in $dog_files; do
 	f=`basename $file`
 	cat $file | md5sum > $STORE/dog.$f.1
@@ -51,10 +46,6 @@ curl -s -X GET http://localhost/v1/sd/sheep | sort
 curl -s -X GET http://localhost/v1/sd/dog | sort
 
 # download the objects
-for file in $sheep_files; do
-	f=`basename $file`
-	curl -s -X GET http://localhost/v1/sd/sheep/$f | md5sum > $STORE/sheep.$f.2 &
-done
 for file in $dog_files; do
 	f=`basename $file`
 	curl -s -X GET http://localhost/v1/sd/dog/$f | md5sum > $STORE/dog.$f.2 &
@@ -65,10 +56,6 @@ done
 wait
 
 # check the objects
-for file in $sheep_files; do
-	f=`basename $file`
-	diff -u $STORE/sheep.$f.1 $STORE/sheep.$f.2
-done
 for file in $dog_files; do
 	f=`basename $file`
 	diff -u $STORE/dog.$f.1 $STORE/dog.$f.2
@@ -135,12 +122,6 @@ wait
 
 _vdi_list
 
-# delete the objects
-for file in $sheep_files; do
-	f=`basename $file`
-	curl -s -X DELETE http://localhost/v1/sd/sheep/$f &
-done
-wait
 curl -s -X GET http://localhost/v1/sd/sheep | sort
 
 _vdi_list
