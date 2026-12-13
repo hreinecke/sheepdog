@@ -151,6 +151,13 @@ static int s3_init(const char *option)
 	return 0;
 }
 
+/*
+ * The S3 API is served below /sheepdog/s3: requests for other paths are
+ * left to the other drivers, eg Swift.
+ */
+#define S3_PREFIX	"sheepdog"
+#define S3_API		"s3"
+
 static void s3_handle_request(struct http_request *req,
 			      void (*s_handler)(struct http_request *req),
 			      void (*b_handler)(struct http_request *req,
@@ -159,13 +166,20 @@ static void s3_handle_request(struct http_request *req,
 						const char *bucket,
 						const char *object))
 {
-	char *args[2] = {};
-	char *bucket, *object;
+	char *args[4] = {};
+	char *prefix, *api, *bucket, *object;
 
 	split_path(req->uri, ARRAY_SIZE(args), args);
 
-	bucket = args[0];
-	object = args[1];
+	prefix = args[0];
+	api = args[1];
+	bucket = args[2];
+	object = args[3];
+
+	if (!prefix || strcmp(prefix, S3_PREFIX) ||
+	    !api || strcmp(api, S3_API))
+		/* not for us, req->status stays UNKNOWN */
+		goto out;
 
 	sd_info("%s", str_http_req(req));
 
@@ -183,7 +197,9 @@ static void s3_handle_request(struct http_request *req,
 	}
 
 	sd_info("%s", str_http_req(req));
-
+out:
+	free(prefix);
+	free(api);
 	free(bucket);
 	free(object);
 }

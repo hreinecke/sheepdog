@@ -18,9 +18,9 @@ _wait_for_sheep 6
 
 _cluster_format -c 4:2
 
-curl -s -X PUT http://localhost/v1/sd
-curl -s -X PUT http://localhost/v1/sd/sheep
-curl -s -X PUT http://localhost/v1/sd/dog
+curl -s -X PUT http://localhost/sheepdog/v1/sd
+curl -s -X PUT http://localhost/sheepdog/v1/sd/sheep
+curl -s -X PUT http://localhost/sheepdog/v1/sd/dog
 
 for i in 4 19 97 137; do
     _random | dd iflag=fullblock of=$STORE/data$i bs=1M count=$i &> /dev/null
@@ -32,26 +32,26 @@ dog_files=`find $SOURCE/dog -name '*.c'`
 for file in $dog_files; do
 	f=`basename $file`
 	cat $file | md5sum > $STORE/dog.$f.1
-	cat $file | curl -s -T "-" -X PUT http://localhost/v1/sd/dog/$f &
+	cat $file | curl -s -T "-" -X PUT http://localhost/sheepdog/v1/sd/dog/$f &
 done
 
 for i in 4 19 97 137; do
-	curl -s -T $STORE/data$i -X PUT http://localhost/v1/sd/sheep/data$i &
+	curl -s -T $STORE/data$i -X PUT http://localhost/sheepdog/v1/sd/sheep/data$i &
 done
 wait
 
 # list the container and objects
-curl -s -X GET http://localhost/v1/sd | sort
-curl -s -X GET http://localhost/v1/sd/sheep | sort
-curl -s -X GET http://localhost/v1/sd/dog | sort
+curl -s -X GET http://localhost/sheepdog/v1/sd | sort
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep | sort
+curl -s -X GET http://localhost/sheepdog/v1/sd/dog | sort
 
 # download the objects
 for file in $dog_files; do
 	f=`basename $file`
-	curl -s -X GET http://localhost/v1/sd/dog/$f | md5sum > $STORE/dog.$f.2 &
+	curl -s -X GET http://localhost/sheepdog/v1/sd/dog/$f | md5sum > $STORE/dog.$f.2 &
 done
 for i in 4 19 97 137; do
-	curl -s -X GET http://localhost/v1/sd/sheep/data$i | md5sum > $STORE/data$i.2 &
+	curl -s -X GET http://localhost/sheepdog/v1/sd/sheep/data$i | md5sum > $STORE/data$i.2 &
 done
 wait
 
@@ -67,7 +67,7 @@ done
 # get object range and check
 for i in 4 19 97 137; do
 	j=`expr $i \* $i`
-	curl -s --header "Range: bytes=${i}-${j}" -X GET http://localhost/v1/sd/sheep/data$i > $STORE/data$i.3 &
+	curl -s --header "Range: bytes=${i}-${j}" -X GET http://localhost/sheepdog/v1/sd/sheep/data$i > $STORE/data$i.3 &
 done
 wait
 
@@ -83,7 +83,7 @@ for i in 4 19 97 137; do
 done
 ## check range 0 to $i
 for i in 1 7 19 97 137; do
-	curl -s --header "Range: bytes=0-${i}" -X GET http://localhost/v1/sd/sheep/data4 > $STORE/data$i.5 &
+	curl -s --header "Range: bytes=0-${i}" -X GET http://localhost/sheepdog/v1/sd/sheep/data4 > $STORE/data$i.5 &
 done
 wait
 
@@ -99,7 +99,7 @@ done
 ## check range $i to 'end of file'
 for i in 1 7 19 97 137; do
 	j=`expr $i + 4 \* 1048576`
-	curl -s --header "Range: bytes=${i}-${j}" -X GET http://localhost/v1/sd/sheep/data4 > $STORE/data$i.7 &
+	curl -s --header "Range: bytes=${i}-${j}" -X GET http://localhost/sheepdog/v1/sd/sheep/data4 > $STORE/data$i.7 &
 done
 wait
 
@@ -116,24 +116,24 @@ done
 for i in 7 19 97; do
 	j=`expr $i \* 1048576`
 	k=`expr 137 \* 1048576`
-	curl -s --header "Range: bytes=${j}-${k}" -X GET http://localhost/v1/sd/sheep/data4 -v 2>&1 |grep "< HTTP"
+	curl -s --header "Range: bytes=${j}-${k}" -X GET http://localhost/sheepdog/v1/sd/sheep/data4 -v 2>&1 |grep "< HTTP"
 done
 wait
 
 _vdi_list
 
-curl -s -X GET http://localhost/v1/sd/sheep | sort
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep | sort
 
 _vdi_list
 
 for i in 4 19 97 137; do
-	curl -s -X DELETE http://localhost/v1/sd/sheep/data$i &
+	curl -s -X DELETE http://localhost/sheepdog/v1/sd/sheep/data$i &
 done
 wait
 
-curl -s -X DELETE http://localhost/v1/sd/dog
+curl -s -X DELETE http://localhost/sheepdog/v1/sd/dog
 
-curl -s -X GET http://localhost/v1/sd
-curl -s -X GET http://localhost/v1/sd/sheep
+curl -s -X GET http://localhost/sheepdog/v1/sd
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep
 
 _vdi_list

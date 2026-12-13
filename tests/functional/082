@@ -16,9 +16,9 @@ _wait_for_sheep 6
 
 _cluster_format -c 4:2
 
-curl -s -X PUT http://localhost/v1/sd
-curl -s -X PUT http://localhost/v1/sd/sheep
-curl -s -X PUT http://localhost/v1/sd/dog
+curl -s -X PUT http://localhost/sheepdog/v1/sd
+curl -s -X PUT http://localhost/sheepdog/v1/sd/sheep
+curl -s -X PUT http://localhost/sheepdog/v1/sd/dog
 
 for i in `seq 1 12`; do
     _random | dd iflag=fullblock of=$STORE/data$i bs=4M count=$i &> /dev/null
@@ -32,41 +32,41 @@ for file in $sheep_files; do
        f=`basename $file`
        port=8$(($RANDOM % 6))
        cat $file | md5sum > $STORE/sheep.$f.1
-       curl -s -T $file -X PUT http://localhost:$port/v1/sd/sheep/$f &
+       curl -s -T $file -X PUT http://localhost:$port/sheepdog/v1/sd/sheep/$f &
 done
 
 for file in $dog_files; do
        f=`basename $file`
        port=8$(($RANDOM % 6))
        cat $file | md5sum > $STORE/dog.$f.1
-       curl -s -T $file -X PUT http://localhost:$port/v1/sd/dog/$f &
+       curl -s -T $file -X PUT http://localhost:$port/sheepdog/v1/sd/dog/$f &
 done
 
 for i in `seq 1 12`; do
        port=8$(($i % 6))
-       curl -s -T $STORE/data$i -X PUT http://localhost:$port/v1/sd/sheep/data$i &
+       curl -s -T $STORE/data$i -X PUT http://localhost:$port/sheepdog/v1/sd/sheep/data$i &
 done
 wait
 
 # list the container and objects
-curl -s -X GET http://localhost/v1/sd | sort
-curl -s -X GET http://localhost/v1/sd/sheep | sort
-curl -s -X GET http://localhost/v1/sd/dog | sort
+curl -s -X GET http://localhost/sheepdog/v1/sd | sort
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep | sort
+curl -s -X GET http://localhost/sheepdog/v1/sd/dog | sort
 
 # download the objects
 for file in $sheep_files; do
        f=`basename $file`
        port=8$(($RANDOM % 6))
-       curl -s -X GET http://localhost:$port/v1/sd/sheep/$f | md5sum > $STORE/sheep.$f.2 &
+       curl -s -X GET http://localhost:$port/sheepdog/v1/sd/sheep/$f | md5sum > $STORE/sheep.$f.2 &
 done
 for file in $dog_files; do
        f=`basename $file`
        port=8$(($RANDOM % 6))
-       curl -s -X GET http://localhost:$port/v1/sd/dog/$f | md5sum > $STORE/dog.$f.2 &
+       curl -s -X GET http://localhost:$port/sheepdog/v1/sd/dog/$f | md5sum > $STORE/dog.$f.2 &
 done
 for i in `seq 1 12`; do
        port=8$(($i % 6))
-       curl -s -X GET http://localhost:$port/v1/sd/sheep/data$i | md5sum > $STORE/data$i.2 &
+       curl -s -X GET http://localhost:$port/sheepdog/v1/sd/sheep/data$i | md5sum > $STORE/data$i.2 &
 done
 wait
 
@@ -89,22 +89,22 @@ _vdi_list
 for file in $sheep_files; do
        f=`basename $file`
        port=8$(($RANDOM % 6))
-       curl -s -X DELETE http://localhost:$port/v1/sd/sheep/$f &
+       curl -s -X DELETE http://localhost:$port/sheepdog/v1/sd/sheep/$f &
 done
 wait
-curl -s -X GET http://localhost/v1/sd/sheep | sort
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep | sort
 
 _vdi_list
 
 for i in `seq 1 12`; do
        port=8$(($i % 6))
-       curl -s -X DELETE http://localhost:$port/v1/sd/sheep/data$i &
+       curl -s -X DELETE http://localhost:$port/sheepdog/v1/sd/sheep/data$i &
 done
 wait
 
-curl -s -X DELETE http://localhost/v1/sd/dog
+curl -s -X DELETE http://localhost/sheepdog/v1/sd/dog
 
-curl -s -X GET http://localhost/v1/sd
-curl -s -X GET http://localhost/v1/sd/sheep
+curl -s -X GET http://localhost/sheepdog/v1/sd
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep
 
 _vdi_list

@@ -311,6 +311,13 @@ static int swift_init(const char *option)
 	return 0;
 }
 
+/*
+ * The Swift API is served below /sheepdog/v1: requests for other paths are
+ * left to the other drivers, eg S3.
+ */
+#define SWIFT_PREFIX	"sheepdog"
+#define SWIFT_VERSION	"v1"
+
 static void swift_handle_request(struct http_request *req,
 				 void (*a_handler)(struct http_request *req,
 						   const char *account),
@@ -322,15 +329,21 @@ static void swift_handle_request(struct http_request *req,
 						   const char *container,
 						   const char *object))
 {
-	char *args[4] = {};
-	char *version, *account, *container, *object;
+	char *args[5] = {};
+	char *prefix, *version, *account, *container, *object;
 
 	split_path(req->uri, ARRAY_SIZE(args), args);
 
-	version = args[0];
-	account = args[1];
-	container = args[2];
-	object = args[3];
+	prefix = args[0];
+	version = args[1];
+	account = args[2];
+	container = args[3];
+	object = args[4];
+
+	if (!prefix || strcmp(prefix, SWIFT_PREFIX) ||
+	    !version || strcmp(version, SWIFT_VERSION))
+		/* not for us, req->status stays UNKNOWN */
+		goto out;
 
 	sd_info("%s", str_http_req(req));
 
@@ -350,7 +363,8 @@ static void swift_handle_request(struct http_request *req,
 	}
 
 	sd_info("%s", str_http_req(req));
-
+out:
+	free(prefix);
 	free(version);
 	free(account);
 	free(container);

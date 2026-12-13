@@ -16,8 +16,8 @@ _wait_for_sheep 6
 
 _cluster_format -c 4:2
 
-curl -s -X PUT http://localhost/v1/sd
-curl -s -X PUT http://localhost/v1/sd/sheep
+curl -s -X PUT http://localhost/sheepdog/v1/sd
+curl -s -X PUT http://localhost/sheepdog/v1/sd/sheep
 
 for i in 3 7 19 37 57 97; do
     _random | dd iflag=fullblock of=$STORE/data$i bs=1M count=$i &> /dev/null
@@ -26,7 +26,7 @@ done
 
 # upload the objects
 for i in 3 7 19 37 57 97; do
-	curl -s -T $STORE/data$i -X PUT http://localhost/v1/sd/sheep/data$i &
+	curl -s -T $STORE/data$i -X PUT http://localhost/sheepdog/v1/sd/sheep/data$i &
 done
 wait
 

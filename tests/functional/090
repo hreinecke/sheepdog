@@ -16,9 +16,9 @@ _wait_for_sheep 6
 
 _cluster_format -c 4:2
 
-curl -s -X PUT http://localhost/v1/sd
-curl -s -X PUT http://localhost/v1/sd/sheep
-curl -s -X PUT http://localhost/v1/sd/dog
+curl -s -X PUT http://localhost/sheepdog/v1/sd
+curl -s -X PUT http://localhost/sheepdog/v1/sd/sheep
+curl -s -X PUT http://localhost/sheepdog/v1/sd/dog
 
 # create large files
 rm -rf $STORE/data_merge
@@ -32,12 +32,12 @@ cat $STORE/data_merge | md5sum > $STORE/ck1
 # upload the files to one object with append operation
 for i in `seq 3 7`; do
        port=8$(($i % 6))
-       cat $STORE/data$i | curl -s -T - -X PUT http://localhost:$port/v1/sd/sheep/upload_merge -H 'FLAG: append'
+       cat $STORE/data$i | curl -s -T - -X PUT http://localhost:$port/sheepdog/v1/sd/sheep/upload_merge -H 'FLAG: append'
 done
-curl -s -X PUT http://localhost/v1/sd/sheep/upload_merge -H 'FLAG: eof'
+curl -s -X PUT http://localhost/sheepdog/v1/sd/sheep/upload_merge -H 'FLAG: eof'
 
 # download the object
-curl -s -X GET http://localhost/v1/sd/sheep/upload_merge | md5sum > $STORE/ck2
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep/upload_merge | md5sum > $STORE/ck2
 
 diff -u $STORE/ck1 $STORE/ck2
 _vdi_list
@@ -54,12 +54,12 @@ cat $STORE/data_merge_small | md5sum > $STORE/ck3
 # upload the files to one object with append operation
 for i in `seq 7 13`; do
        port=8$(($i % 6))
-       cat $STORE/data$i | curl -s -T - -X PUT http://localhost:$port/v1/sd/sheep/upload_merge_small -H 'FLAG: append'
+       cat $STORE/data$i | curl -s -T - -X PUT http://localhost:$port/sheepdog/v1/sd/sheep/upload_merge_small -H 'FLAG: append'
 done
-curl -s -X PUT http://localhost/v1/sd/sheep/upload_merge_small -H 'FLAG: eof'
+curl -s -X PUT http://localhost/sheepdog/v1/sd/sheep/upload_merge_small -H 'FLAG: eof'
 
 # download the object
-curl -s -X GET http://localhost/v1/sd/sheep/upload_merge_small | md5sum > $STORE/ck4
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep/upload_merge_small | md5sum > $STORE/ck4
 
 diff -u $STORE/ck3 $STORE/ck4
 _vdi_list
@@ -76,12 +76,12 @@ cat $STORE/data_merge_aligned | md5sum > $STORE/ck5
 # upload the files to one object with append operation
 for i in `seq 3 5`; do
        port=8$(($i % 6))
-       cat $STORE/data$i | curl -s -T - -X PUT http://localhost:$port/v1/sd/sheep/upload_merge_aligned -H 'FLAG: append'
+       cat $STORE/data$i | curl -s -T - -X PUT http://localhost:$port/sheepdog/v1/sd/sheep/upload_merge_aligned -H 'FLAG: append'
 done
-curl -s -X PUT http://localhost/v1/sd/sheep/upload_merge_aligned -H 'FLAG: eof'
+curl -s -X PUT http://localhost/sheepdog/v1/sd/sheep/upload_merge_aligned -H 'FLAG: eof'
 
 # download the object
-curl -s -X GET http://localhost/v1/sd/sheep/upload_merge_aligned | md5sum > $STORE/ck6
+curl -s -X GET http://localhost/sheepdog/v1/sd/sheep/upload_merge_aligned | md5sum > $STORE/ck6
 
 diff -u $STORE/ck5 $STORE/ck6
 _vdi_list
