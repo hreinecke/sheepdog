@@ -56,7 +56,7 @@ for i in $(seq ${NUM_NODES}); do
     echo "      - SHEEP_TRANSPORT=\${SHEEP_TRANSPORT}"
     echo "      - SHEEP_TRADDR=127.0.0.1"
     echo "      - SHEEP_TRSVCID=${disc_port}"
-    echo "      - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3"
+    echo "      - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api"
     echo "      - VALGRIND=\${VALGRIND}"
     echo "    command: \${VALGRIND} /usr/sbin/sheep -f"
 done
