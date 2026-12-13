@@ -23,6 +23,8 @@ echo "mkdir -p /store/0 /store/1 /store/2 /store/3 /store/4" | \
 for node in $(seq 0 4); do
     docker compose --env-file ${ENV} -f ${SHEEP} up -d sheep${node}
 done
+# nginx serving the KV/S3 interface of the sheep
+docker compose --env-file ${ENV} -f ${SHEEP} up -d nginx
 
 $DOG cluster format -l -U
 [ "${format_only}" ] && exit 0
