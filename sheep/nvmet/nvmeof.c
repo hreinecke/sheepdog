@@ -961,6 +961,34 @@ static int handle_identify_cs_indep_ns(struct nofuse_queue *ep,
 	return len;
 }
 
+/*
+ * The I/O Command Set specific Identify Namespace data structure of the NVM
+ * command set (CNS 05h, CSI 00h): the namespaces have no protection
+ * information, storage tags or extended LBA formats, so it is all zero.
+ */
+static int handle_identify_ns_nvm(struct nofuse_queue *ep, uint32_t nsid,
+				  uint8_t *id_buf, uint64_t len)
+{
+	struct nofuse_namespace *ns;
+	struct nvme_id_ns_nvm id;
+
+	ns = lookup_namespace(ep->ctrl, nsid);
+	if (!ns)
+		return -(NVME_SC_INVALID_NS | NVME_SC_DNR);
+	if (!ns->registered) {
+		put_namespace(ns);
+		return -NVME_SC_NS_NOT_READY;
+	}
+	put_namespace(ns);
+
+	memset(&id, 0, sizeof(id));
+	if (len > sizeof(id))
+		len = sizeof(id);
+	memcpy(id_buf, &id, len);
+
+	return len;
+}
+
 static int handle_identify(struct nofuse_queue *ep, struct ep_qe *qe,
 			   struct nvme_command *cmd)
 {
@@ -992,6 +1020,14 @@ static int handle_identify(struct nofuse_queue *ep, struct ep_qe *qe,
 		id_len = handle_identify_ns_desc_list(ep, nsid,
 						      qe->data, qe->data_len);
 		break;
+	case NVME_ID_CNS_CS_NS:
+		if (csi == 0) {
+			id_len = handle_identify_ns_nvm(ep, nsid, qe->data,
+							qe->data_len);
+			break;
+		}
+		ctrl_err(ep, "unsupported identify ns csi %u", csi);
+		return NVME_SC_BAD_ATTRIBUTES | NVME_SC_DNR;
 	case NVME_ID_CNS_CS_CTRL:
 		if (csi == 0) {
 			id_len = handle_identify_ctrl_nvm(ep, qe->data,
