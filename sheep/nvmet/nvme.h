@@ -602,6 +602,17 @@ struct nvme_effects_log {
 	__u8   resv[2048];
 };
 
+/* Feature Identifiers Supported and Effects log page */
+struct nvme_supported_features_log {
+	__u32 fis[256];
+};
+
+enum {
+	NVME_FIS_FSUPP	= 1 << 0,
+	NVME_FIS_NSCPE	= 1 << 20,
+	NVME_FIS_CSCPE	= 1 << 21,
+};
+
 enum nvme_ana_state {
 	NVME_ANA_OPTIMIZED		= 0x01,
 	NVME_ANA_NONOPTIMIZED		= 0x02,
@@ -1231,6 +1242,7 @@ enum {
 	NVME_LOG_TELEMETRY_CTRL = 0x08,
 	NVME_LOG_ENDURANCE_GROUP = 0x09,
 	NVME_LOG_ANA		= 0x0c,
+	NVME_LOG_FEATURES	= 0x12,
 	NVME_LOG_DISC		= 0x70,
 	NVME_LOG_RESERVATION	= 0x80,
 	NVME_FWACT_REPL		= (0 << 3),

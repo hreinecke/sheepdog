@@ -552,6 +552,8 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 	if (ep->ctrl->subsys->type == NVME_NQN_NVM)
 		id.cmic |= NVME_CTRL_CMIC_ANA;
 	id.cntlid = htole16(ep->ctrl->cntlid);
+	/* one firmware slot, slot 1, which is read-only */
+	id.frmw = (1 << 1) | (1 << 0);
 	/* the Commands Supported and Effects and the extended log pages */
 	id.lpa = (1 << 1) | (1 << 2);
 	id.sgls = htole32(1 << 0) | htole32(1 << 2) | htole32(1 << 20);
@@ -1263,6 +1265,49 @@ static int format_effects_log(uint8_t *data, uint64_t offset, int len)
 	return len;
 }
 
+/*
+ * Firmware Slot Information log page: the single read-only slot 1 is
+ * active and holds the firmware revision of Identify Controller.
+ */
+static int format_fw_slot_log(uint8_t *data, uint64_t offset, int len)
+{
+	struct nvme_fw_slot_info_log log;
+
+	if (offset >= sizeof(log))
+		return 0;
+	memset(&log, 0, sizeof(log));
+	log.afi = 1;
+	memcpy(&log.frs[0], firmware_rev,
+	       MIN(strlen(firmware_rev), sizeof(log.frs[0])));
+	len = MIN((uint64_t)len, sizeof(log) - offset);
+	memcpy(data, (uint8_t *)&log + offset, len);
+	return len;
+}
+
+/*
+ * Feature Identifiers Supported and Effects log page: the features
+ * handle_get_features() and handle_set_features() handle, and their
+ * scope.
+ */
+static int format_features_log(uint8_t *data, uint64_t offset, int len)
+{
+	struct nvme_supported_features_log log;
+
+	if (offset >= sizeof(log))
+		return 0;
+	memset(&log, 0, sizeof(log));
+	log.fis[NVME_FEAT_NUM_QUEUES] =
+	log.fis[NVME_FEAT_ASYNC_EVENT] =
+	log.fis[NVME_FEAT_KATO] =
+		htole32(NVME_FIS_FSUPP | NVME_FIS_CSCPE);
+	log.fis[NVME_FEAT_RESV_MASK] =
+	log.fis[NVME_FEAT_RESV_PERSIST] =
+		htole32(NVME_FIS_FSUPP | NVME_FIS_NSCPE);
+	len = MIN((uint64_t)len, sizeof(log) - offset);
+	memcpy(data, (uint8_t *)&log + offset, len);
+	return len;
+}
+
 static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 			       struct nvme_command *cmd, uint64_t addr,
 			       uint32_t len, uint32_t key)
@@ -1285,6 +1330,8 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		log_page[NVME_LOG_CMD_EFFECTS] = htole32(1);
 		if (ep->ctrl->subsys->type == NVME_NQN_NVM) {
 			log_page[NVME_LOG_SMART] = htole32(1);
+			log_page[NVME_LOG_FW_SLOT] = htole32(1);
+			log_page[NVME_LOG_FEATURES] = htole32(1);
 			log_page[NVME_LOG_CHANGED_NS] = htole32(1);
 			log_page[NVME_LOG_ANA] = htole32(1);
 			log_page[NVME_LOG_RESERVATION] = htole32(1);
@@ -1316,6 +1363,18 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		/* SMART Log */
 		log_len = qe->data_len;
 		memset(qe->data, 0, log_len);
+		break;
+	case NVME_LOG_FW_SLOT:
+		if (ep->ctrl->subsys->type != NVME_NQN_NVM)
+			return NVME_SC_INVALID_LOG_PAGE | NVME_SC_DNR;
+		log_len = format_fw_slot_log(qe->data, qe->data_pos,
+					     qe->data_len);
+		break;
+	case NVME_LOG_FEATURES:
+		if (ep->ctrl->subsys->type != NVME_NQN_NVM)
+			return NVME_SC_INVALID_LOG_PAGE | NVME_SC_DNR;
+		log_len = format_features_log(qe->data, qe->data_pos,
+					      qe->data_len);
 		break;
 	case NVME_LOG_CMD_EFFECTS:
 		/* Commands Supported and Effects Log, of the NVM command set */
