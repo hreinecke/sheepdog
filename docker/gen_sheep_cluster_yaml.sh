@@ -71,6 +71,7 @@ cat <<EOF
     network_mode: host
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./htpasswd:/etc/nginx/htpasswd:ro
 EOF
 
 echo

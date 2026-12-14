@@ -89,3 +89,6 @@ man/sheepfs.8
 *.deb
 
 compile_commands.json
+
+# the users of the admin API, created by docker/start_cluster.sh
+docker/htpasswd

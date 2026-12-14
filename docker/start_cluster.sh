@@ -23,7 +23,15 @@ echo "mkdir -p /store/0 /store/1 /store/2 /store/3 /store/4" | \
 for node in $(seq 0 4); do
     docker compose --env-file ${ENV} -f ${SHEEP} up -d sheep${node}
 done
-# nginx serving the KV/S3 interface of the sheep
+# The users of the admin API, below /sheepdog/api (see nginx.conf)
+if [ ! -f htpasswd ]; then
+    API_USER=${SHEEP_API_USER:-admin}
+    API_PASSWORD=${SHEEP_API_PASSWORD:-$(openssl rand -base64 12)}
+    echo "${API_USER}:$(openssl passwd -apr1 "${API_PASSWORD}")" > htpasswd
+    [ -n "${SHEEP_API_PASSWORD}" ] ||
+	echo "admin API: user ${API_USER}, password ${API_PASSWORD}"
+fi
+# nginx serving the KV/S3 interface and the admin API of the sheep
 docker compose --env-file ${ENV} -f ${SHEEP} up -d nginx
 
 $DOG cluster format -l -U
