@@ -3,7 +3,7 @@
   "info": {
     "title": "Sheepdog admin API",
     "version": "1",
-    "description": "Administration of a sheepdog cluster, the equivalent of the commands of dog. Served by sheep with the http option 'api'. Reads are GET. Actions are POST to the path of the dog command, settings PUT to the resource GET reads; entries of collections (VDIs, ACLs, their VDIs, members and owners, VDI locks and owners) are added with POST to the collection and removed with DELETE. The parameters are the members of a JSON object in the body; unknown members are refused with 400. VDIs in an ACL are addressed with the member \"acl\" in the body. Where dog asks for a confirmation, the request needs \"force\": true, and fails with 409 without it. The /nvme endpoints need sheep built with NVMe target support. Writes, and all requests below /acls and /nvme, need HTTP Basic authentication with a user of 'dog cluster user add'; while no users are configured they fail with 403."
+    "description": "Administration of a sheepdog cluster, the equivalent of the commands of dog. Served by sheep with the http option 'api'. Reads are GET. Actions are POST to the path of the dog command, settings PUT to the resource GET reads; entries of collections (VDIs, ACLs, their VDIs, members and owners, VDI locks and owners) are added with POST to the collection and removed with DELETE. The parameters are the members of a JSON object in the body; unknown members are refused with 400. VDIs in an ACL are addressed with the member \"acl\" in the body. The VDI holding the users, sheepdog:users, isn't listed, and changes of it fail with 409. Where dog asks for a confirmation, the request needs \"force\": true, and fails with 409 without it. The /nvme endpoints need sheep built with NVMe target support. Writes, and all requests below /acls and /nvme, need HTTP Basic authentication with a user of 'dog cluster user add'; while no users are configured they fail with 403."
   },
   "servers": [
     {
@@ -4148,6 +4148,16 @@
               }
             }
           },
+          "409": {
+            "description": "The VDI holds the users of the API",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Error",
             "content": {
@@ -4666,6 +4676,16 @@
               }
             }
           },
+          "409": {
+            "description": "The VDI holds the users of the API",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Error",
             "content": {
@@ -4771,6 +4791,16 @@
               }
             }
           },
+          "409": {
+            "description": "The VDI holds the users of the API",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Error",
             "content": {
@@ -4868,6 +4898,16 @@
           },
           "404": {
             "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VDI holds the users of the API",
             "content": {
               "application/json": {
                 "schema": {

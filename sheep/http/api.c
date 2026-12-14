@@ -712,6 +712,16 @@ reply:
 
 /* VDIs */
 
+/*
+ * The VDI holding the users of the admin API isn't one of the cluster's: the
+ * VDI requests don't list or change it.  VDI names are unique across the
+ * ACLs, so the name is enough.
+ */
+static bool api_vdi_is_internal(const char *name)
+{
+	return !strcmp(name, SD_USERS_VDI);
+}
+
 struct vdi_list_data {
 	struct json_object *arr;
 	const char *name;
@@ -726,7 +736,8 @@ static void vdi_list_cb(struct sd_inode *inode, void *data)
 	uint64_t my_objs = 0, cow_objs = 0;
 	struct json_object *obj;
 
-	if (d->name && strcmp(h->name, d->name))
+	if (api_vdi_is_internal(h->name) ||
+	    (d->name && strcmp(h->name, d->name)))
 		return;
 	sd_inode_stat(inode, &my_objs, &cow_objs);
 
@@ -803,6 +814,8 @@ static void vdi_tree_cb(struct sd_inode *inode, void *data)
 	struct json_object *tree = data, *obj, *parent;
 	const struct sd_inode_header *h = &inode->header;
 
+	if (api_vdi_is_internal(h->name))
+		return;
 	obj = json_object_new_object();
 	JSON_ADD_STRING(obj, "name", h->name);
 	json_add_u32(obj, "vdi_id", h->vdi_id);
@@ -1172,6 +1185,17 @@ static void api_errorf(struct http_request *req, enum http_status status,
 	vsnprintf(msg, sizeof(msg), fmt, ap);
 	va_end(ap);
 	api_error(req, status, msg);
+}
+
+/* Refuse a change of the VDI 'name' if it holds the users of the API */
+static bool api_refuse_internal_vdi(struct http_request *req,
+				    const char *name)
+{
+	if (!api_vdi_is_internal(name))
+		return false;
+	api_errorf(req, CONFLICT, "'%s' holds the users, see 'dog cluster "
+		   "user'", name);
+	return true;
 }
 
 /* The body of 'req' as a JSON object; replies and returns NULL on errors */
@@ -2070,7 +2094,8 @@ static void api_acl_change_vdi(struct http_request *req, const char *aclname,
 	uint32_t acl, vid;
 	int ret;
 
-	if (!api_lookup_acl(req, aclname, &acl, NULL))
+	if (api_refuse_internal_vdi(req, vdiname) ||
+	    !api_lookup_acl(req, aclname, &acl, NULL))
 		return;
 	ret = api_lookup_vdi(vdiname, &vid);
 	if (ret == SD_RES_NO_VDI) {
@@ -2694,6 +2719,7 @@ static void api_post_vdis(struct http_request *req, char **segs,
 
 	if (!api_check_params(req, body, params) ||
 	    !api_param_name(req, body, "name", SD_MAX_VDI_LEN, &name) ||
+	    api_refuse_internal_vdi(req, name) ||
 	    !api_param_size(req, body, "size", &size) ||
 	    !api_param_copies(req, body, &copies, &copy_policy) ||
 	    !api_param_bool(req, body, "hyper", &hyper) ||
@@ -2940,6 +2966,7 @@ static void api_post_vdi_clone(struct http_request *req, char **segs,
 
 	if (!api_check_params(req, body, params) ||
 	    !api_param_name(req, body, "name", SD_MAX_VDI_LEN, &name) ||
+	    api_refuse_internal_vdi(req, name) ||
 	    !api_param_snapshot(req, body, true, &snapid, tag) ||
 	    !api_param_bool(req, body, "prealloc", &prealloc) ||
 	    !api_param_bool(req, body, "no_share", &no_share) ||
@@ -4310,6 +4337,10 @@ static void api_handle_request(struct http_request *req)
 			r->get(req, segs + 1);
 			goto out;
 		}
+		/* all writes below /vdis/{vdi} change that VDI */
+		if (!strcmp(segs[1], "vdis") && segs[2] &&
+		    api_refuse_internal_vdi(req, segs[2]))
+			goto out;
 		body = api_read_body(req);
 		if (body) {
 			write(req, segs + 1, body);
