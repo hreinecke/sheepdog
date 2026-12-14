@@ -1,7 +1,7 @@
 /*
- * The administration API of sheepdog: the read-only commands of dog, as JSON
- * documents below /<prefix>/api, see openapi.json (served at
- * /<prefix>/api/docs) for their description.
+ * The administration API of sheepdog: the commands of dog as JSON documents
+ * below /<prefix>/api, see openapi.json (served at /<prefix>/api/docs) for
+ * their description.
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License version
@@ -18,6 +18,7 @@
 #include "sheep_priv.h"
 #include "json.h"
 #include "fec.h"
+#include "strbuf.h"
 
 #define API_PATH "api"
 #define API_MAX_SEGS 6
@@ -1144,6 +1145,715 @@ out:
 	free(h);
 }
 
+/*
+ * Write requests: the parameters are the members of a JSON object in the
+ * body.  Where dog asks for a confirmation, the request needs "force": true.
+ */
+
+#define API_MAX_BODY (64 * 1024)
+
+__printf(3, 4)
+static void api_errorf(struct http_request *req, enum http_status status,
+		       const char *fmt, ...)
+{
+	char msg[256];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+	api_error(req, status, msg);
+}
+
+/* The body of 'req' as a JSON object; replies and returns NULL on errors */
+static struct json_object *api_read_body(struct http_request *req)
+{
+	struct json_object *body;
+	char *buf;
+	int len;
+
+	if (req->data_length == 0)
+		return json_object_new_object();
+	if (req->data_length > API_MAX_BODY) {
+		api_error(req, BAD_REQUEST, "The request body is too large");
+		return NULL;
+	}
+	buf = xmalloc(req->data_length + 1);
+	len = http_request_read(req, buf, req->data_length);
+	if (len != (int)req->data_length) {
+		free(buf);
+		api_error(req, BAD_REQUEST, "The request body is truncated");
+		return NULL;
+	}
+	buf[len] = '\0';
+	body = json_tokener_parse(buf);
+	free(buf);
+	if (!body || !json_object_is_type(body, json_type_object)) {
+		json_object_put(body);
+		api_error(req, BAD_REQUEST,
+			  "The request body is not a JSON object");
+		return NULL;
+	}
+	return body;
+}
+
+/* Refuse the members of 'body' not in the NULL terminated 'names' */
+static bool api_check_params(struct http_request *req,
+			     struct json_object *body,
+			     const char * const *names)
+{
+	json_object_object_foreach(body, key, val) {
+		const char * const *n;
+
+		(void)val;
+		for (n = names; *n; n++)
+			if (!strcmp(*n, key))
+				break;
+		if (!*n) {
+			api_errorf(req, BAD_REQUEST, "Unknown parameter '%s'",
+				   key);
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * The member 'name' of 'body' in '*val', NULL if it is missing or null.
+ * Replies and returns false if it is missing but 'required', or isn't of
+ * the 'type'.
+ */
+static bool api_param(struct http_request *req, struct json_object *body,
+		      const char *name, json_type type, bool required,
+		      struct json_object **val)
+{
+	if (!json_object_object_get_ex(body, name, val) ||
+	    json_object_is_type(*val, json_type_null)) {
+		*val = NULL;
+		if (!required)
+			return true;
+		api_errorf(req, BAD_REQUEST, "Missing parameter '%s'", name);
+		return false;
+	}
+	if (!json_object_is_type(*val, type)) {
+		api_errorf(req, BAD_REQUEST, "Parameter '%s' must be %s %s",
+			   name, type == json_type_int ? "an" : "a",
+			   type == json_type_int ? "integer" :
+			   json_type_to_name(type));
+		return false;
+	}
+	return true;
+}
+
+/* A boolean parameter, false if it is missing */
+static bool api_param_bool(struct http_request *req, struct json_object *body,
+			   const char *name, bool *val)
+{
+	struct json_object *obj;
+
+	if (!api_param(req, body, name, json_type_boolean, false, &obj))
+		return false;
+	*val = obj ? json_object_get_boolean(obj) : false;
+	return true;
+}
+
+/* An integer parameter in [min, max]; '*val' is left alone if it's missing */
+static bool api_param_uint(struct http_request *req, struct json_object *body,
+			   const char *name, bool required, uint64_t min,
+			   uint64_t max, uint64_t *val)
+{
+	struct json_object *obj;
+	int64_t v;
+
+	if (!api_param(req, body, name, json_type_int, required, &obj))
+		return false;
+	if (!obj)
+		return true;
+	v = json_object_get_int64(obj);
+	if (v < 0 || (uint64_t)v < min || (uint64_t)v > max) {
+		api_errorf(req, BAD_REQUEST,
+			   "Parameter '%s' must be between %"PRIu64" and %"
+			   PRIu64, name, min, max);
+		return false;
+	}
+	*val = v;
+	return true;
+}
+
+/*
+ * The redundancy 'copies': the number of copies, or "<data>:<parity>" for
+ * erasure coding, like 'dog cluster format -c'.  0 if it's missing.
+ */
+static bool api_param_copies(struct http_request *req,
+			     struct json_object *body, uint8_t *copies,
+			     uint8_t *copy_policy)
+{
+	struct json_object *obj;
+	unsigned int d, p;
+	char c;
+
+	*copies = 0;
+	*copy_policy = 0;
+	if (!json_object_object_get_ex(body, "copies", &obj) ||
+	    json_object_is_type(obj, json_type_null))
+		return true;
+	if (json_object_is_type(obj, json_type_int)) {
+		int64_t v = json_object_get_int64(obj);
+
+		if (v >= 1 && v <= SD_MAX_COPIES) {
+			*copies = v;
+			return true;
+		}
+	} else if (json_object_is_type(obj, json_type_string) &&
+		   sscanf(json_object_get_string(obj), "%u:%u%c",
+			  &d, &p, &c) == 2 &&
+		   (d == 2 || d == 4 || d == 8 || d == 16) &&
+		   p >= 1 && p < SD_EC_MAX_STRIP) {
+		/* 4 bits each, data / 2 as 16 doesn't fit */
+		*copy_policy = ((d / 2) << 4) + p;
+		*copies = d + p;
+		return true;
+	}
+	api_errorf(req, BAD_REQUEST, "Parameter 'copies' must be a number of "
+		   "copies (1 to %d) or \"<data>:<parity>\" with data 2, 4, 8 "
+		   "or 16 and parity 1 to %d", SD_MAX_COPIES,
+		   SD_EC_MAX_STRIP - 1);
+	return false;
+}
+
+/* The error of a write request */
+static void api_write_error(struct http_request *req, int ret)
+{
+	switch (ret) {
+	case SD_RES_INVALID_PARMS:
+		api_error(req, BAD_REQUEST, sd_strerror(ret));
+		break;
+	case SD_RES_GATEWAY_MODE:
+	case SD_RES_INVALID_VNODES_STRATEGY:
+	case SD_RES_NO_SUPPORT:
+		api_error(req, CONFLICT, sd_strerror(ret));
+		break;
+	default:
+		api_sd_error(req, ret);
+		break;
+	}
+}
+
+/* Execute the request without data 'opcode' on 'nid'; replies 204 */
+static void api_exec_light(struct http_request *req,
+			   const struct node_id *nid, int opcode)
+{
+	struct sd_req hdr;
+	int ret;
+
+	sd_init_req(&hdr, opcode);
+	ret = api_exec(nid, &hdr, NULL);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
+/* Cluster */
+
+static int api_nr_zones(const struct sd_node *nodes, int nr)
+{
+	int nr_zones = 0;
+
+	for (int i = 0; i < nr; i++) {
+		int j;
+
+		if (!nodes[i].nr_vnodes)
+			continue;
+		for (j = 0; j < i; j++)
+			if (nodes[j].nr_vnodes && nodes[j].zone == nodes[i].zone)
+				break;
+		if (j == i)
+			nr_zones++;
+	}
+	return nr_zones;
+}
+
+static bool api_cluster_is_empty(struct http_request *req, bool *empty)
+{
+	size_t len = BITS_TO_LONGS(SD_NR_VDIS) * sizeof(long);
+	unsigned long *inuse = xzalloc(len);
+	struct sd_req hdr;
+	int ret;
+
+	sd_init_req(&hdr, SD_OP_READ_VDIS);
+	hdr.data_length = len;
+	ret = exec_local_req(&hdr, inuse);
+	if (ret == SD_RES_SUCCESS)
+		*empty = find_next_bit(inuse, SD_NR_VDIS, 0) == SD_NR_VDIS;
+	else
+		api_sd_error(req, ret);
+	free(inuse);
+	return ret == SD_RES_SUCCESS;
+}
+
+/* The stores sheep knows about, for the error of an unknown one */
+static void api_no_store(struct http_request *req, const char *store)
+{
+	struct json_object *obj, *arr;
+	char buf[512] = {};
+	struct sd_req hdr;
+	char *s, *save;
+
+	obj = json_object_new_object();
+	JSON_ADD_STRING(obj, "error", sd_strerror(SD_RES_NO_STORE));
+	sd_init_req(&hdr, SD_OP_GET_STORE_LIST);
+	hdr.data_length = sizeof(buf) - 1;
+	if (exec_local_req(&hdr, buf) == SD_RES_SUCCESS) {
+		arr = json_object_new_array();
+		for (s = strtok_r(buf, " \n", &save); s;
+		     s = strtok_r(NULL, " \n", &save))
+			json_object_array_add(arr, json_object_new_string(s));
+		json_object_object_add(obj, "stores", arr);
+	}
+	api_reply(req, BAD_REQUEST, obj);
+}
+
+static void api_post_cluster_format(struct http_request *req, char **segs,
+				    struct json_object *body)
+{
+	static const char * const params[] = {
+		"copies", "store", "block_size_shift", "strict", "lock",
+		"recycle_vid", "use_uuid", "fixed_vnodes", "avoid_diskfull",
+		"force", NULL,
+	};
+	bool strict, lock, recycle_vid, use_uuid, fixed_vnodes;
+	bool avoid_diskfull, force, empty;
+	uint64_t block_size_shift = 0;
+	uint8_t copies, copy_policy;
+	char store[STORE_LEN] = "plain";
+	struct json_object *obj;
+	struct sd_node *nodes;
+	struct sd_req hdr;
+	struct timeval tv;
+	int nr, ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_copies(req, body, &copies, &copy_policy) ||
+	    !api_param(req, body, "store", json_type_string, false, &obj) ||
+	    !api_param_uint(req, body, "block_size_shift", false, 20, 31,
+			    &block_size_shift) ||
+	    !api_param_bool(req, body, "strict", &strict) ||
+	    !api_param_bool(req, body, "lock", &lock) ||
+	    !api_param_bool(req, body, "recycle_vid", &recycle_vid) ||
+	    !api_param_bool(req, body, "use_uuid", &use_uuid) ||
+	    !api_param_bool(req, body, "fixed_vnodes", &fixed_vnodes) ||
+	    !api_param_bool(req, body, "avoid_diskfull", &avoid_diskfull) ||
+	    !api_param_bool(req, body, "force", &force))
+		return;
+	if (obj) {
+		if (json_object_get_string_len(obj) == 0 ||
+		    json_object_get_string_len(obj) >= STORE_LEN) {
+			api_error(req, BAD_REQUEST, "Invalid store");
+			return;
+		}
+		pstrcpy(store, sizeof(store), json_object_get_string(obj));
+	}
+
+	nr = api_get_nodes(&nodes);
+	if (nr < 0) {
+		api_sd_error(req, -nr);
+		return;
+	}
+	/* the vnode strategy has to match the one the sheep were started with */
+	for (int i = 0; i < nr; i++) {
+		struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+
+		if (!nodes[i].nr_vnodes)
+			continue;
+		sd_init_req(&hdr, SD_OP_CLUSTER_STATUS);
+		ret = api_exec(&nodes[i].nid, &hdr, NULL);
+		if (ret != SD_RES_SUCCESS) {
+			api_sd_error(req, ret);
+			goto out;
+		}
+		if (!(rsp->cluster.flags & SD_CLUSTER_FLAG_AUTO_VNODES) !=
+		    fixed_vnodes) {
+			api_errorf(req, CONFLICT, "The vnode strategy of the "
+				   "sheep is %s, set 'fixed_vnodes' to %s",
+				   fixed_vnodes ? "auto" : "fixed",
+				   fixed_vnodes ? "false" : "true");
+			goto out;
+		}
+	}
+	if (!force && copies > api_nr_zones(nodes, nr)) {
+		api_errorf(req, CONFLICT, "The number of copies (%d) is larger "
+			   "than the number of zones (%d), set 'force' to "
+			   "format anyway", copies, api_nr_zones(nodes, nr));
+		goto out;
+	}
+	if (!api_cluster_is_empty(req, &empty))
+		goto out;
+	if (!empty && !force) {
+		api_error(req, CONFLICT, "The cluster is not empty, set 'force' "
+			  "to format anyway");
+		goto out;
+	}
+
+	gettimeofday(&tv, NULL);
+	sd_init_req(&hdr, SD_OP_MAKE_FS);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = strlen(store) + 1;
+	hdr.cluster.copies = copies;
+	hdr.cluster.copy_policy = copy_policy;
+	hdr.cluster.block_size_shift = block_size_shift;
+	hdr.cluster.ctime = (uint64_t)tv.tv_sec << 32 | tv.tv_usec * 1000;
+	if (strict)
+		hdr.cluster.flags |= SD_CLUSTER_FLAG_STRICT;
+	if (lock)
+		hdr.cluster.flags |= SD_CLUSTER_FLAG_USE_LOCK;
+	if (recycle_vid)
+		hdr.cluster.flags |= SD_CLUSTER_FLAG_RECYCLE_VID;
+#ifdef HAVE_DISKVNODES
+	hdr.cluster.flags |= SD_CLUSTER_FLAG_DISKMODE;
+#endif
+	if (use_uuid)
+		hdr.cluster.flags |= SD_CLUSTER_FLAG_STORE_UUID;
+	if (!fixed_vnodes)
+		hdr.cluster.flags |= SD_CLUSTER_FLAG_AUTO_VNODES;
+	if (avoid_diskfull)
+		hdr.cluster.flags |= SD_CLUSTER_FLAG_AVOID_DISKFULL;
+	ret = exec_local_req(&hdr, store);
+	if (ret == SD_RES_NO_STORE)
+		api_no_store(req, store);
+	else if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+out:
+	free(nodes);
+}
+
+static void api_post_cluster_shutdown(struct http_request *req, char **segs,
+				      struct json_object *body)
+{
+	static const char * const params[] = { NULL };
+
+	if (api_check_params(req, body, params))
+		api_exec_light(req, &sys->this_node.nid, SD_OP_SHUTDOWN);
+}
+
+static void api_post_cluster_recover(struct http_request *req, char **segs,
+				     struct json_object *body)
+{
+	static const char * const params[] = { "force", NULL };
+	struct sd_node *nodes;
+	struct sd_req hdr;
+	bool force;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_bool(req, body, "force", &force))
+		return;
+	if (!strcmp(segs[2], "enable")) {
+		api_exec_light(req, &sys->this_node.nid, SD_OP_ENABLE_RECOVER);
+		return;
+	}
+	if (!strcmp(segs[2], "disable")) {
+		api_exec_light(req, &sys->this_node.nid, SD_OP_DISABLE_RECOVER);
+		return;
+	}
+	if (!force) {
+		api_error(req, CONFLICT, "Forcing the recovery makes the current "
+			  "nodes the new cluster, set 'force' to recover anyway");
+		return;
+	}
+	nodes = xzalloc(sizeof(*nodes) * SD_MAX_NODES);
+	sd_init_req(&hdr, SD_OP_FORCE_RECOVER);
+	hdr.data_length = sizeof(*nodes) * SD_MAX_NODES;
+	ret = exec_local_req(&hdr, nodes);
+	free(nodes);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
+static void api_post_cluster_reweight(struct http_request *req, char **segs,
+				      struct json_object *body)
+{
+	static const char * const params[] = { NULL };
+
+	if (api_check_params(req, body, params))
+		api_exec_light(req, &sys->this_node.nid, SD_OP_REWEIGHT);
+}
+
+static void api_post_cluster_alter_copy(struct http_request *req, char **segs,
+					struct json_object *body)
+{
+	static const char * const params[] = { "copies", "force", NULL };
+	struct sd_req hdr;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	uint8_t copies, copy_policy;
+	struct sd_node *nodes;
+	bool force;
+	int nr, ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_copies(req, body, &copies, &copy_policy) ||
+	    !api_param_bool(req, body, "force", &force))
+		return;
+	if (!copies) {
+		api_error(req, BAD_REQUEST, "Missing parameter 'copies'");
+		return;
+	}
+	if (copy_policy) {
+		api_error(req, BAD_REQUEST, "Changing to erasure coding is not "
+			  "supported");
+		return;
+	}
+	nr = api_get_nodes(&nodes);
+	if (nr < 0) {
+		api_sd_error(req, -nr);
+		return;
+	}
+	free(nodes);
+	if (!force && copies > nr) {
+		api_errorf(req, CONFLICT, "The number of copies (%d) is larger "
+			   "than the number of nodes (%d), set 'force' to "
+			   "change it anyway", copies, nr);
+		return;
+	}
+	sd_init_req(&hdr, SD_OP_CLUSTER_STATUS);
+	ret = exec_local_req(&hdr, NULL);
+	if (ret != SD_RES_SUCCESS) {
+		api_sd_error(req, ret);
+		return;
+	}
+	if (rsp->cluster.copy_policy) {
+		api_error(req, CONFLICT, "The cluster uses erasure coding, "
+			  "changing its redundancy is not supported");
+		return;
+	}
+	if (rsp->cluster.nr_copies == copies) {
+		api_errorf(req, CONFLICT, "The number of copies is already %d",
+			   copies);
+		return;
+	}
+	sd_init_req(&hdr, SD_OP_ALTER_CLUSTER_COPY);
+	hdr.cluster.copies = copies;
+	ret = exec_local_req(&hdr, NULL);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
+/* Nodes */
+
+static void api_post_node_kill(struct http_request *req, char **segs,
+			       struct json_object *body)
+{
+	static const char * const params[] = { NULL };
+	struct sd_node *nodes, *n;
+	int id;
+
+	if (!api_check_params(req, body, params))
+		return;
+	n = api_lookup_node(req, segs[1], &nodes, &id);
+	if (!n)
+		return;
+	api_exec_light(req, &n->nid, SD_OP_KILL_NODE);
+	free(nodes);
+}
+
+static void api_post_node_reset(struct http_request *req, char **segs,
+				struct json_object *body)
+{
+	static const char * const params[] = { NULL };
+	struct sd_node *nodes, *n;
+	int id;
+
+	if (!api_check_params(req, body, params))
+		return;
+	n = api_lookup_node(req, segs[1], &nodes, &id);
+	if (!n)
+		return;
+	api_exec_light(req, &n->nid, SD_OP_RESET);
+	free(nodes);
+}
+
+static void api_post_node_md(struct http_request *req, char **segs,
+			     struct json_object *body)
+{
+	static const char * const params[] = { "disks", "force", NULL };
+	bool plug = !strcmp(segs[3], "plug"), force;
+	struct sd_node *nodes, *n;
+	struct json_object *disks;
+	struct strbuf buf = STRBUF_INIT;
+	struct sd_req hdr;
+	size_t nr;
+	int id, ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param(req, body, "disks", json_type_array, true, &disks) ||
+	    !api_param_bool(req, body, "force", &force))
+		return;
+	nr = json_object_array_length(disks);
+	if (nr == 0) {
+		api_error(req, BAD_REQUEST, "Parameter 'disks' is empty");
+		return;
+	}
+	for (size_t i = 0; i < nr; i++) {
+		struct json_object *d = json_object_array_get_idx(disks, i);
+		const char *path;
+
+		if (!json_object_is_type(d, json_type_string) ||
+		    !(path = json_object_get_string(d))[0] ||
+		    strchr(path, ',')) {
+			api_error(req, BAD_REQUEST, "Parameter 'disks' must be "
+				  "an array of paths without ','");
+			goto out;
+		}
+		if (i)
+			strbuf_addch(&buf, ',');
+		strbuf_addstr(&buf, path);
+	}
+	if (plug && !force) {
+		api_error(req, CONFLICT, "The directories to be plugged will be "
+			  "purged, set 'force' to plug them anyway");
+		goto out;
+	}
+	n = api_lookup_node(req, segs[1], &nodes, &id);
+	if (!n)
+		goto out;
+	sd_init_req(&hdr, plug ? SD_OP_MD_PLUG : SD_OP_MD_UNPLUG);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = buf.len + 1;
+	ret = api_exec(&n->nid, &hdr, buf.buf);
+	free(nodes);
+	if (ret == SD_RES_UNKNOWN)
+		/* none of the disks could be (un)plugged */
+		api_errorf(req, BAD_REQUEST, "No disk was %s, see the log of "
+			   "the node", plug ? "plugged" : "unplugged");
+	else if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+out:
+	strbuf_release(&buf);
+}
+
+static void api_put_node_loglevel(struct http_request *req, char **segs,
+				  struct json_object *body)
+{
+	static const char * const params[] = { "level", NULL };
+	struct sd_node *nodes, *n;
+	struct json_object *obj = NULL;
+	struct sd_req hdr;
+	int32_t level = -1;
+	int id, ret;
+
+	if (!api_check_params(req, body, params))
+		return;
+	json_object_object_get_ex(body, "level", &obj);
+	if (obj && json_object_is_type(obj, json_type_string)) {
+		for (int i = 0; i < (int)ARRAY_SIZE(api_loglevels); i++)
+			if (!strcmp(json_object_get_string(obj),
+				    api_loglevels[i]))
+				level = i;
+	} else if (obj && json_object_is_type(obj, json_type_int)) {
+		int64_t v = json_object_get_int64(obj);
+
+		if (v >= 0 && v < (int64_t)ARRAY_SIZE(api_loglevels))
+			level = v;
+	}
+	if (!obj) {
+		api_error(req, BAD_REQUEST, "Missing parameter 'level'");
+		return;
+	}
+	if (level < 0) {
+		api_error(req, BAD_REQUEST, "Parameter 'level' must be a log "
+			  "level, see /loglevels");
+		return;
+	}
+	n = api_lookup_node(req, segs[1], &nodes, &id);
+	if (!n)
+		return;
+	sd_init_req(&hdr, SD_OP_SET_LOGLEVEL);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(level);
+	ret = api_exec(&n->nid, &hdr, &level);
+	free(nodes);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_get_node_loglevel(req, segs);
+}
+
+static void api_put_node_throttle(struct http_request *req, char **segs,
+				  struct json_object *body)
+{
+	static const char * const params[] = {
+		"max_exec_count", "queue_work_interval", NULL,
+	};
+	struct recovery_throttling rthrottle = {};
+	uint64_t max = 0, interval = 0;
+	struct sd_node *nodes, *n;
+	struct sd_req hdr;
+	int id, ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_uint(req, body, "max_exec_count", true, 0, UINT32_MAX,
+			    &max) ||
+	    !api_param_uint(req, body, "queue_work_interval", true, 0,
+			    INT64_MAX, &interval))
+		return;
+	if (!max != !interval) {
+		api_error(req, BAD_REQUEST, "Set both 'max_exec_count' and "
+			  "'queue_work_interval' to enable the throttling, or "
+			  "both to 0 to disable it");
+		return;
+	}
+	n = api_lookup_node(req, segs[1], &nodes, &id);
+	if (!n)
+		return;
+	rthrottle.max_exec_count = max;
+	rthrottle.queue_work_interval = interval;
+	sd_init_req(&hdr, SD_OP_SET_RECOVERY);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(rthrottle);
+	ret = api_exec(&n->nid, &hdr, &rthrottle);
+	free(nodes);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_get_node_throttle(req, segs);
+}
+
+static void api_put_node_vnodes(struct http_request *req, char **segs,
+				struct json_object *body)
+{
+	static const char * const params[] = { "vnodes", NULL };
+	struct sd_node *nodes, *n;
+	uint64_t vnodes = 0;
+	struct sd_req hdr;
+	int32_t nr_vnodes;
+	int id, ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_uint(req, body, "vnodes", true, 1, UINT16_MAX, &vnodes))
+		return;
+	n = api_lookup_node(req, segs[1], &nodes, &id);
+	if (!n)
+		return;
+	nr_vnodes = vnodes;
+	sd_init_req(&hdr, SD_OP_SET_VNODES);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(nr_vnodes);
+	ret = api_exec(&n->nid, &hdr, &nr_vnodes);
+	free(nodes);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
 static void api_get_index(struct http_request *req, char **segs);
 
 static void api_get_openapi(struct http_request *req, char **segs)
@@ -1156,9 +1866,14 @@ static void api_get_openapi(struct http_request *req, char **segs)
 
 #define ANY "*"		/* a path segment matching anything */
 
+typedef void (*api_write_fn)(struct http_request *req, char **segs,
+			     struct json_object *body);
+
 struct api_route {
 	const char *segs[API_MAX_SEGS];	/* below API_PATH */
 	void (*get)(struct http_request *req, char **segs);
+	api_write_fn put;
+	api_write_fn post;
 };
 
 /* The first match wins: fixed segments go before ANY in the same place */
@@ -1169,11 +1884,26 @@ static const struct api_route api_routes[] = {
 	{ { "nodes", "info" }, api_get_node_info },
 	{ { "nodes", "recovery" }, api_get_node_recovery },
 	{ { "nodes", ANY, "md" }, api_get_node_md },
-	{ { "nodes", ANY, "loglevel" }, api_get_node_loglevel },
+	{ { "nodes", ANY, "md", "plug" }, .post = api_post_node_md },
+	{ { "nodes", ANY, "md", "unplug" }, .post = api_post_node_md },
+	{ { "nodes", ANY, "loglevel" }, api_get_node_loglevel,
+	  .put = api_put_node_loglevel },
 	{ { "nodes", ANY, "stat" }, api_get_node_stat },
-	{ { "nodes", ANY, "recovery-throttle" }, api_get_node_throttle },
+	{ { "nodes", ANY, "recovery-throttle" }, api_get_node_throttle,
+	  .put = api_put_node_throttle },
+	{ { "nodes", ANY, "vnodes" }, .put = api_put_node_vnodes },
+	{ { "nodes", ANY, "kill" }, .post = api_post_node_kill },
+	{ { "nodes", ANY, "reset" }, .post = api_post_node_reset },
 	{ { "loglevels" }, api_get_loglevels },
 	{ { "cluster" }, api_get_cluster },
+	{ { "cluster", "format" }, .post = api_post_cluster_format },
+	{ { "cluster", "shutdown" }, .post = api_post_cluster_shutdown },
+	{ { "cluster", "recover", "force" }, .post = api_post_cluster_recover },
+	{ { "cluster", "recover", "enable" }, .post = api_post_cluster_recover },
+	{ { "cluster", "recover", "disable" },
+	  .post = api_post_cluster_recover },
+	{ { "cluster", "reweight" }, .post = api_post_cluster_reweight },
+	{ { "cluster", "alter-copy" }, .post = api_post_cluster_alter_copy },
 	{ { "vdis" }, api_get_vdis },
 	{ { "vdis", ANY }, api_get_vdis },
 	{ { "vdis", ANY, "attrs", ANY }, api_get_vdi_attr },
@@ -1237,13 +1967,30 @@ static void api_handle_request(struct http_request *req)
 		goto out;
 	}
 	for (size_t i = 0; i < ARRAY_SIZE(api_routes); i++) {
-		if (!api_route_match(&api_routes[i], segs + 1))
+		const struct api_route *r = &api_routes[i];
+		api_write_fn write = NULL;
+		struct json_object *body;
+
+		if (!api_route_match(r, segs + 1))
 			continue;
-		if (req->opcode == HTTP_GET)
-			api_routes[i].get(req, segs + 1);
-		else
+		if (req->opcode == HTTP_GET && r->get) {
+			r->get(req, segs + 1);
+			goto out;
+		}
+		if (req->opcode == HTTP_PUT)
+			write = r->put;
+		else if (req->opcode == HTTP_POST)
+			write = r->post;
+		if (!write) {
 			api_error(req, METHOD_NOT_ALLOWED,
 				  "Method not allowed");
+			goto out;
+		}
+		body = api_read_body(req);
+		if (body) {
+			write(req, segs + 1, body);
+			json_object_put(body);
+		}
 		goto out;
 	}
 	api_error(req, NOT_FOUND, "No such resource");
