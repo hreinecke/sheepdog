@@ -1171,8 +1171,16 @@ int ana_log_entries(uint32_t subsys_id, unsigned int portid,
 	return grp_ptr - log;
 }
 
+/*
+ * Fill 'id' with the NSIDs of 'subsys' greater than 'start_nsid', in
+ * ascending order (the order of ns_root), for the Active Namespace ID list
+ * if 'active' is set, or the Allocated one otherwise.  A namespace only
+ * becomes active once it is registered: until then, the identify commands
+ * fail with Namespace Not Ready, and the host gets a Namespace Attribute
+ * Changed event once registration succeeds (see register_namespace()).
+ */
 int identify_active_ns(struct nofuse_subsystem *subsys, uint32_t start_nsid,
-		       char *id, size_t len, bool enabled)
+		       char *id, size_t len, bool active)
 {
 	uint32_t *nsid = (uint32_t *)id;
 	struct nofuse_namespace *ns;
@@ -1188,7 +1196,7 @@ int identify_active_ns(struct nofuse_subsystem *subsys, uint32_t start_nsid,
 			continue;
 		if (id_len + sizeof(*nsid) > len)
 			break;
-		if (enabled && !ns->enabled)
+		if (active && (!ns->enabled || !ns->registered))
 			continue;
 		memcpy(nsid, &n, sizeof(uint32_t));
 		nsid++;

@@ -693,6 +693,11 @@ static int handle_identify_ctrl_nvm(struct nofuse_queue *ep,
 	return len;
 }
 
+/*
+ * The handlers of the per-namespace identify commands and the namespace
+ * lists return the length of the data, or the negated NVMe status they fail
+ * with, see handle_identify().
+ */
 static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 			      uint8_t *id_buf, uint64_t len)
 {
@@ -700,15 +705,23 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 	struct nvme_id_ns id;
 	uint64_t eui64, nguid;
 
-	ns = lookup_namespace(ep->ctrl, nsid);
-	if (!ns)
-		return NVME_SC_INVALID_NS | NVME_SC_DNR;
-	if (!ns->registered) {
-		put_namespace(ns);
-		return NVME_SC_NS_NOT_READY;
-	}
+	if (nsid == 0 || nsid > MAX_NSID)
+		return -(NVME_SC_INVALID_NS | NVME_SC_DNR);
 
 	memset(&id, 0, sizeof(id));
+	ns = lookup_namespace(ep->ctrl, nsid);
+	if (!ns) {
+		/*
+		 * An inactive NSID: all zeroes, which the host takes for a
+		 * namespace which isn't there (NCAP 0), like on a kernel
+		 * target.
+		 */
+		goto out;
+	}
+	if (!ns->registered) {
+		put_namespace(ns);
+		return -NVME_SC_NS_NOT_READY;
+	}
 
 	/*
 	 * A namespace with a UUID is identified by it alone, like on a
@@ -777,7 +790,7 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 	 */
 	id.dlfeat = 0x1;
 	put_namespace(ns);
-
+out:
 	if (len > sizeof(id))
 		len = sizeof(id);
 
@@ -791,6 +804,10 @@ static int handle_identify_ns_active_list(struct nofuse_queue *ep,
 					  uint8_t *id_buf, size_t len)
 {
 	int ret;
+
+	/* see the NVMe Base Specification, CNS 02h and 10h */
+	if (nsid == 0xfffffffe || nsid == NVME_NSID_ALL)
+		return -(NVME_SC_INVALID_NS | NVME_SC_DNR);
 
 	memset(id_buf, 0, len);
 	ret = identify_active_ns(ep->ctrl->subsys, nsid,
@@ -806,6 +823,10 @@ static int handle_identify_ns_present_list(struct nofuse_queue *ep,
 					   uint8_t *id_buf, size_t len)
 {
 	int ret;
+
+	/* see the NVMe Base Specification, CNS 02h and 10h */
+	if (nsid == 0xfffffffe || nsid == NVME_NSID_ALL)
+		return -(NVME_SC_INVALID_NS | NVME_SC_DNR);
 
 	memset(id_buf, 0, len);
 	ret = identify_active_ns(ep->ctrl->subsys, nsid,
@@ -827,7 +848,7 @@ static int __handle_identify_ns_desc_list(struct nofuse_queue *ep,
 	memset(desc_list, 0, len);
 
 	if (desc_len < sizeof(*desc) + NVME_NIDT_UUID_LEN)
-		return -EINVAL;
+		return -(NVME_SC_INVALID_FIELD | NVME_SC_DNR);
 	desc = (struct nvme_ns_id_desc *)desc_list;
 	desc->nidt = NVME_NIDT_UUID;
         desc->nidl = NVME_NIDT_UUID_LEN;
@@ -897,11 +918,11 @@ static int handle_identify_ns_desc_list(struct nofuse_queue *ep, uint32_t nsid,
 
 	ns = lookup_namespace(ep->ctrl, nsid);
 	if (!ns)
-		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+		return -(NVME_SC_INVALID_NS | NVME_SC_DNR);
 	if (ns->registered)
 		ret = __handle_identify_ns_desc_list(ep, ns, desc_list, len);
 	else
-		ret = NVME_SC_NS_NOT_READY;
+		ret = -NVME_SC_NS_NOT_READY;
 	put_namespace(ns);
 	return ret;
 }
@@ -915,10 +936,10 @@ static int handle_identify_cs_indep_ns(struct nofuse_queue *ep,
 
 	ns = lookup_namespace(ep->ctrl, nsid);
 	if (!ns)
-		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+		return -(NVME_SC_INVALID_NS | NVME_SC_DNR);
 	if (!ns->registered) {
 		put_namespace(ns);
-		return NVME_SC_NS_NOT_READY;
+		return -NVME_SC_NS_NOT_READY;
 	}
 
 	memset(&id, 0, sizeof(id));
@@ -986,8 +1007,6 @@ static int handle_identify(struct nofuse_queue *ep, struct ep_qe *qe,
 			id_len = handle_identify_ns_active_list(ep, nsid,
 								qe->data,
 								qe->data_len);
-			if (id_len < 0)
-				return NVME_SC_INTERNAL;
 			break;
 		}
 		ctrl_err(ep, "unsupported identify ctrl csi %u", csi);
@@ -1006,14 +1025,15 @@ static int handle_identify(struct nofuse_queue *ep, struct ep_qe *qe,
 		return NVME_SC_BAD_ATTRIBUTES | NVME_SC_DNR;
 	}
 
+	/* see handle_identify_ns() */
 	if (id_len < 0)
-		return NVME_SC_INVALID_NS;
+		return -id_len;
 
 	if (id_len > qe->data_len) {
 		ctrl_err(ep, "buffer truncated");
 		id_len = qe->data_len;
 	}
-		
+
 	qe->data_pos = 0;
 	ret = ep->ops->rma_write(ep, qe, qe->data, qe->data_addr, id_len,
 				 qe->data_key, qe->data_mr);
