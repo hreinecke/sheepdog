@@ -429,6 +429,14 @@ bool get_cluster_uuid(const struct cluster_info *cinfo, uint8_t *uuid)
 	return true;
 }
 
+/* The store driver a format uses: the one of the node, or the requested one */
+static struct store_driver *make_fs_store_driver(const char *store_name)
+{
+	if (strlen((const char *)sys->ninfo.store))
+		return find_store_driver((const char *)sys->ninfo.store);
+	return find_store_driver(store_name);
+}
+
 #ifdef HAVE_NVMET
 /*
  * Formatting the cluster is an NVM Subsystem Reset: before cluster_make_fs()
@@ -444,11 +452,19 @@ bool get_cluster_uuid(const struct cluster_info *cinfo, uint8_t *uuid)
  */
 static int cluster_make_fs_prepare(struct request *req)
 {
-	struct vnode_info *vinfo = get_vnode_info();
+	struct vnode_info *vinfo;
 	struct sd_node *n;
 	struct sd_req hdr;
 	int ret = SD_RES_SUCCESS, err;
 
+	/*
+	 * The format would fail on an unknown store in cluster_make_fs(), and
+	 * leave the subsystems reset, refusing all connects.
+	 */
+	if (!make_fs_store_driver(req->data))
+		return SD_RES_NO_STORE;
+
+	vinfo = get_vnode_info();
 	if (!vinfo)
 		return wait_for_requests_drain(req, RESET_DRAIN_TIMEOUT,
 					       nvmet_subsys_reset_ctrls);
@@ -489,10 +505,7 @@ static int cluster_make_fs(const struct sd_req *req, struct sd_rsp *rsp,
 	int32_t nr_vnodes;
 	struct vnode_info *vinfo = get_vnode_info();
 
-	if (strlen((const char *)sys->ninfo.store))
-		driver = find_store_driver((const char *)sys->ninfo.store);
-	else
-		driver = find_store_driver(data);
+	driver = make_fs_store_driver(data);
 	if (!driver) {
 		ret = SD_RES_NO_STORE;
 		goto out;
