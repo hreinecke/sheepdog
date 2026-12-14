@@ -326,6 +326,27 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 		  cdw10, fid, sel);
 
 	switch (fid) {
+	case NVME_FEAT_ARBITRATION:
+	case NVME_FEAT_POWER_MGMT:
+	case NVME_FEAT_TEMP_THRESH:
+	case NVME_FEAT_ERR_RECOVERY:
+	case NVME_FEAT_IRQ_COALESCE:
+	case NVME_FEAT_IRQ_CONFIG:
+	case NVME_FEAT_WRITE_ATOMIC:
+		/*
+		 * Mandatory, but meaningless for a fabrics target: report
+		 * all zeroes, neither saveable nor changeable, like Linux
+		 * nvmet does.
+		 */
+		qe->resp.result.u32 = 0;
+		return 0;
+	case NVME_FEAT_VOLATILE_WC:
+		/* only with a write cache, which is always enabled */
+		if (ep->ctrl->subsys->type != NVME_NQN_NVM ||
+		    !ep->ctrl->subsys->wce)
+			return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+		qe->resp.result.u32 = htole32(sel == 3 ? 0 : 1);
+		return 0;
 	case NVME_FEAT_NUM_QUEUES:
 		switch (sel) {
 		case 0:
@@ -1287,9 +1308,10 @@ static int format_fw_slot_log(uint8_t *data, uint64_t offset, int len)
 /*
  * Feature Identifiers Supported and Effects log page: the features
  * handle_get_features() and handle_set_features() handle, and their
- * scope.
+ * scope; not the mandatory ones which just read as zeroes.
  */
-static int format_features_log(uint8_t *data, uint64_t offset, int len)
+static int format_features_log(struct nofuse_queue *ep, uint8_t *data,
+			       uint64_t offset, int len)
 {
 	struct nvme_supported_features_log log;
 
@@ -1300,6 +1322,9 @@ static int format_features_log(uint8_t *data, uint64_t offset, int len)
 	log.fis[NVME_FEAT_ASYNC_EVENT] =
 	log.fis[NVME_FEAT_KATO] =
 		htole32(NVME_FIS_FSUPP | NVME_FIS_CSCPE);
+	if (ep->ctrl->subsys->wce)
+		log.fis[NVME_FEAT_VOLATILE_WC] =
+			htole32(NVME_FIS_FSUPP | NVME_FIS_CSCPE);
 	log.fis[NVME_FEAT_RESV_MASK] =
 	log.fis[NVME_FEAT_RESV_PERSIST] =
 		htole32(NVME_FIS_FSUPP | NVME_FIS_NSCPE);
@@ -1373,7 +1398,7 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 	case NVME_LOG_FEATURES:
 		if (ep->ctrl->subsys->type != NVME_NQN_NVM)
 			return NVME_SC_INVALID_LOG_PAGE | NVME_SC_DNR;
-		log_len = format_features_log(qe->data, qe->data_pos,
+		log_len = format_features_log(ep, qe->data, qe->data_pos,
 					      qe->data_len);
 		break;
 	case NVME_LOG_CMD_EFFECTS:
