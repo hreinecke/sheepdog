@@ -1281,6 +1281,7 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		log_page = qe->data;
 		memset(log_page, 0, qe->data_len);
 		log_page[NVME_LOG_SUPPORTED] = htole32(1);
+		log_page[NVME_LOG_ERROR] = htole32(1);
 		log_page[NVME_LOG_CMD_EFFECTS] = htole32(1);
 		if (ep->ctrl->subsys->type == NVME_NQN_NVM) {
 			log_page[NVME_LOG_SMART] = htole32(1);
@@ -1303,6 +1304,14 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		memcpy(qe->data, &resv_log, log_len);
 		break;
 	}
+	case NVME_LOG_ERROR:
+		/*
+		 * Error Information Log: command errors aren't recorded, so
+		 * all entries have an Error Count of 0, i.e. are invalid.
+		 */
+		log_len = qe->data_len;
+		memset(qe->data, 0, log_len);
+		break;
 	case NVME_LOG_SMART:
 		/* SMART Log */
 		log_len = qe->data_len;
