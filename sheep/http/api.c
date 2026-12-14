@@ -11,6 +11,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
 #include <time.h>
 #include <uuid/uuid.h>
 
@@ -20,6 +21,7 @@
 #include "fec.h"
 #include "strbuf.h"
 #include "base64.h"
+#include "option.h"
 #include <crypt.h>
 #ifdef HAVE_CRYPTO
 #include "crypto.h"
@@ -1156,7 +1158,8 @@ out:
  * body.  Where dog asks for a confirmation, the request needs "force": true.
  */
 
-#define API_MAX_BODY (64 * 1024)
+/* a VDI attribute value of 64K, escaped */
+#define API_MAX_BODY (512 * 1024)
 
 __printf(3, 4)
 static void api_errorf(struct http_request *req, enum http_status status,
@@ -2314,6 +2317,1219 @@ out:
 	free(h);
 }
 
+/*
+ * VDI writes.  A VDI name is only unique within its ACL, so like dog's '-A'
+ * the parameter "acl" names the ACL the VDI is looked up in, or created in:
+ * no ACL if it's missing.
+ */
+
+/* The number of data index entries dog vdi delete zeroes in one write */
+#define API_RECLAIM_BATCH 128
+
+/*
+ * The ACL parameter 'name': an ACL, "none" (or missing) for no ACL,
+ * "shared" for the VDIs shared without ACL, and "any" for all, which only
+ * does to look up an existing VDI, not for a 'new' one.
+ */
+static bool api_param_acl(struct http_request *req, struct json_object *body,
+			  const char *name, bool new, uint32_t *acl)
+{
+	struct json_object *obj;
+	const char *s;
+
+	*acl = LOCK_TYPE_NORMAL;
+	if (!api_param(req, body, name, json_type_string, false, &obj))
+		return false;
+	if (!obj)
+		return true;
+	s = json_object_get_string(obj);
+	if (!strcmp(s, "none"))
+		return true;
+	if (!strcmp(s, "shared")) {
+		*acl = LOCK_TYPE_SHARED;
+		return true;
+	}
+	if (!strcmp(s, "any")) {
+		if (new) {
+			api_errorf(req, BAD_REQUEST, "'any' cannot be the ACL "
+				   "of a new VDI");
+			return false;
+		}
+		*acl = LOCK_TYPE_ANY;
+		return true;
+	}
+	return api_lookup_acl(req, s, acl, NULL);
+}
+
+/*
+ * The snapshot of a VDI, its id or its tag: '*snapid' is 0 and 'tag' (of
+ * SD_MAX_VDI_TAG_LEN bytes) empty if the parameter is missing
+ */
+static bool api_param_snapshot(struct http_request *req,
+			       struct json_object *body, bool required,
+			       uint32_t *snapid, char *tag)
+{
+	struct json_object *obj;
+
+	*snapid = 0;
+	tag[0] = '\0';
+	if (!json_object_object_get_ex(body, "snapshot", &obj) ||
+	    json_object_is_type(obj, json_type_null)) {
+		if (!required)
+			return true;
+		api_error(req, BAD_REQUEST, "Missing parameter 'snapshot'");
+		return false;
+	}
+	if (json_object_is_type(obj, json_type_int)) {
+		int64_t v = json_object_get_int64(obj);
+
+		if (v >= 1 && v <= UINT32_MAX) {
+			*snapid = v;
+			return true;
+		}
+	} else if (json_object_is_type(obj, json_type_string)) {
+		const char *s = json_object_get_string(obj);
+
+		if (*s && strlen(s) < SD_MAX_VDI_TAG_LEN) {
+			pstrcpy(tag, SD_MAX_VDI_TAG_LEN, s);
+			return true;
+		}
+	}
+	api_errorf(req, BAD_REQUEST, "Parameter 'snapshot' must be a snapshot "
+		   "id or a tag of 1 to %d characters", SD_MAX_VDI_TAG_LEN - 1);
+	return false;
+}
+
+/* A size in bytes: a number, or a string with a suffix like "10G" */
+static bool api_param_size(struct http_request *req, struct json_object *body,
+			   const char *name, uint64_t *size)
+{
+	struct json_object *obj;
+
+	if (!json_object_object_get_ex(body, name, &obj) ||
+	    json_object_is_type(obj, json_type_null)) {
+		api_errorf(req, BAD_REQUEST, "Missing parameter '%s'", name);
+		return false;
+	}
+	if (json_object_is_type(obj, json_type_int)) {
+		int64_t v = json_object_get_int64(obj);
+
+		if (v >= 0) {
+			*size = v;
+			return true;
+		}
+	} else if (json_object_is_type(obj, json_type_string)) {
+		const char *s = json_object_get_string(obj);
+
+		if (isdigit((unsigned char)*s) && option_parse_size(s, size) == 0)
+			return true;
+	}
+	api_errorf(req, BAD_REQUEST, "Parameter '%s' must be a number of bytes, "
+		   "or a string with a suffix B, K, M, G, T or P", name);
+	return false;
+}
+
+/* The error of a request on the VDI 'name' */
+static void api_vdi_error(struct http_request *req, const char *name, int ret)
+{
+	switch (ret) {
+	case SD_RES_NO_VDI:
+		api_errorf(req, NOT_FOUND, "No such VDI '%s'", name);
+		break;
+	case SD_RES_VDI_DENIED:
+		api_errorf(req, NOT_FOUND, "VDI '%s' is in another ACL, see the "
+			   "parameter 'acl'", name);
+		break;
+	case SD_RES_NO_TAG:
+		api_errorf(req, NOT_FOUND, "No such snapshot of VDI '%s'", name);
+		break;
+	case SD_RES_VDI_EXIST:
+		api_errorf(req, CONFLICT, "A VDI '%s' exists already", name);
+		break;
+	case SD_RES_VDI_LOCKED:
+		api_errorf(req, CONFLICT, "VDI '%s' is locked", name);
+		break;
+	case SD_RES_VDI_NOT_LOCKED:
+		api_errorf(req, CONFLICT, "VDI '%s' is not locked", name);
+		break;
+	case SD_RES_FULL_VDI:
+	case SD_RES_READONLY:
+		api_error(req, CONFLICT, sd_strerror(ret));
+		break;
+	default:
+		api_write_error(req, ret);
+		break;
+	}
+}
+
+/* Look up the VDI 'name', or its snapshot 'snapid' resp. 'tag', in 'acl' */
+static int api_find_vdi(const char *name, uint32_t snapid, const char *tag,
+			uint32_t acl, uint32_t *vid)
+{
+	char buf[SD_MAX_VDI_LEN + SD_MAX_VDI_TAG_LEN] = {};
+	struct sd_req hdr;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	int ret;
+
+	if (strlen(name) >= SD_MAX_VDI_LEN)
+		return SD_RES_NO_VDI;
+	pstrcpy(buf, SD_MAX_VDI_LEN, name);
+	if (tag)
+		pstrcpy(buf + SD_MAX_VDI_LEN, SD_MAX_VDI_TAG_LEN, tag);
+	sd_init_req(&hdr, SD_OP_GET_VDI_INFO);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	hdr.vdi.snapid = snapid;
+	hdr.vdi.acl = acl;
+	ret = exec_local_req(&hdr, buf);
+	if (ret == SD_RES_SUCCESS)
+		*vid = rsp->vdi.vdi_id;
+	return ret;
+}
+
+/*
+ * Look up the VDI and read its header into 'h', if not NULL; replies and
+ * returns false if that fails
+ */
+static bool api_open_vdi(struct http_request *req, const char *name,
+			 uint32_t snapid, const char *tag, uint32_t acl,
+			 uint32_t *vid, struct sd_inode_header *h)
+{
+	int ret = api_find_vdi(name, snapid, tag, acl, vid);
+
+	if (ret == SD_RES_SUCCESS && h)
+		ret = sd_read_object(vid_to_vdi_oid(*vid), (char *)h,
+				     SD_INODE_HEADER_SIZE, 0);
+	if (ret != SD_RES_SUCCESS) {
+		api_vdi_error(req, name, ret);
+		return false;
+	}
+	return true;
+}
+
+/* The ACLs and the hosts have their own endpoints */
+static bool api_is_data_vdi(struct http_request *req, const char *name,
+			    const struct sd_inode_header *h)
+{
+	if (vdi_is_acl(h)) {
+		api_errorf(req, CONFLICT, "'%s' is an ACL, see /acls", name);
+		return false;
+	}
+	if (vdi_is_member(h)) {
+		api_errorf(req, CONFLICT, "'%s' is an NVMe host, see "
+			   "/nvme/hosts", name);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * The error of creating the VDI 'name': VDI names are unique across the
+ * ACLs, the lookups of other requests are limited to one
+ */
+static void api_new_vdi_error(struct http_request *req, const char *name,
+			      int ret)
+{
+	if (ret == SD_RES_VDI_DENIED)
+		api_errorf(req, CONFLICT, "A VDI '%s' exists in another ACL",
+			   name);
+	else
+		api_vdi_error(req, name, ret);
+}
+
+static int api_new_data_vdi(const char *name, uint64_t size, uint32_t base_vid,
+			    uint32_t acl, bool snapshot, uint8_t copies,
+			    uint8_t copy_policy, uint8_t store_policy,
+			    uint8_t block_size_shift, uint32_t *vid)
+{
+	char buf[SD_MAX_VDI_LEN] = {};
+	struct sd_req hdr;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	int ret;
+
+	pstrcpy(buf, sizeof(buf), name);
+	sd_init_req(&hdr, SD_OP_NEW_VDI);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	hdr.vdi.base_vdi_id = base_vid;
+	hdr.vdi.snapid = snapshot ? 1 : 0;
+	hdr.vdi.vdi_size = size;
+	hdr.vdi.copies = copies;
+	hdr.vdi.copy_policy = copy_policy;
+	hdr.vdi.store_policy = store_policy;
+	hdr.vdi.block_size_shift = block_size_shift;
+	hdr.vdi.acl = acl;
+	ret = exec_local_req(&hdr, buf);
+	if (ret == SD_RES_SUCCESS)
+		*vid = rsp->vdi.vdi_id;
+	return ret;
+}
+
+/*
+ * Create the data objects of the new VDI 'vid': with the data of the VDI
+ * 'src' it is cloned from, if not NULL, where that has data, else empty
+ * ones; those 'src' has no data in only with 'prealloc'.  'nr_objs' is the
+ * number of objects of the VDI.
+ */
+static int api_fill_vdi(uint32_t vid, const struct sd_inode *src,
+			uint32_t nr_objs, bool prealloc)
+{
+	struct sd_inode *inode = xmalloc(sizeof(*inode));
+	uint64_t object_size;
+	char *buf = NULL;
+	int ret;
+
+	ret = sd_read_object(vid_to_vdi_oid(vid), (char *)inode,
+			     sizeof(*inode), 0);
+	if (ret != SD_RES_SUCCESS)
+		goto out;
+	object_size = UINT64_C(1) << inode->header.block_size_shift;
+	if (src)
+		buf = xmalloc(object_size);
+	for (uint32_t idx = 0; idx < nr_objs; idx++) {
+		uint32_t src_vid = src ? sd_inode_get_vid(src, idx) : 0;
+		unsigned int len = 0;
+
+		if (src_vid) {
+			ret = sd_read_object(vid_to_data_oid(src_vid, idx), buf,
+					     object_size, 0);
+			if (ret != SD_RES_SUCCESS)
+				goto out;
+			len = object_size;
+		} else if (!prealloc)
+			continue;
+		ret = sd_write_object(vid_to_data_oid(vid, idx), buf, len, 0,
+				      true);
+		if (ret != SD_RES_SUCCESS)
+			goto out;
+		sd_inode_set_vid(inode, idx, vid);
+		ret = sd_inode_write_vid(inode, idx, vid, vid, 0, false, true);
+		if (ret != SD_RES_SUCCESS)
+			goto out;
+	}
+out:
+	free(buf);
+	free(inode);
+	return ret;
+}
+
+/*
+ * Delete the VDI 'name', or its snapshot: like dog, zero its data index
+ * first, which has the gateway drop the references of its objects; sheep
+ * only deletes a VDI without any.  A hypervolume's objects sheep deletes
+ * itself.
+ */
+static int api_delete_vdi_objs(const char *name, uint32_t snapid,
+			       const char *tag, uint32_t acl, uint32_t vid,
+			       const struct sd_inode_header *h)
+{
+	char buf[SD_MAX_VDI_LEN + SD_MAX_VDI_TAG_LEN] = {};
+	uint32_t *index = NULL, nr = 0, i = 0;
+	struct sd_req hdr;
+	int ret;
+
+	if (!vdi_is_acl(h) && !vdi_is_member(h) &&
+	    !sd_store_policy_is_hyper(h))
+		nr = count_data_objs(h);
+	if (nr) {
+		index = xmalloc(nr * sizeof(*index));
+		ret = sd_read_object(vid_to_vdi_oid(vid), (char *)index,
+				     nr * sizeof(*index),
+				     offsetof(struct sd_inode, data_vdi_id));
+		if (ret != SD_RES_SUCCESS)
+			goto out;
+	}
+	while (i < nr) {
+		uint32_t start, n = 0;
+
+		while (i < nr && !index[i])
+			i++;
+		if (i == nr)
+			break;
+		for (start = i; i < nr && n < API_RECLAIM_BATCH; i++) {
+			if (index[i]) {
+				index[i] = 0;
+				n++;
+			}
+		}
+		ret = sd_write_object(vid_to_vdi_oid(vid),
+				      (char *)&index[start],
+				      (i - start) * sizeof(*index),
+				      offsetof(struct sd_inode,
+					       data_vdi_id[start]), false);
+		if (ret != SD_RES_SUCCESS)
+			goto out;
+	}
+
+	pstrcpy(buf, SD_MAX_VDI_LEN, name);
+	if (tag)
+		pstrcpy(buf + SD_MAX_VDI_LEN, SD_MAX_VDI_TAG_LEN, tag);
+	sd_init_req(&hdr, SD_OP_DEL_VDI);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	hdr.vdi.snapid = snapid;
+	hdr.vdi.acl = acl;
+	ret = exec_local_req(&hdr, buf);
+out:
+	free(index);
+	return ret;
+}
+
+static void api_post_vdis(struct http_request *req, char **segs,
+			  struct json_object *body)
+{
+	static const char * const params[] = {
+		"name", "size", "copies", "hyper", "block_size_shift",
+		"prealloc", "uuid", "acl", NULL,
+	};
+	uint64_t size, block_size_shift = 0, object_size, max_size;
+	struct json_object *obj, *uuid_obj;
+	uint8_t copies, copy_policy;
+	bool hyper, prealloc;
+	const char *name;
+	struct sd_req hdr;
+	uint32_t acl, vid;
+	uuid_t uuid;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_name(req, body, "name", SD_MAX_VDI_LEN, &name) ||
+	    !api_param_size(req, body, "size", &size) ||
+	    !api_param_copies(req, body, &copies, &copy_policy) ||
+	    !api_param_bool(req, body, "hyper", &hyper) ||
+	    !api_param_uint(req, body, "block_size_shift", false, 20, 31,
+			    &block_size_shift) ||
+	    !api_param_bool(req, body, "prealloc", &prealloc) ||
+	    !api_param(req, body, "uuid", json_type_string, false,
+		       &uuid_obj) ||
+	    !api_param_acl(req, body, "acl", true, &acl))
+		return;
+	if (hyper && block_size_shift) {
+		api_error(req, BAD_REQUEST, "A hypervolume has the default "
+			  "object size, 'block_size_shift' cannot be set");
+		return;
+	}
+	uuid_clear(uuid);
+	if (uuid_obj && uuid_parse(json_object_get_string(uuid_obj), uuid)) {
+		api_error(req, BAD_REQUEST, "Parameter 'uuid' must be a UUID");
+		return;
+	}
+
+	if (hyper)
+		block_size_shift = SD_DEFAULT_BLOCK_SIZE_SHIFT;
+	if (!block_size_shift) {
+		struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+
+		sd_init_req(&hdr, SD_OP_CLUSTER_STATUS);
+		ret = exec_local_req(&hdr, NULL);
+		if (ret == SD_RES_SUCCESS && !rsp->cluster.ctime)
+			ret = SD_RES_WAIT_FOR_FORMAT;
+		if (ret != SD_RES_SUCCESS) {
+			api_sd_error(req, ret);
+			return;
+		}
+		object_size = UINT64_C(1) << rsp->cluster.block_size_shift;
+	} else
+		object_size = UINT64_C(1) << block_size_shift;
+	max_size = MIN(hyper ? (uint64_t)SD_MAX_VDI_SIZE :
+		       object_size * OLD_MAX_DATA_OBJS,
+		       (uint64_t)SD_MAX_VDI_SIZE);
+	if (size > max_size) {
+		api_errorf(req, BAD_REQUEST, "The size is larger than %"PRIu64
+			   " bytes%s", max_size, hyper ? "" :
+			   ", set 'hyper' or a larger 'block_size_shift'");
+		return;
+	}
+
+	ret = api_new_data_vdi(name, size, 0, acl, false, copies, copy_policy,
+			       hyper ? SD_HYPER_STORE_POLICY :
+			       SD_DEFAULT_STORE_POLICY, block_size_shift, &vid);
+	if (ret != SD_RES_SUCCESS) {
+		api_new_vdi_error(req, name, ret);
+		return;
+	}
+	if (!uuid_is_null(uuid)) {
+		ret = sd_write_object(vid_to_vdi_oid(vid), (char *)uuid,
+				      sizeof(uuid),
+				      offsetof(struct sd_inode_header, uuid),
+				      false);
+		if (ret != SD_RES_SUCCESS) {
+			api_errorf(req, INTERNAL_SERVER_ERROR, "VDI %"PRIx32
+				   " is created, but setting its UUID failed: "
+				   "%s", vid, sd_strerror(ret));
+			return;
+		}
+	}
+	if (prealloc) {
+		ret = api_fill_vdi(vid, NULL, DIV_ROUND_UP(size, object_size),
+				   true);
+		if (ret != SD_RES_SUCCESS) {
+			api_errorf(req, INTERNAL_SERVER_ERROR, "VDI %"PRIx32
+				   " is created, but preallocating its objects "
+				   "failed: %s", vid, sd_strerror(ret));
+			return;
+		}
+	}
+	obj = json_object_new_object();
+	JSON_ADD_STRING(obj, "name", name);
+	json_add_u32(obj, "vdi_id", vid);
+	api_reply(req, CREATED, obj);
+}
+
+static void api_delete_vdi(struct http_request *req, char **segs,
+			   struct json_object *body)
+{
+	static const char * const params[] = { "snapshot", "acl", NULL };
+	char tag[SD_MAX_VDI_TAG_LEN];
+	struct sd_inode_header *h;
+	uint32_t snapid, acl, vid;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_snapshot(req, body, false, &snapid, tag) ||
+	    !api_param_acl(req, body, "acl", false, &acl))
+		return;
+	h = xmalloc(SD_INODE_HEADER_SIZE);
+	if (!api_open_vdi(req, segs[1], snapid, tag, acl, &vid, h))
+		goto out;
+	if (vdi_is_acl(h)) {
+		api_errorf(req, CONFLICT, "'%s' is an ACL, see /acls", segs[1]);
+		goto out;
+	}
+	ret = api_delete_vdi_objs(segs[1], snapid, tag, acl, vid, h);
+	if (ret != SD_RES_SUCCESS)
+		api_vdi_error(req, segs[1], ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+out:
+	free(h);
+}
+
+/* Whether the VDI 'vid' has data objects of its own, in '*own' */
+static int api_has_own_objects(uint32_t vid, const struct sd_inode_header *h,
+			       bool *own)
+{
+	uint32_t nr = count_data_objs(h), *index;
+	int ret;
+
+	*own = false;
+	if (!nr)
+		return SD_RES_SUCCESS;
+	index = xmalloc(nr * sizeof(*index));
+	ret = sd_read_object(vid_to_vdi_oid(vid), (char *)index,
+			     nr * sizeof(*index),
+			     offsetof(struct sd_inode, data_vdi_id));
+	for (uint32_t i = 0; ret == SD_RES_SUCCESS && i < nr; i++)
+		if (index[i] == vid) {
+			*own = true;
+			break;
+		}
+	free(index);
+	return ret;
+}
+
+static void api_post_vdi_snapshot(struct http_request *req, char **segs,
+				  struct json_object *body)
+{
+	static const char * const params[] = {
+		"tag", "reduce_identical", "acl", NULL,
+	};
+	char tag[SD_MAX_VDI_TAG_LEN] = {};
+	struct sd_inode_header *h = NULL;
+	uint32_t acl, vid, new_vid;
+	struct json_object *obj;
+	bool reduce, own;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param(req, body, "tag", json_type_string, false, &obj) ||
+	    !api_param_bool(req, body, "reduce_identical", &reduce) ||
+	    !api_param_acl(req, body, "acl", true, &acl))
+		return;
+	if (obj) {
+		const char *s = json_object_get_string(obj);
+
+		/* dog takes a number for a snapshot id, not a tag */
+		if (!*s || strlen(s) >= SD_MAX_VDI_TAG_LEN ||
+		    strspn(s, "0123456789") == strlen(s)) {
+			api_errorf(req, BAD_REQUEST, "Parameter 'tag' must "
+				   "have 1 to %d characters, and not only "
+				   "digits", SD_MAX_VDI_TAG_LEN - 1);
+			return;
+		}
+		pstrcpy(tag, sizeof(tag), s);
+	}
+
+	/* With a tag, the lookup finds a snapshot which has it already */
+	ret = api_find_vdi(segs[1], 0, tag, acl, &vid);
+	if (ret == SD_RES_SUCCESS && tag[0]) {
+		api_errorf(req, CONFLICT, "VDI '%s' has a snapshot '%s' already",
+			   segs[1], tag);
+		return;
+	}
+	if (ret == SD_RES_NO_TAG)
+		ret = api_find_vdi(segs[1], 0, NULL, acl, &vid);
+	if (ret != SD_RES_SUCCESS) {
+		api_vdi_error(req, segs[1], ret);
+		return;
+	}
+	h = xmalloc(SD_INODE_HEADER_SIZE);
+	ret = sd_read_object(vid_to_vdi_oid(vid), (char *)h,
+			     SD_INODE_HEADER_SIZE, 0);
+	if (ret != SD_RES_SUCCESS) {
+		api_sd_error(req, ret);
+		goto out;
+	}
+	if (!api_is_data_vdi(req, segs[1], h))
+		goto out;
+	if (sd_store_policy_is_hyper(h)) {
+		api_error(req, CONFLICT, "Snapshots of hypervolumes are not "
+			  "supported");
+		goto out;
+	}
+	if (reduce) {
+		ret = api_has_own_objects(vid, h, &own);
+		if (ret != SD_RES_SUCCESS) {
+			api_sd_error(req, ret);
+			goto out;
+		}
+		if (!own) {
+			/* nothing changed since the last snapshot */
+			api_reply_buf(req, NO_CONTENT, "application/json",
+				      NULL, 0);
+			goto out;
+		}
+	}
+
+	ret = sd_write_object(vid_to_vdi_oid(vid), tag, SD_MAX_VDI_TAG_LEN,
+			      offsetof(struct sd_inode_header, tag), false);
+	if (ret == SD_RES_SUCCESS)
+		ret = api_new_data_vdi(segs[1], h->vdi_size, vid, acl, true,
+				       h->nr_copies, h->copy_policy,
+				       h->store_policy, h->block_size_shift,
+				       &new_vid);
+	if (ret != SD_RES_SUCCESS) {
+		api_vdi_error(req, segs[1], ret);
+		goto out;
+	}
+	obj = json_object_new_object();
+	JSON_ADD_STRING(obj, "name", segs[1]);
+	json_add_u32(obj, "vdi_id", new_vid);
+	json_add_u32(obj, "snapshot_vdi_id", vid);
+	json_add_u32(obj, "snapid", h->snap_id);
+	if (tag[0])
+		JSON_ADD_STRING(obj, "tag", tag);
+	api_reply(req, CREATED, obj);
+out:
+	free(h);
+}
+
+static void api_post_vdi_clone(struct http_request *req, char **segs,
+			       struct json_object *body)
+{
+	static const char * const params[] = {
+		"name", "snapshot", "prealloc", "no_share", "acl", NULL,
+	};
+	char tag[SD_MAX_VDI_TAG_LEN];
+	uint32_t snapid, acl, base_vid, new_vid;
+	struct sd_inode *inode = NULL;
+	bool prealloc, no_share;
+	struct json_object *obj;
+	const char *name;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_name(req, body, "name", SD_MAX_VDI_LEN, &name) ||
+	    !api_param_snapshot(req, body, true, &snapid, tag) ||
+	    !api_param_bool(req, body, "prealloc", &prealloc) ||
+	    !api_param_bool(req, body, "no_share", &no_share) ||
+	    !api_param_acl(req, body, "acl", true, &acl))
+		return;
+	inode = xmalloc(sizeof(*inode));
+	if (!api_open_vdi(req, segs[1], snapid, tag, acl, &base_vid,
+			  &inode->header))
+		goto out;
+	if (!api_is_data_vdi(req, segs[1], &inode->header))
+		goto out;
+	if (!vdi_is_snapshot(&inode->header)) {
+		api_error(req, BAD_REQUEST, "Only snapshots can be cloned");
+		goto out;
+	}
+	if (no_share || prealloc) {
+		/* the data index to copy, a B-tree needs all of it */
+		ret = sd_read_object(vid_to_vdi_oid(base_vid),
+				     (char *)inode + SD_INODE_HEADER_SIZE,
+				     sizeof(*inode) - SD_INODE_HEADER_SIZE,
+				     SD_INODE_HEADER_SIZE);
+		if (ret != SD_RES_SUCCESS) {
+			api_sd_error(req, ret);
+			goto out;
+		}
+	}
+
+	ret = api_new_data_vdi(name, inode->header.vdi_size,
+			       no_share ? 0 : base_vid, acl, false,
+			       inode->header.nr_copies,
+			       inode->header.copy_policy,
+			       inode->header.store_policy,
+			       inode->header.block_size_shift, &new_vid);
+	if (ret != SD_RES_SUCCESS) {
+		api_new_vdi_error(req, name, ret);
+		goto out;
+	}
+	if (no_share || prealloc) {
+		/* like dog, which copies the data of the snapshot then */
+		ret = api_fill_vdi(new_vid, inode,
+				   count_data_objs(&inode->header), prealloc);
+		if (ret != SD_RES_SUCCESS) {
+			api_errorf(req, INTERNAL_SERVER_ERROR, "VDI %"PRIx32
+				   " is created, but filling it failed: %s",
+				   new_vid, sd_strerror(ret));
+			goto out;
+		}
+	}
+	obj = json_object_new_object();
+	JSON_ADD_STRING(obj, "name", name);
+	json_add_u32(obj, "vdi_id", new_vid);
+	api_reply(req, CREATED, obj);
+out:
+	free(inode);
+}
+
+static void api_post_vdi_rollback(struct http_request *req, char **segs,
+				  struct json_object *body)
+{
+	static const char * const params[] = {
+		"snapshot", "force", "acl", NULL,
+	};
+	struct sd_inode_header *snap = NULL, *cur = NULL;
+	uint32_t snapid, acl, base_vid, cur_vid, new_vid;
+	char tag[SD_MAX_VDI_TAG_LEN];
+	struct json_object *obj;
+	bool force;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_snapshot(req, body, true, &snapid, tag) ||
+	    !api_param_bool(req, body, "force", &force) ||
+	    !api_param_acl(req, body, "acl", true, &acl))
+		return;
+	snap = xmalloc(SD_INODE_HEADER_SIZE);
+	cur = xmalloc(SD_INODE_HEADER_SIZE);
+	if (!api_open_vdi(req, segs[1], snapid, tag, acl, &base_vid, snap) ||
+	    !api_open_vdi(req, segs[1], 0, NULL, acl, &cur_vid, cur))
+		goto out;
+	if (!vdi_is_snapshot(snap)) {
+		api_error(req, BAD_REQUEST, "Parameter 'snapshot' must name a "
+			  "snapshot");
+		goto out;
+	}
+	if (!force) {
+		api_error(req, CONFLICT, "The rollback discards the changes "
+			  "made since the snapshot was taken, set 'force' to "
+			  "roll back anyway");
+		goto out;
+	}
+
+	/*
+	 * Like dog: a snapshot request based on the snapshot makes the
+	 * working VDI a snapshot, and the new one takes its place, eg as a
+	 * namespace of its ACL (see rebase_vdi()).  Then the old one goes.
+	 */
+	ret = api_new_data_vdi(segs[1], snap->vdi_size, base_vid, acl, true,
+			       snap->nr_copies, snap->copy_policy,
+			       snap->store_policy, snap->block_size_shift,
+			       &new_vid);
+	if (ret != SD_RES_SUCCESS) {
+		api_vdi_error(req, segs[1], ret);
+		goto out;
+	}
+	ret = api_delete_vdi_objs(segs[1], cur->snap_id, NULL, acl, cur_vid,
+				  cur);
+	if (ret != SD_RES_SUCCESS) {
+		api_errorf(req, INTERNAL_SERVER_ERROR, "VDI '%s' is rolled "
+			   "back, but deleting its previous state, now "
+			   "snapshot %"PRIu32", failed: %s", segs[1],
+			   cur->snap_id, sd_strerror(ret));
+		goto out;
+	}
+	obj = json_object_new_object();
+	JSON_ADD_STRING(obj, "name", segs[1]);
+	json_add_u32(obj, "vdi_id", new_vid);
+	api_reply(req, OK, obj);
+out:
+	free(cur);
+	free(snap);
+}
+
+static void api_post_vdi_resize(struct http_request *req, char **segs,
+				struct json_object *body)
+{
+	static const char * const params[] = { "size", "acl", NULL };
+	struct sd_inode_header *h;
+	uint64_t size, max_size;
+	uint32_t acl, vid;
+	struct sd_req hdr;
+	int ret;
+
+	BUILD_BUG_ON(offsetof(struct sd_inode_header, vdi_epoch) !=
+		     offsetof(struct sd_inode_header, vdi_size) +
+		     sizeof(uint64_t));
+	if (!api_check_params(req, body, params) ||
+	    !api_param_size(req, body, "size", &size) ||
+	    !api_param_acl(req, body, "acl", false, &acl))
+		return;
+	h = xmalloc(SD_INODE_HEADER_SIZE);
+	sd_mutex_lock(&api_inode_lock);
+	if (!api_open_vdi(req, segs[1], 0, NULL, acl, &vid, h) ||
+	    !api_is_data_vdi(req, segs[1], h))
+		goto out;
+	max_size = sd_store_policy_is_hyper(h) ? (uint64_t)SD_MAX_VDI_SIZE :
+		(UINT64_C(1) << h->block_size_shift) * OLD_MAX_DATA_OBJS;
+	if (size > max_size) {
+		api_errorf(req, BAD_REQUEST, "The size of the VDI is limited "
+			   "to %"PRIu64" bytes", max_size);
+		goto out;
+	}
+	if (size < h->vdi_size) {
+		api_error(req, BAD_REQUEST, "Shrinking VDIs is not supported");
+		goto out;
+	}
+
+	/*
+	 * Like dog: write vdi_size and vdi_epoch only, and tell the NVMe
+	 * targets
+	 */
+	h->vdi_size = size;
+	h->vdi_epoch++;
+	ret = sd_write_object(vid_to_vdi_oid(vid), (char *)&h->vdi_size,
+			      sizeof(h->vdi_size) + sizeof(h->vdi_epoch),
+			      offsetof(struct sd_inode_header, vdi_size),
+			      false);
+	if (ret != SD_RES_SUCCESS) {
+		api_write_error(req, ret);
+		goto out;
+	}
+	sd_init_req(&hdr, SD_OP_NOTIFY_NS_CHANGE);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(vid);
+	ret = exec_local_req(&hdr, &vid);
+	if (ret != SD_RES_SUCCESS)
+		sd_warn("failed to notify the NVMe targets of the new size of "
+			"VDI %"PRIx32": %s", vid, sd_strerror(ret));
+	api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+out:
+	sd_mutex_unlock(&api_inode_lock);
+	free(h);
+}
+
+struct vdi_family {
+	const char *name;
+	uint32_t vid, acl;
+	bool related;		/* has a parent or children */
+	uint32_t *vids;		/* of the name in the ACL */
+	size_t nr_vids;
+};
+
+static void vdi_family_cb(struct sd_inode *inode, void *data)
+{
+	struct vdi_family *f = data;
+	const struct sd_inode_header *h = &inode->header;
+
+	if (h->vdi_id == f->vid && h->parent_vdi_id)
+		f->related = true;
+	if (h->parent_vdi_id == f->vid)
+		f->related = true;
+	if (!strcmp(h->name, f->name) && h->acl_id == f->acl) {
+		f->vids = xrealloc(f->vids, (f->nr_vids + 1) *
+				   sizeof(*f->vids));
+		f->vids[f->nr_vids++] = h->vdi_id;
+	}
+}
+
+static void api_post_vdi_alter_copy(struct http_request *req, char **segs,
+				    struct json_object *body)
+{
+	static const char * const params[] = {
+		"copies", "force", "acl", NULL,
+	};
+	struct vdi_family f = { .name = segs[1] };
+	uint8_t copies, copy_policy;
+	struct sd_inode_header *h;
+	struct sd_req hdr;
+	uint32_t acl;
+	bool force;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_copies(req, body, &copies, &copy_policy) ||
+	    !api_param_bool(req, body, "force", &force) ||
+	    !api_param_acl(req, body, "acl", false, &acl))
+		return;
+	if (!copies) {
+		api_error(req, BAD_REQUEST, "Missing parameter 'copies'");
+		return;
+	}
+	if (copy_policy) {
+		api_error(req, BAD_REQUEST, "Changing to erasure coding is not "
+			  "supported");
+		return;
+	}
+	h = xmalloc(SD_INODE_HEADER_SIZE);
+	sd_mutex_lock(&api_inode_lock);
+	if (!api_open_vdi(req, segs[1], 0, NULL, acl, &f.vid, h) ||
+	    !api_is_data_vdi(req, segs[1], h))
+		goto out;
+	if (h->copy_policy) {
+		api_error(req, CONFLICT, "The VDI uses erasure coding, changing "
+			  "its redundancy is not supported");
+		goto out;
+	}
+	if (h->nr_copies == copies) {
+		api_errorf(req, CONFLICT, "The number of copies is already %d",
+			   copies);
+		goto out;
+	}
+	f.acl = h->acl_id;
+	ret = api_parse_vdis(false, false, vdi_family_cb, &f);
+	if (ret != SD_RES_SUCCESS) {
+		api_sd_error(req, ret);
+		goto out;
+	}
+	if (f.related) {
+		api_error(req, CONFLICT, "Only a VDI without snapshots and "
+			  "clones can change its redundancy, clone it with "
+			  "'no_share' first");
+		goto out;
+	}
+	if (!force) {
+		api_error(req, CONFLICT, "Changing the redundancy of the VDI "
+			  "triggers recovery, set 'force' to change it anyway");
+		goto out;
+	}
+
+	ret = sd_write_object(vid_to_vdi_oid(f.vid), (char *)&copies,
+			      sizeof(copies),
+			      offsetof(struct sd_inode_header, nr_copies),
+			      false);
+	if (ret == SD_RES_SUCCESS) {
+		sd_init_req(&hdr, SD_OP_ALTER_VDI_COPY);
+		hdr.vdi_state.new_vid = f.vid;
+		hdr.vdi_state.copies = copies;
+		hdr.vdi_state.block_size_shift = h->block_size_shift;
+		ret = exec_local_req(&hdr, NULL);
+	}
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+out:
+	sd_mutex_unlock(&api_inode_lock);
+	free(f.vids);
+	free(h);
+}
+
+static int api_alter_one_acl(uint32_t vid, uint32_t old_acl, uint32_t new_acl)
+{
+	struct sd_req hdr;
+
+	sd_init_req(&hdr, SD_OP_ALTER_VDI_ACL);
+	hdr.vdi_state.old_vid = vid;
+	hdr.vdi_state.old_acl = old_acl;
+	hdr.vdi_state.acl = new_acl;
+	return exec_local_req(&hdr, NULL);
+}
+
+/*
+ * Move the VDI and its snapshots to another ACL, like dog: all of them, as
+ * they are looked up by name, and none if any of them is locked
+ */
+static void api_post_vdi_alter_acl(struct http_request *req, char **segs,
+				   struct json_object *body)
+{
+	static const char * const params[] = { "new_acl", "acl", NULL };
+	size_t len = 512 * sizeof(struct vdi_state);
+	struct vdi_family f = { .name = segs[1] };
+	struct vdi_state *states = NULL;
+	struct json_object *obj;
+	uint32_t new_acl = 0;
+	struct sd_req hdr;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	size_t i;
+	int ret, nr;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param(req, body, "new_acl", json_type_string, true, &obj) ||
+	    !api_param_acl(req, body, "acl", false, &f.acl))
+		return;
+	if (f.acl == LOCK_TYPE_ANY) {
+		api_error(req, BAD_REQUEST, "Parameter 'acl' must name the "
+			  "ACL the VDI is in, not 'any'");
+		return;
+	}
+	/* 'none' drops the ACL, like for dog */
+	if (strcmp(json_object_get_string(obj), "none") &&
+	    !api_lookup_acl(req, json_object_get_string(obj), &new_acl, NULL))
+		return;
+	if (new_acl == f.acl) {
+		api_error(req, CONFLICT, "The VDI is in that ACL already");
+		return;
+	}
+	if (!api_open_vdi(req, segs[1], 0, NULL, f.acl, &f.vid, NULL))
+		return;
+	ret = api_parse_vdis(false, false, vdi_family_cb, &f);
+	if (ret != SD_RES_SUCCESS) {
+		api_sd_error(req, ret);
+		goto out;
+	}
+	do {
+		free(states);
+		states = xzalloc(len);
+		sd_init_req(&hdr, SD_OP_GET_VDI_COPIES);
+		hdr.data_length = len;
+		ret = exec_local_req(&hdr, states);
+		len *= 2;
+	} while (ret == SD_RES_BUFFER_SMALL);
+	if (ret != SD_RES_SUCCESS) {
+		api_sd_error(req, ret);
+		goto out;
+	}
+	nr = rsp->data_length / sizeof(*states);
+	for (i = 0; i < f.nr_vids; i++) {
+		int j;
+
+		for (j = 0; j < nr; j++)
+			if (states[j].vid == f.vids[i])
+				break;
+		if (j == nr || states[j].acl != f.acl) {
+			api_errorf(req, CONFLICT, "The state of VDI %"PRIx32
+				   " doesn't match its ACL", f.vids[i]);
+			goto out;
+		}
+		if (states[j].lock_state != LOCK_STATE_UNLOCKED) {
+			api_errorf(req, CONFLICT, "VDI %"PRIx32" is locked",
+				   f.vids[i]);
+			goto out;
+		}
+	}
+
+	for (i = 0; i < f.nr_vids; i++) {
+		ret = api_alter_one_acl(f.vids[i], f.acl, new_acl);
+		if (ret == SD_RES_SUCCESS)
+			continue;
+		/* move back the ones moved already, to keep them together */
+		while (i-- > 0)
+			if (api_alter_one_acl(f.vids[i], new_acl, f.acl) !=
+			    SD_RES_SUCCESS)
+				sd_err("VDI %"PRIx32" is left behind in ACL %"
+				       PRIx32, f.vids[i], new_acl);
+		api_vdi_error(req, segs[1], ret);
+		goto out;
+	}
+	api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+out:
+	free(states);
+	free(f.vids);
+}
+
+/* Set, or with 'value' NULL delete, an attribute of the VDI */
+static void api_vdi_change_attr(struct http_request *req, char **segs,
+				const char *value, bool excl, uint32_t acl)
+{
+	struct sheepdog_vdi_attr *vattr;
+	struct sd_req hdr;
+	int ret;
+
+	if (strlen(segs[3]) >= SD_MAX_VDI_ATTR_KEY_LEN) {
+		api_errorf(req, BAD_REQUEST, "A key has at most %u characters",
+			   SD_MAX_VDI_ATTR_KEY_LEN - 1);
+		return;
+	}
+	if (strlen(segs[1]) >= SD_MAX_VDI_LEN) {
+		api_vdi_error(req, segs[1], SD_RES_NO_VDI);
+		return;
+	}
+	vattr = xzalloc(sizeof(*vattr));
+	pstrcpy(vattr->name, sizeof(vattr->name), segs[1]);
+	pstrcpy(vattr->key, sizeof(vattr->key), segs[3]);
+	sd_init_req(&hdr, SD_OP_GET_VDI_ATTR);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = SD_ATTR_OBJ_SIZE;
+	hdr.vdi.acl = acl;
+	if (value) {
+		vattr->value_len = strlen(value);
+		memcpy(vattr->value, value, vattr->value_len);
+		hdr.flags |= SD_FLAG_CMD_CREAT;
+		if (excl)
+			hdr.flags |= SD_FLAG_CMD_EXCL;
+	} else
+		hdr.flags |= SD_FLAG_CMD_DEL;
+	ret = exec_local_req(&hdr, vattr);
+	free(vattr);
+	switch (ret) {
+	case SD_RES_SUCCESS:
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+		break;
+	case SD_RES_VDI_EXIST:
+		api_error(req, CONFLICT, "The attribute exists already");
+		break;
+	case SD_RES_NO_OBJ:
+		api_error(req, NOT_FOUND, "No such attribute");
+		break;
+	default:
+		api_vdi_error(req, segs[1], ret);
+		break;
+	}
+}
+
+static void api_put_vdi_attr(struct http_request *req, char **segs,
+			     struct json_object *body)
+{
+	static const char * const params[] = {
+		"value", "exclusive", "acl", NULL,
+	};
+	struct json_object *obj;
+	uint32_t acl;
+	bool excl;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param(req, body, "value", json_type_string, true, &obj) ||
+	    !api_param_bool(req, body, "exclusive", &excl) ||
+	    !api_param_acl(req, body, "acl", false, &acl))
+		return;
+	if (json_object_get_string_len(obj) > SD_MAX_VDI_ATTR_VALUE_LEN) {
+		api_errorf(req, BAD_REQUEST, "A value has at most %u bytes",
+			   SD_MAX_VDI_ATTR_VALUE_LEN);
+		return;
+	}
+	api_vdi_change_attr(req, segs, json_object_get_string(obj), excl, acl);
+}
+
+static void api_delete_vdi_attr(struct http_request *req, char **segs,
+				struct json_object *body)
+{
+	static const char * const params[] = { "acl", NULL };
+	uint32_t acl;
+
+	if (api_check_params(req, body, params) &&
+	    api_param_acl(req, body, "acl", false, &acl))
+		api_vdi_change_attr(req, segs, NULL, false, acl);
+}
+
+/* Lock the VDI, or its snapshot; the lock is held by this sheep */
+static void api_post_vdi_locks(struct http_request *req, char **segs,
+			       struct json_object *body)
+{
+	static const char * const params[] = { "snapshot", "acl", NULL };
+	char buf[SD_MAX_VDI_LEN + SD_MAX_VDI_TAG_LEN] = {};
+	uint32_t snapid, acl;
+	struct sd_req hdr;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_snapshot(req, body, false, &snapid,
+				buf + SD_MAX_VDI_LEN) ||
+	    !api_param_acl(req, body, "acl", false, &acl))
+		return;
+	if (strlen(segs[1]) >= SD_MAX_VDI_LEN) {
+		api_vdi_error(req, segs[1], SD_RES_NO_VDI);
+		return;
+	}
+	pstrcpy(buf, SD_MAX_VDI_LEN, segs[1]);
+	sd_init_req(&hdr, SD_OP_LOCK_VDI);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	hdr.vdi.snapid = snapid;
+	hdr.vdi.acl = acl;
+	ret = exec_local_req(&hdr, buf);
+	if (ret != SD_RES_SUCCESS)
+		api_vdi_error(req, segs[1], ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
+/* Unlock the VDI, or its snapshot, forcibly */
+static void api_delete_vdi_locks(struct http_request *req, char **segs,
+				 struct json_object *body)
+{
+	static const char * const params[] = { "snapshot", "acl", NULL };
+	char tag[SD_MAX_VDI_TAG_LEN];
+	uint32_t snapid, acl, vid;
+	struct sd_req hdr;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_snapshot(req, body, false, &snapid, tag) ||
+	    !api_param_acl(req, body, "acl", false, &acl) ||
+	    !api_open_vdi(req, segs[1], snapid, tag, acl, &vid, NULL))
+		return;
+	sd_init_req(&hdr, SD_OP_RELEASE_VDI);
+	hdr.vdi.base_vdi_id = vid;
+	hdr.vdi.acl = acl;
+	ret = exec_local_req(&hdr, NULL);
+	/* what vdi_unlock() returns for a normal lock not held */
+	if (ret == SD_RES_INVALID_PARMS)
+		ret = SD_RES_VDI_NOT_LOCKED;
+	if (ret != SD_RES_SUCCESS)
+		api_vdi_error(req, segs[1], ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
+/* Register an owner of the VDI, or of its snapshot, or unregister it */
+static void api_vdi_change_owner(struct http_request *req, const char *name,
+				 const char *owner, struct json_object *body,
+				 bool add)
+{
+	char tag[SD_MAX_VDI_TAG_LEN], buf[SD_MAX_VDI_LEN] = {};
+	uint32_t snapid, acl, vid;
+	struct sd_req hdr;
+	int ret;
+
+	if (!api_param_snapshot(req, body, false, &snapid, tag) ||
+	    !api_param_acl(req, body, "acl", false, &acl) ||
+	    !api_open_vdi(req, name, snapid, tag, acl, &vid, NULL))
+		return;
+	pstrcpy(buf, sizeof(buf), owner);
+	sd_init_req(&hdr, add ? SD_OP_REGISTER_VDI : SD_OP_UNREGISTER_VDI);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	hdr.vdi_lock.vid = vid;
+	hdr.vdi_lock.acl = acl;
+	ret = exec_local_req(&hdr, buf);
+	if (ret != SD_RES_SUCCESS)
+		api_vdi_error(req, name, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
+static void api_post_vdi_owners(struct http_request *req, char **segs,
+				struct json_object *body)
+{
+	static const char * const params[] = {
+		"owner", "snapshot", "acl", NULL,
+	};
+	const char *owner;
+
+	if (api_check_params(req, body, params) &&
+	    api_param_name(req, body, "owner", SD_MAX_VDI_LEN, &owner))
+		api_vdi_change_owner(req, segs[1], owner, body, true);
+}
+
+static void api_delete_vdi_owner(struct http_request *req, char **segs,
+				 struct json_object *body)
+{
+	static const char * const params[] = { "snapshot", "acl", NULL };
+
+	if (!api_check_params(req, body, params))
+		return;
+	if (strlen(segs[3]) >= SD_MAX_VDI_LEN)
+		api_errorf(req, BAD_REQUEST, "An owner has at most %d "
+			   "characters", SD_MAX_VDI_LEN - 1);
+	else
+		api_vdi_change_owner(req, segs[1], segs[3], body, false);
+}
+
 #ifdef HAVE_CRYPTO
 /*
  * NVMe hosts: VDIs named by the host NQN with SD_VDI_FLAG_MEMBER set, which
@@ -2982,10 +4198,20 @@ static const struct api_route api_routes[] = {
 	  .post = api_post_cluster_recover },
 	{ { "cluster", "reweight" }, .post = api_post_cluster_reweight },
 	{ { "cluster", "alter-copy" }, .post = api_post_cluster_alter_copy },
-	{ { "vdis" }, api_get_vdis },
-	{ { "vdis", ANY }, api_get_vdis },
-	{ { "vdis", ANY, "attrs", ANY }, api_get_vdi_attr },
-	{ { "vdis", ANY, "locks" }, api_get_vdi_locks },
+	{ { "vdis" }, api_get_vdis, .post = api_post_vdis },
+	{ { "vdis", ANY }, api_get_vdis, .del = api_delete_vdi },
+	{ { "vdis", ANY, "attrs", ANY }, api_get_vdi_attr,
+	  .put = api_put_vdi_attr, .del = api_delete_vdi_attr },
+	{ { "vdis", ANY, "locks" }, api_get_vdi_locks,
+	  .post = api_post_vdi_locks, .del = api_delete_vdi_locks },
+	{ { "vdis", ANY, "owners" }, .post = api_post_vdi_owners },
+	{ { "vdis", ANY, "owners", ANY }, .del = api_delete_vdi_owner },
+	{ { "vdis", ANY, "snapshot" }, .post = api_post_vdi_snapshot },
+	{ { "vdis", ANY, "clone" }, .post = api_post_vdi_clone },
+	{ { "vdis", ANY, "rollback" }, .post = api_post_vdi_rollback },
+	{ { "vdis", ANY, "resize" }, .post = api_post_vdi_resize },
+	{ { "vdis", ANY, "alter-copy" }, .post = api_post_vdi_alter_copy },
+	{ { "vdis", ANY, "alter-acl" }, .post = api_post_vdi_alter_acl },
 	{ { "vdi-tree" }, api_get_vdi_tree },
 	{ { "locks" }, api_get_locks },
 	{ { "acls" }, api_get_acls, .post = api_post_acls },

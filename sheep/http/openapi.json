@@ -3,7 +3,7 @@
   "info": {
     "title": "Sheepdog admin API",
     "version": "1",
-    "description": "Administration of a sheepdog cluster, the equivalent of the commands of dog. Served by sheep with the http option 'api'. Reads are GET. Actions are POST to the path of the dog command, settings PUT to the resource GET reads; entries of collections (ACLs, their VDIs, members and owners) are added with POST to the collection and removed with DELETE. The parameters are the members of a JSON object in the body; unknown members are refused with 400. Where dog asks for a confirmation, the request needs \"force\": true, and fails with 409 without it. The /nvme endpoints need sheep built with NVMe target support. Writes, and all requests below /acls and /nvme, need HTTP Basic authentication with a user of 'dog cluster user add'; while no users are configured they fail with 403."
+    "description": "Administration of a sheepdog cluster, the equivalent of the commands of dog. Served by sheep with the http option 'api'. Reads are GET. Actions are POST to the path of the dog command, settings PUT to the resource GET reads; entries of collections (VDIs, ACLs, their VDIs, members and owners, VDI locks and owners) are added with POST to the collection and removed with DELETE. The parameters are the members of a JSON object in the body; unknown members are refused with 400. VDIs in an ACL are addressed with the member \"acl\" in the body. Where dog asks for a confirmation, the request needs \"force\": true, and fails with 409 without it. The /nvme endpoints need sheep built with NVMe target support. Writes, and all requests below /acls and /nvme, need HTTP Basic authentication with a user of 'dog cluster user add'; while no users are configured they fail with 403."
   },
   "servers": [
     {
@@ -3382,6 +3382,166 @@
             }
           }
         }
+      },
+      "post": {
+        "summary": "Create a VDI",
+        "description": "Equivalent of `dog vdi create`.",
+        "operationId": "postVdis",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "size": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9]+[kKmMgGtTpPeE]?$"
+                      }
+                    ],
+                    "description": "the size in bytes, or with a suffix of k, M, G, T, P or E"
+                  },
+                  "copies": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 31
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^(2|4|8|16):[0-9]+$"
+                      }
+                    ],
+                    "description": "the number of copies, or \"<data>:<parity>\" for erasure coding; the default of the cluster if missing"
+                  },
+                  "hyper": {
+                    "type": "boolean",
+                    "description": "create a hyper volume, which may be larger than 4TB"
+                  },
+                  "block_size_shift": {
+                    "type": "integer",
+                    "minimum": 20,
+                    "maximum": 31,
+                    "description": "the object size as a power of 2; the default of the cluster if missing"
+                  },
+                  "prealloc": {
+                    "type": "boolean",
+                    "description": "allocate all data objects"
+                  },
+                  "uuid": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "the NVMe namespace UUID; a random one if missing"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL"
+                  }
+                },
+                "required": [
+                  "name",
+                  "size"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "vdi_id": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A VDI of the name exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
       }
     },
     "/vdis/{vdi}": {
@@ -3427,6 +3587,333 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/vdi"
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Delete a VDI or a snapshot",
+        "description": "Equivalent of `dog vdi delete`.",
+        "operationId": "deleteVdi",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "snapshot": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 255
+                      }
+                    ],
+                    "description": "the id or the tag of a snapshot of the VDI; the working VDI if missing"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VDI is an ACL VDI or locked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/vdis/{vdi}/alter-acl": {
+      "post": {
+        "summary": "Move a VDI and its snapshots to another ACL",
+        "description": "Equivalent of `dog vdi alter-acl`.",
+        "operationId": "postVdiAlterAcl",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "new_acl": {
+                    "type": "string",
+                    "description": "the new ACL; \"none\" to drop the ACL"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL; the current ACL"
+                  }
+                },
+                "required": [
+                  "new_acl"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VDI is locked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/vdis/{vdi}/alter-copy": {
+      "post": {
+        "summary": "Change the number of copies of a VDI",
+        "description": "Equivalent of `dog vdi alter-copy`.",
+        "operationId": "postVdiAlterCopy",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "copies": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 31
+                  },
+                  "force": {
+                    "type": "boolean",
+                    "description": "confirm the operation"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                },
+                "required": [
+                  "copies"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not confirmed, the VDI has snapshots or clones, or already has the copies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
           }
         ]
       }
@@ -3477,6 +3964,349 @@
             "$ref": "#/components/parameters/key"
           }
         ]
+      },
+      "put": {
+        "summary": "Set an attribute of a VDI",
+        "description": "Equivalent of `dog vdi setattr`.",
+        "operationId": "putVdiAttr",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          },
+          {
+            "$ref": "#/components/parameters/key"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "value": {
+                    "type": "string"
+                  },
+                  "exclusive": {
+                    "type": "boolean",
+                    "description": "fail if the attribute exists"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                },
+                "required": [
+                  "value"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The attribute exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Delete an attribute of a VDI",
+        "description": "Equivalent of `dog vdi setattr -d`.",
+        "operationId": "deleteVdiAttr",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          },
+          {
+            "$ref": "#/components/parameters/key"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, ACL or attribute",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/vdis/{vdi}/clone": {
+      "post": {
+        "summary": "Clone a snapshot",
+        "description": "Equivalent of `dog vdi clone`.",
+        "operationId": "postVdiClone",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "the name of the clone"
+                  },
+                  "snapshot": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 255
+                      }
+                    ],
+                    "description": "the id or the tag of the snapshot"
+                  },
+                  "prealloc": {
+                    "type": "boolean",
+                    "description": "allocate all data objects"
+                  },
+                  "no_share": {
+                    "type": "boolean",
+                    "description": "copy the data of the snapshot instead of sharing it"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                },
+                "required": [
+                  "name",
+                  "snapshot"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "vdi_id": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A VDI of the name exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
       }
     },
     "/vdis/{vdi}/locks": {
@@ -3522,6 +4352,814 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/vdi"
+          }
+        ]
+      },
+      "post": {
+        "summary": "Lock a VDI",
+        "description": "Equivalent of `dog vdi lock lock`.",
+        "operationId": "postVdiLocks",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "snapshot": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 255
+                      }
+                    ],
+                    "description": "the id or the tag of a snapshot of the VDI; the working VDI if missing"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VDI is locked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Unlock a VDI",
+        "description": "Equivalent of `dog vdi lock unlock`.",
+        "operationId": "deleteVdiLocks",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "snapshot": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 255
+                      }
+                    ],
+                    "description": "the id or the tag of a snapshot of the VDI; the working VDI if missing"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VDI is not locked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/vdis/{vdi}/owners": {
+      "post": {
+        "summary": "Register an owner of a VDI",
+        "description": "Equivalent of `dog vdi lock register`.",
+        "operationId": "postVdiOwners",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "owner": {
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 255
+                      }
+                    ],
+                    "description": "the id or the tag of a snapshot of the VDI; the working VDI if missing"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                },
+                "required": [
+                  "owner"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/vdis/{vdi}/owners/{owner}": {
+      "delete": {
+        "summary": "Unregister the owner of a VDI",
+        "description": "Equivalent of `dog vdi lock unregister`.",
+        "operationId": "deleteVdiOwner",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          },
+          {
+            "$ref": "#/components/parameters/owner"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "snapshot": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 255
+                      }
+                    ],
+                    "description": "the id or the tag of a snapshot of the VDI; the working VDI if missing"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/vdis/{vdi}/resize": {
+      "post": {
+        "summary": "Grow a VDI",
+        "description": "Equivalent of `dog vdi resize`.",
+        "operationId": "postVdiResize",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "size": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9]+[kKmMgGtTpPeE]?$"
+                      }
+                    ],
+                    "description": "the size in bytes, or with a suffix of k, M, G, T, P or E"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                },
+                "required": [
+                  "size"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/vdis/{vdi}/rollback": {
+      "post": {
+        "summary": "Roll a VDI back to a snapshot",
+        "description": "Equivalent of `dog vdi rollback`.",
+        "operationId": "postVdiRollback",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "snapshot": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "maxLength": 255
+                      }
+                    ],
+                    "description": "the id or the tag of the snapshot"
+                  },
+                  "force": {
+                    "type": "boolean",
+                    "description": "confirm the operation"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                },
+                "required": [
+                  "snapshot"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The new working VDI",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "vdi_id": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not confirmed, or the VDI is locked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ]
+      }
+    },
+    "/vdis/{vdi}/snapshot": {
+      "post": {
+        "summary": "Snapshot a VDI",
+        "description": "Equivalent of `dog vdi snapshot`.",
+        "operationId": "postVdiSnapshot",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/vdi"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "tag": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "description": "the tag of the snapshot; must not be a number"
+                  },
+                  "reduce_identical": {
+                    "type": "boolean",
+                    "description": "skip the snapshot if the VDI has no data of its own"
+                  },
+                  "acl": {
+                    "type": "string",
+                    "description": "the ACL of the VDI; \"none\" or missing for a VDI without ACL, \"shared\" for the shared ACL, \"any\" for a VDI in any ACL"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "vdi_id": {
+                      "type": "integer",
+                      "description": "the new working VDI"
+                    },
+                    "snapshot_vdi_id": {
+                      "type": "integer"
+                    },
+                    "snapid": {
+                      "type": "integer"
+                    },
+                    "tag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Skipped, the VDI has no data of its own"
+          },
+          "400": {
+            "description": "Invalid parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No users are configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such VDI, snapshot or ACL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The tag exists, or the VDI is a hyper volume",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
           }
         ]
       }
