@@ -421,6 +421,7 @@ struct recovery_throttling {
 #define SD_VDI_FLAG_ACL 0x00000001 /* VDI holds an access control list */
 #define SD_VDI_FLAG_MEMBER 0x00000002 /* VDI holds a member record */
 #define SD_VDI_FLAG_DENY 0x00000004 /* ACL denies every host */
+#define SD_VDI_FLAG_USERS 0x00000008 /* VDI holds the users of the admin API */
 
 /*
  * The VDIs of an ACL are the namespaces of an NVMe subsystem, the slot in
@@ -712,6 +713,11 @@ static inline bool vdi_is_acl(const struct sd_inode_header *inode)
 static inline bool vdi_is_member(const struct sd_inode_header *inode)
 {
 	return !!(inode->vdi_flags & SD_VDI_FLAG_MEMBER);
+}
+
+static inline bool vdi_is_users(const struct sd_inode_header *inode)
+{
+	return !!(inode->vdi_flags & SD_VDI_FLAG_USERS);
 }
 
 static inline bool acl_denies_all(const struct sd_inode_header *inode)

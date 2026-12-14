@@ -99,6 +99,9 @@ fi
 # Checks for libraries.
 AC_CHECK_LIB([socket], [socket])
 AC_CHECK_LIB([rt], [clock_gettime], , AC_MSG_ERROR(librt not found))
+# SHA-512 crypt for the users of the admin API
+AC_CHECK_LIB([crypt], [crypt_gensalt_rn], , AC_MSG_ERROR(libcrypt not found))
+AC_CHECK_HEADERS([crypt.h], , AC_MSG_ERROR(crypt.h not found))
 
 # Checks for header files.
 AC_FUNC_ALLOCA

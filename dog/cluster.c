@@ -14,6 +14,8 @@
 #include <ctype.h>
 #include <sys/time.h>
 #include <uuid/uuid.h>
+#include <crypt.h>
+#include <unistd.h>
 
 #include "dog.h"
 #include "sheep.h"
@@ -1045,6 +1047,285 @@ static int cluster_alter_copy(int argc, char **argv)
 	return EXIT_SUCCESS;
 }
 
+/*
+ * The users of the http admin API, see struct sd_user: 'dog cluster user add'
+ * creates the VDI holding them on demand.
+ */
+static int users_vdi(bool create, uint32_t *vid)
+{
+	struct sd_inode_header *h;
+	int ret;
+
+	ret = find_vdi_name(SD_USERS_VDI, 0, "", 0, vid);
+	if (ret == SD_RES_NO_VDI && create) {
+		char buf[SD_MAX_VDI_LEN] = {};
+		struct sd_req hdr;
+		struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+
+		pstrcpy(buf, sizeof(buf), SD_USERS_VDI);
+		sd_init_req(&hdr, SD_OP_NEW_VDI);
+		hdr.flags = SD_FLAG_CMD_WRITE;
+		hdr.data_length = sizeof(buf);
+		hdr.vdi.vdi_size = SD_INODE_SIZE;
+		hdr.vdi.vdi_flags = SD_VDI_FLAG_USERS;
+		if (dog_exec_req(&sd_nid, &hdr, buf) < 0)
+			return SD_RES_EIO;
+		ret = rsp->result;
+		*vid = rsp->vdi.vdi_id;
+	}
+	if (ret != SD_RES_SUCCESS)
+		return ret;
+
+	h = xmalloc(SD_INODE_HEADER_SIZE);
+	ret = dog_read_object(vid_to_vdi_oid(*vid), h, SD_INODE_HEADER_SIZE,
+			      0, true);
+	if (ret == SD_RES_SUCCESS && !vdi_is_users(h)) {
+		sd_err("VDI %s doesn't hold the users", SD_USERS_VDI);
+		ret = SD_RES_INVALID_PARMS;
+	}
+	free(h);
+	return ret;
+}
+
+static int read_users(uint32_t vid, struct sd_user *users)
+{
+	return dog_read_object(vid_to_vdi_oid(vid), users,
+			       SD_MAX_USERS * sizeof(*users),
+			       data_vid_offset(0), true);
+}
+
+/* The records are no data object VIDs, hence SD_FLAG_CMD_NO_REFCNT */
+static int write_user(uint32_t vid, struct sd_user *users, int idx)
+{
+	return dog_write_object(vid_to_vdi_oid(vid), 0, &users[idx],
+				sizeof(users[idx]), data_vid_offset(0) +
+				idx * sizeof(users[idx]),
+				SD_FLAG_CMD_DIRECT | SD_FLAG_CMD_NO_REFCNT, 0,
+				0, false);
+}
+
+static int find_user(const struct sd_user *users, const char *name)
+{
+	for (int i = 0; i < SD_MAX_USERS; i++)
+		if (users[i].name[0] &&
+		    !strncmp(users[i].name, name, sizeof(users[i].name)))
+			return i;
+	return -1;
+}
+
+/* Read a password from the terminal, twice, or a line from stdin */
+static char *read_password(void)
+{
+	char *pw, *again;
+	size_t n = 0;
+	ssize_t len;
+
+	if (!isatty(STDIN_FILENO)) {
+		pw = NULL;
+		len = getline(&pw, &n, stdin);
+		if (len <= 0) {
+			free(pw);
+			return NULL;
+		}
+		if (pw[len - 1] == '\n')
+			pw[len - 1] = '\0';
+		return pw;
+	}
+	pw = getpass("Password: ");
+	if (!pw)
+		return NULL;
+	pw = xstrdup(pw);
+	again = getpass("Retype password: ");
+	if (!again || strcmp(pw, again)) {
+		sd_err("The passwords don't match");
+		free(pw);
+		return NULL;
+	}
+	return pw;
+}
+
+static int cluster_user_add(int argc, char **argv)
+{
+	const char *name = argv[optind++], *hash = argv[optind];
+	struct sd_user *users;
+	struct crypt_data *cd = NULL;
+	char salt[CRYPT_GENSALT_OUTPUT_SIZE];
+	char *pw = NULL;
+	uint32_t vid;
+	int idx, ret = EXIT_FAILURE;
+
+	if (!name[0] || strlen(name) >= SD_MAX_USER_LEN ||
+	    strchr(name, ':')) {
+		sd_err("Invalid user name '%s': 1 to %d characters, no ':'",
+		       name, SD_MAX_USER_LEN - 1);
+		return EXIT_USAGE;
+	}
+	if (hash) {
+		if (strncmp(hash, "$6$", 3) || strlen(hash) >=
+		    sizeof(users->hash)) {
+			sd_err("Invalid hash, expected SHA-512 crypt ($6$...)");
+			return EXIT_USAGE;
+		}
+	} else {
+		pw = read_password();
+		if (!pw || !pw[0]) {
+			sd_err("No password");
+			free(pw);
+			return EXIT_USAGE;
+		}
+		cd = xzalloc(sizeof(*cd));
+		if (!crypt_gensalt_rn("$6$", 0, NULL, 0, salt, sizeof(salt)) ||
+		    !(hash = crypt_r(pw, salt, cd)) || hash[0] == '*') {
+			sd_err("Failed to hash the password: %m");
+			goto out;
+		}
+	}
+
+	ret = users_vdi(true, &vid);
+	if (ret != SD_RES_SUCCESS) {
+		sd_err("Failed to open the users: %s", sd_strerror(ret));
+		ret = EXIT_FAILURE;
+		goto out;
+	}
+	users = xzalloc(SD_MAX_USERS * sizeof(*users));
+	ret = EXIT_FAILURE;
+	if (read_users(vid, users) != SD_RES_SUCCESS)
+		goto free_users;
+	idx = find_user(users, name);
+	if (idx >= 0 && !cluster_cmd_data.force) {
+		sd_err("User %s exists already, use -f to replace it", name);
+		goto free_users;
+	}
+	for (int i = 0; idx < 0 && i < SD_MAX_USERS; i++)
+		if (!users[i].name[0])
+			idx = i;
+	if (idx < 0) {
+		sd_err("All %d users are in use", SD_MAX_USERS);
+		goto free_users;
+	}
+	memset(&users[idx], 0, sizeof(users[idx]));
+	pstrcpy(users[idx].name, sizeof(users[idx].name), name);
+	pstrcpy(users[idx].hash, sizeof(users[idx].hash), hash);
+	users[idx].ctime = time(NULL);
+	if (write_user(vid, users, idx) != SD_RES_SUCCESS)
+		sd_err("Failed to write user %s", name);
+	else
+		ret = EXIT_SUCCESS;
+free_users:
+	free(users);
+out:
+	if (pw) {
+		memset(pw, 0, strlen(pw));
+		free(pw);
+	}
+	if (cd) {
+		memset(cd, 0, sizeof(*cd));
+		free(cd);
+	}
+	return ret;
+}
+
+static int cluster_user_delete(int argc, char **argv)
+{
+	const char *name = argv[optind];
+	struct sd_user *users;
+	uint32_t vid;
+	int idx, ret;
+
+	ret = users_vdi(false, &vid);
+	if (ret == SD_RES_NO_VDI) {
+		sd_err("No such user %s", name);
+		return EXIT_MISSING;
+	} else if (ret != SD_RES_SUCCESS) {
+		sd_err("Failed to open the users: %s", sd_strerror(ret));
+		return EXIT_FAILURE;
+	}
+	users = xzalloc(SD_MAX_USERS * sizeof(*users));
+	ret = EXIT_FAILURE;
+	if (read_users(vid, users) != SD_RES_SUCCESS)
+		goto out;
+	idx = find_user(users, name);
+	if (idx < 0) {
+		sd_err("No such user %s", name);
+		ret = EXIT_MISSING;
+		goto out;
+	}
+	memset(&users[idx], 0, sizeof(users[idx]));
+	if (write_user(vid, users, idx) != SD_RES_SUCCESS)
+		sd_err("Failed to delete user %s", name);
+	else
+		ret = EXIT_SUCCESS;
+out:
+	free(users);
+	return ret;
+}
+
+static int cluster_user_list(int argc, char **argv)
+{
+	struct json_object *arr = NULL;
+	struct sd_user *users;
+	uint32_t vid;
+	int ret;
+
+	ret = users_vdi(false, &vid);
+	if (ret != SD_RES_SUCCESS && ret != SD_RES_NO_VDI) {
+		sd_err("Failed to open the users: %s", sd_strerror(ret));
+		return EXIT_FAILURE;
+	}
+	users = xzalloc(SD_MAX_USERS * sizeof(*users));
+	if (ret == SD_RES_SUCCESS && read_users(vid, users) != SD_RES_SUCCESS) {
+		free(users);
+		return EXIT_FAILURE;
+	}
+	if (json_output)
+		arr = json_object_new_array();
+	else if (!raw_output)
+		printf("  Name                Creation time\n");
+	for (int i = 0; i < SD_MAX_USERS; i++) {
+		char name[SD_MAX_USER_LEN + 1], dbuf[128];
+		time_t ti = users[i].ctime;
+		struct tm tm;
+
+		if (!users[i].name[0])
+			continue;
+		pstrcpy(name, sizeof(name), users[i].name);
+		localtime_r(&ti, &tm);
+		strftime(dbuf, sizeof(dbuf), TIME_FORMAT, &tm);
+		if (json_output) {
+			struct json_object *obj = json_object_new_object();
+
+			JSON_ADD_STRING(obj, "name", name);
+			JSON_ADD_STRING(obj, "create_time", dbuf);
+			json_object_array_add(arr, obj);
+		} else if (raw_output)
+			printf("%s %"PRIu64"\n", name, users[i].ctime);
+		else
+			printf("  %-18s  %s\n", name, dbuf);
+	}
+	if (json_output) {
+		printf("%s\n", json_object_to_json_string(arr));
+		json_object_put(arr);
+	}
+	free(users);
+	return EXIT_SUCCESS;
+}
+
+static struct subcommand cluster_user_cmd[] = {
+	{"add", "<name> [<hash>]", NULL, "add a user of the admin API, with "
+	 "a SHA-512 crypt hash or a password read from the terminal or stdin",
+	 NULL, CMD_NEED_ARG, cluster_user_add},
+	{"delete", "<name>", NULL, "delete a user of the admin API",
+	 NULL, CMD_NEED_ARG, cluster_user_delete},
+	{"list", NULL, NULL, "list the users of the admin API",
+	 NULL, 0, cluster_user_list},
+	{NULL},
+};
+
+static int cluster_user(int argc, char **argv)
+{
+	return do_generic_subcommand(cluster_user_cmd, argc, argv);
+}
+
 static struct subcommand cluster_cmd[] = {
 	{"info", NULL, "ajprhvTd", "show cluster information",
 	 NULL, CMD_NEED_NODELIST, cluster_info, cluster_options},
@@ -1060,6 +1341,9 @@ static struct subcommand cluster_cmd[] = {
 	 "See 'dog cluster recover' for more information",
 	 cluster_recover_cmd, CMD_NEED_ROOT|CMD_NEED_ARG,
 	 cluster_recover, cluster_options},
+	{"user", NULL, "afjprhT",
+	 "See 'dog cluster user' for more information",
+	 cluster_user_cmd, CMD_NEED_ARG, cluster_user, cluster_options},
 	{"reweight", NULL, "aphT", "reweight the cluster", NULL, CMD_NEED_ROOT,
 	 cluster_reweight, cluster_options},
 	{"check", NULL, "aphT", "check and repair cluster", NULL,

@@ -596,4 +596,27 @@ static inline __attribute__((used)) void __nvme_psk_data_build_bug_ons(void)
 }
 #endif
 
+/*
+ * The users of the http admin API, who may use its write endpoints: the
+ * records are in data_vdi_id[] of the VDI SD_USERS_VDI, which has
+ * SD_VDI_FLAG_USERS set ('dog cluster user').  A free record has no name.
+ */
+#define SD_USERS_VDI "sheepdog:users"
+#define SD_MAX_USERS 64
+#define SD_MAX_USER_LEN 64
+
+struct sd_user {
+	char name[SD_MAX_USER_LEN];	/* without ':' */
+	char hash[160];			/* SHA-512 crypt, "$6$..." */
+	uint64_t ctime;
+	uint8_t __pad[24];
+};
+
+static inline __attribute__((used)) void __sd_user_build_bug_ons(void)
+{
+	BUILD_BUG_ON(sizeof(struct sd_user) != 256);
+	BUILD_BUG_ON(SD_MAX_USERS * sizeof(struct sd_user) >
+		     SD_INODE_DATA_INDEX * sizeof(uint32_t));
+}
+
 #endif /* __INTERNAL_PROTO_H__ */
