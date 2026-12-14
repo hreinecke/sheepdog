@@ -1219,7 +1219,15 @@ static void update_cluster_info(const struct cluster_info *cinfo,
 	if (node_is_local(joined)) {
 		sockfd_cache_add_group(nroot);
 
-		if (0 < cinfo->epoch && cinfo->status == SD_STATUS_OK) {
+		/*
+		 * Only collect the vdi state where the other members take
+		 * checkpoints of it (see below), and where get_vdis_done()
+		 * starts the collection: the cluster uses locking.  Without
+		 * it, there is no lock state to collect, and the node would
+		 * stay in SD_NODE_STATUS_COLLECTING_CINFO for good.
+		 */
+		if (sys->cinfo.flags & SD_CLUSTER_FLAG_USE_LOCK &&
+		    0 < cinfo->epoch && cinfo->status == SD_STATUS_OK) {
 			struct vnode_info *members = grab_vnode_info(
 				main_vnode_info());
 
