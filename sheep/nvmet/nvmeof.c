@@ -576,6 +576,11 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 	if (ep->ctrl->subsys->type == NVME_NQN_NVM) {
 		id.oaes = htole32(NVME_AEN_CFG_NS_ATTR |
 				  NVME_AEN_CFG_ANA_CHANGE);
+		/*
+		 * Format NVM, per namespace (FNA 0), User Data Erase but
+		 * no Cryptographic Erase, see handle_format()
+		 */
+		id.oacs = htole16(NVME_CTRL_OACS_FORMAT);
 		/* Announce write cache settings */
 		if (ep->ctrl->subsys->wce)
 			id.vwc = NVME_CTRL_VWC_PRESENT;
@@ -663,13 +668,15 @@ static int handle_identify_ctrl_nvm(struct nofuse_queue *ep,
 	 * with the synchronous backend (vdi.c) while the queue thread
 	 * blocks on the discard.
 	 *
-	 * This is a per-controller (not per-namespace) response, so it
-	 * assumes every namespace shares the same NVME_BLOCK_SIZE, which
-	 * register_namespace() guarantees.
+	 * This is a per-controller (not per-namespace) response, while the
+	 * namespaces can have different LBA sizes (see handle_format()), so
+	 * it is in the largest one: that keeps a range within
+	 * DSM_MAX_OBJECTS objects whatever the LBA size, at the price of
+	 * smaller ranges with the smaller ones.
 	 */
 	id.dmrl = 255;
-	id.dmrsl = htole32((uint64_t)DSM_MAX_OBJECTS * SD_DATA_OBJ_SIZE /
-			   NVME_BLOCK_SIZE);
+	id.dmrsl = htole32((uint64_t)DSM_MAX_OBJECTS * SD_DATA_OBJ_SIZE >>
+			   NVME_MAX_BLOCK_SHIFT);
 	/*
 	 * WZSL bounds Write Zeroes, which we don't implement at all (ONCS
 	 * doesn't advertise it, so a compliant host won't read this
@@ -721,18 +728,24 @@ static int handle_identify_ns(struct nofuse_queue *ep, uint32_t nsid,
 
 	id.nsze = (uint64_t)ns->size / ns->blksize;
 	id.ncap = id.nsze;
-	id.nlbaf = 1;
-	id.flbas = 0;
+	/* NLBAF is 0's based; the current one goes to FLBAS */
+	id.nlbaf = NVME_NR_LBAF - 1;
+	id.flbas = nvme_lbaf_index(__builtin_ctz(ns->blksize));
 	if (ns->ana_grpid > 0) {
 		id.nmic = 1;
 		id.anagrpid = ns->ana_grpid;
 	}
 	/*
-	 * lbaf[0].ds is the LBA size as a power-of-2 exponent; it must
-	 * match ns->blksize, the unit id.nsze above was computed in,
-	 * or the host derives the wrong device capacity.
+	 * lbaf[].ds is the LBA size as a power-of-2 exponent; the one of
+	 * FLBAS must match ns->blksize, the unit id.nsze above was computed
+	 * in, or the host derives the wrong device capacity.  RP: the
+	 * default is the best, see NVME_BLOCK_SIZE.
 	 */
-	id.lbaf[0].ds = __builtin_ctz(ns->blksize);
+	for (int i = 0; i < (int)NVME_NR_LBAF; i++) {
+		id.lbaf[i].ds = nvme_lbaf_shift[i];
+		if (nvme_lbaf_shift[i] != NVME_BLOCK_SHIFT)
+			id.lbaf[i].rp = 1;
+	}
 	if (ns->readonly)
 		id.nsattr = 1;
 	/* see sheep/resv.c */
@@ -1172,6 +1185,13 @@ static int format_effects_log(uint8_t *data, uint64_t offset, int len)
 	log.acs[nvme_admin_async_event] =
 	log.acs[nvme_admin_keep_alive] =
 		htole32(NVME_CMD_EFFECTS_CSUPP);
+	/*
+	 * Changes the LBA size, and the data with SES 1; to be submitted
+	 * with no other commands outstanding (CSE 2), see handle_format()
+	 */
+	log.acs[nvme_admin_format_nvm] =
+		htole32(NVME_CMD_EFFECTS_CSUPP | NVME_CMD_EFFECTS_LBCC |
+			NVME_CMD_EFFECTS_NCC | (2 << 16));
 	log.iocs[nvme_cmd_read] =
 	log.iocs[nvme_cmd_flush] =
 	log.iocs[nvme_cmd_dsm] =
@@ -1787,6 +1807,198 @@ out_fail:
 	return inline_data ? fail_inline_data(ep, qe, status) : status;
 }
 
+/*
+ * Format NVM: switch namespaces to another of the LBA formats (see
+ * nvme_lbaf_shift[]), and with SES 1 deallocate all of their data, which
+ * then reads as zero; without, the data stays as it is, just addressed
+ * in other LBAs.  The LBA size is recorded in the inode header of the
+ * namespace VDI, so it sticks across restarts, and follows the data onto
+ * snapshots and clones; SD_OP_NOTIFY_NS_CHANGE has the targets on all
+ * nodes pick it up.  Like reservation changes, this blocks on cluster
+ * requests, so it runs as the ->fn() of a work item, and ->done() hands
+ * the qe back to ep->pthread with queue_defer_qe() to send the response.
+ */
+struct format_work {
+	struct work work;
+	struct ep_qe *qe;
+	uint8_t shift;
+	bool erase;
+	int nr_ns;
+	struct nofuse_namespace *ns[];
+};
+
+static int format_ns(struct nofuse_queue *ep, struct nofuse_namespace *ns,
+		     uint8_t shift, bool erase)
+{
+	uint32_t vid = uatomic_read(&ns->vid);
+	struct sd_inode_header hdr;
+	struct sd_req req;
+	int ret, status;
+
+	if (erase) {
+		status = ns_erase(ep, ns);
+		if (status != NVME_SC_SUCCESS) {
+			ctrl_err(ep, "format: failed to erase nsid %u, "
+				 "status %#x", ns->nsid, status);
+			return status;
+		}
+	}
+
+	ret = sd_write_object(vid_to_vdi_oid(vid), (char *)&shift,
+			      sizeof(shift),
+			      offsetof(struct sd_inode_header, nvme_lba_shift),
+			      false);
+	if (ret == SD_RES_READONLY)
+		return ns_readonly_status(ns, vid_to_vdi_oid(vid));
+	if (ret != SD_RES_SUCCESS) {
+		ctrl_err(ep, "format: failed to write the inode of VDI %"PRIx32
+			 ": %s", vid, sd_strerror(ret));
+		return sd_res_to_nvme_status(ret);
+	}
+
+	/*
+	 * Update the namespace here right away, rather than waiting for the
+	 * event of the notification below: the host scans the namespaces
+	 * as soon as it has the response.
+	 */
+	sd_mutex_lock(&ns->inode_lock);
+	hdr = ns->inode->header;
+	sd_mutex_unlock(&ns->inode_lock);
+	hdr.nvme_lba_shift = shift;
+	nvmet_update_ns_format(ns, &hdr);
+
+	sd_init_req(&req, SD_OP_NOTIFY_NS_CHANGE);
+	req.flags = SD_FLAG_CMD_WRITE;
+	req.data_length = sizeof(vid);
+	ret = exec_local_req(&req, &vid);
+	if (ret != SD_RES_SUCCESS)
+		ctrl_err(ep, "format: failed to notify the change of VDI "
+			 "%"PRIx32": %s", vid, sd_strerror(ret));
+	ctrl_info(ep, "format: nsid %u now has %u byte LBAs%s", ns->nsid,
+		  1U << shift, erase ? ", erased" : "");
+	return NVME_SC_SUCCESS;
+}
+
+static void format_work_fn(struct work *work)
+{
+	struct format_work *fw = container_of(work, struct format_work, work);
+	struct ep_qe *qe = fw->qe;
+
+	for (int i = 0; i < fw->nr_ns; i++) {
+		qe->async_status = format_ns(qe->ep, fw->ns[i], fw->shift,
+					     fw->erase);
+		if (qe->async_status != NVME_SC_SUCCESS)
+			break;
+	}
+}
+
+static void format_work_done(struct work *work)
+{
+	struct format_work *fw = container_of(work, struct format_work, work);
+
+	for (int i = 0; i < fw->nr_ns; i++)
+		put_namespace(fw->ns[i]);
+	queue_defer_qe(fw->qe->ep, fw->qe);
+	free(fw);
+}
+
+int handle_format_complete(struct nofuse_queue *ep, struct ep_qe *qe)
+{
+	int ret;
+
+	set_response(&qe->resp, qe->ccid, qe->async_status);
+	ret = ep->ops->send_rsp(ep, qe, &qe->resp);
+	if (ret < 0)
+		ctrl_err(ep, "format: tag %#x send_rsp failed with error %d",
+			 qe->tag, ret);
+	return ret;
+}
+
+/* Whether namespace 'ns' can be formatted by 'ep', an NVMe status */
+static int format_ns_check(struct nofuse_queue *ep,
+			   struct nofuse_namespace *ns)
+{
+	uint32_t seq;
+	int ret;
+
+	if (!ns->registered)
+		return NVME_SC_NS_NOT_READY;
+	if (ns->readonly)
+		return NVME_SC_NS_WRITE_PROTECTED | NVME_SC_DNR;
+	/* a format changes the data, like a write */
+	ret = vdi_resv_check(ns->vid, ep->ctrl->hostid, true, &seq);
+	if (ret == SD_RES_AGAIN) {
+		ns_resv_load(ns);
+		return NVME_SC_NS_NOT_READY;
+	}
+	if (ret != SD_RES_SUCCESS)
+		return NVME_SC_RESERVATION_CONFLICT | NVME_SC_DNR;
+	return NVME_SC_SUCCESS;
+}
+
+static int handle_format(struct nofuse_queue *ep, struct ep_qe *qe,
+			 struct nvme_command *cmd)
+{
+	uint32_t nsid = le32toh(cmd->format.nsid);
+	uint32_t cdw10 = le32toh(cmd->format.cdw10);
+	unsigned int lbaf = (cdw10 & 0xf) | ((cdw10 >> 12) & 0x3) << 4;
+	unsigned int pi = (cdw10 >> 5) & 0x7;
+	unsigned int ses = (cdw10 >> 9) & 0x7;
+	struct nofuse_namespace *ns;
+	struct format_work *fw;
+	int status = NVME_SC_SUCCESS;
+
+	ctrl_info(ep, "nsid %#x tag %#x ccid %#x format lbaf %u ses %u",
+		  nsid, qe->tag, qe->ccid, lbaf, ses);
+
+	/* No metadata, so no protection information either */
+	if (lbaf >= NVME_NR_LBAF || pi)
+		return NVME_SC_INVALID_FORMAT | NVME_SC_DNR;
+	/* No Cryptographic Erase, see FNA */
+	if (ses > 1)
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+	if (nofuse_node_in_recovery())
+		return NVME_SC_ANA_TRANSITION;
+
+	if (nsid == NVME_NSID_ALL) {
+		fw = xzalloc(sizeof(*fw));
+		for (nsid = 1; nsid <= MAX_NSID; nsid++) {
+			ns = lookup_namespace(ep->ctrl, nsid);
+			if (!ns)
+				continue;
+			fw = xrealloc(fw, sizeof(*fw) +
+				      (fw->nr_ns + 1) * sizeof(ns));
+			fw->ns[fw->nr_ns++] = ns;
+			status = format_ns_check(ep, ns);
+			if (status != NVME_SC_SUCCESS)
+				break;
+		}
+	} else {
+		ns = lookup_namespace(ep->ctrl, nsid);
+		if (!ns)
+			return NVME_SC_INVALID_NS | NVME_SC_DNR;
+		fw = xzalloc(sizeof(*fw) + sizeof(ns));
+		fw->ns[fw->nr_ns++] = ns;
+		status = format_ns_check(ep, ns);
+	}
+	if (status != NVME_SC_SUCCESS) {
+		for (int i = 0; i < fw->nr_ns; i++)
+			put_namespace(fw->ns[i]);
+		free(fw);
+		return status;
+	}
+
+	fw->qe = qe;
+	fw->shift = nvme_lbaf_shift[lbaf];
+	fw->erase = ses == 1;
+	qe->opcode = nvme_admin_format_nvm;
+	qe->async_status = NVME_SC_SUCCESS;
+	fw->work.fn = format_work_fn;
+	fw->work.done = format_work_done;
+	queue_work(sys->nvmet_resv_wqueue, &fw->work);
+	return -EINPROGRESS;
+}
+
 /* Reservation Report, from the reservation of the VDI on this node */
 static int handle_resv_report(struct nofuse_queue *ep, struct ep_qe *qe,
 			      struct nvme_command *cmd)
@@ -1980,6 +2192,10 @@ int handle_request(struct nofuse_queue *ep, struct ep_qe *qe,
 			ret = handle_get_features(ep, qe, cmd);
 			if (ret)
 				ret = NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+		} else if (cmd->common.opcode == nvme_admin_format_nvm) {
+			ret = handle_format(ep, qe, cmd);
+			if (ret == -EINPROGRESS)
+				return 0;
 		} else if (cmd->common.opcode == nvme_admin_async_event) {
 			ctrl_info(ep, "tag %#x ccid %#x nvme_async_event",
 				  qe->tag, qe->ccid);

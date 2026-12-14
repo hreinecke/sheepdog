@@ -451,7 +451,13 @@ struct sd_inode_header {
 	uint32_t acl_id;
 	uint8_t  uuid[16];
 	uint32_t vdi_flags;
-	uint32_t __unused1;
+	/*
+	 * The NVMe LBA size of the VDI as a namespace, as a power-of-2
+	 * exponent, as set by a Format NVM command; 0 means the default
+	 * (NVME_BLOCK_SIZE in sheep/nvmet).
+	 */
+	uint8_t  nvme_lba_shift;
+	uint8_t  __unused1[3];
 	uint8_t metadata[SD_INODE_META_INDEX * 4];
 };
 

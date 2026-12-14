@@ -902,6 +902,8 @@ void nvmet_notify_recovery_change(bool in_recovery);
 void nvmet_notify_member_change(uint32_t acl);
 /* Unregister the namespace backed by a deleted VDI */
 void nvmet_notify_vdi_delete(uint32_t vid);
+/* The header of a namespace VDI changed, see SD_OP_NOTIFY_NS_CHANGE */
+void nvmet_notify_ns_change(uint32_t vid);
 /* see vdi_resv_drain() */
 int nvmet_resv_drain(uint32_t vid, uint32_t seq, int timeout_ms);
 /* see local_reset() */

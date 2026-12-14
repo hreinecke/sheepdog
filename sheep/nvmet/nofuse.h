@@ -66,11 +66,22 @@ extern struct list_head port_linked_list;
 #define NVMF_TCP_INLINE_DATA_SIZE	0x4000
 
 /*
- * Logical block size advertised to hosts for every namespace. 4K matches
- * the granularity sheepdog's own store and io_uring backend operate at,
- * so reads/writes/discards never need sub-block read-modify-write.
+ * Default logical block size of a namespace. 4K matches the granularity
+ * sheepdog's own store and io_uring backend operate at, so reads/writes/
+ * discards never need sub-block read-modify-write. A Format NVM command
+ * can switch a namespace to any of the LBA formats below, recorded in
+ * the nvme_lba_shift of its inode header (see ns_lba_shift()).
  */
 #define NVME_BLOCK_SIZE		4096
+#define NVME_BLOCK_SHIFT	12
+/*
+ * The LBA sizes of the LBA formats (the index in lbaf[] of Identify
+ * Namespace) as power-of-2 exponents: 512, 4K, 8K, 16K and 32K.
+ */
+static const uint8_t nvme_lbaf_shift[] = { 9, 12, 13, 14, 15 };
+#define NVME_NR_LBAF		ARRAY_SIZE(nvme_lbaf_shift)
+/* the largest of them, see DMRSL */
+#define NVME_MAX_BLOCK_SHIFT	15
 /* sheepdog objects per Dataset Management range, see DMRSL */
 #define DSM_MAX_OBJECTS		256
 
@@ -512,6 +523,27 @@ struct nofuse_ctrl {
 	sd_err("port %d: " f,			\
 	       (i)->portid, ##x)
 
+/* The index of the LBA format with an LBA size of 2^shift, or -1 */
+static inline int nvme_lbaf_index(unsigned int shift)
+{
+	for (int i = 0; i < (int)NVME_NR_LBAF; i++)
+		if (nvme_lbaf_shift[i] == shift)
+			return i;
+	return -1;
+}
+
+/*
+ * The LBA size exponent of a namespace VDI, as set by a Format NVM command
+ * (see handle_format()); 0, as on VDIs never formatted, or anything else
+ * not among the LBA formats, means the default.
+ */
+static inline unsigned int ns_lba_shift(const struct sd_inode_header *hdr)
+{
+	if (nvme_lbaf_index(hdr->nvme_lba_shift) < 0)
+		return NVME_BLOCK_SHIFT;
+	return hdr->nvme_lba_shift;
+}
+
 static inline void set_response(struct nvme_completion *resp,
 				uint16_t ccid, uint16_t status)
 {
@@ -701,10 +733,14 @@ int ns_resv_admit(struct nofuse_queue *ep, struct ep_qe *qe, bool write);
 void ns_resv_load(struct nofuse_namespace *ns);
 bool is_resv_cmd(int opcode);
 int handle_resv_complete(struct nofuse_queue *ep, struct ep_qe *qe);
+int handle_format_complete(struct nofuse_queue *ep, struct ep_qe *qe);
 
 struct nvme_dsm_range;
 int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 		      const struct nvme_dsm_range *range, int nr_ranges);
+int ns_erase(struct nofuse_queue *ep, struct nofuse_namespace *ns);
+bool nvmet_update_ns_format(struct nofuse_namespace *ns,
+			    const struct sd_inode_header *hdr);
 int ns_check_dsm_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 			const struct nvme_dsm_range *range, int nr_ranges);
 int ana_log_entries(uint32_t subsys_id, unsigned int portid,

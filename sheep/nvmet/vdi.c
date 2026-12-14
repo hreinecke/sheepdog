@@ -384,6 +384,29 @@ static int ns_discard_extent(struct nofuse_queue *ep,
 }
 
 /*
+ * User Data Erase of a Format NVM command (see handle_format()): deallocate
+ * all of 'ns', as deallocated blocks read as zero.  In pieces, so as not
+ * to have a single request drop the references of millions of objects.
+ * Blocks, so only to be called from a worker thread.  Returns an NVMe
+ * status.
+ */
+#define ERASE_CHUNK_SIZE	((uint64_t)DSM_MAX_OBJECTS * SD_DATA_OBJ_SIZE)
+
+int ns_erase(struct nofuse_queue *ep, struct nofuse_namespace *ns)
+{
+	uint64_t start, size = ns->size;
+	int ret;
+
+	for (start = 0; start < size; start += ERASE_CHUNK_SIZE) {
+		ret = ns_discard_extent(ep, ns, start,
+					min(size, start + ERASE_CHUNK_SIZE));
+		if (ret != NVME_SC_SUCCESS)
+			return ret;
+	}
+	return NVME_SC_SUCCESS;
+}
+
+/*
  * Check the 'nr_ranges' range descriptors of a Dataset Management command
  * against the size of 'ns'. Returns an NVMe status.
  */

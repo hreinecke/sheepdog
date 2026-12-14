@@ -1965,8 +1965,12 @@ static int clone_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	/* create a new vdi */
 	new = alloc_inode(iocb, new_snapid, new_vid, base->data_vdi_id,
 			  base->gref);
-	/* the flags describe the kind of VDI, so they follow the base */
+	/*
+	 * The flags describe the kind of VDI, and the LBA size the format
+	 * of its data, so they follow the base
+	 */
 	new->header.vdi_flags = base->header.vdi_flags;
+	new->header.nvme_lba_shift = base->header.nvme_lba_shift;
 	ret = create_inode_object(new_vid, new);
 	if (ret != SD_RES_SUCCESS)
 		ret = SD_RES_VDI_WRITE;
@@ -2079,8 +2083,12 @@ static int snapshot_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	/* create a new vdi */
 	new = alloc_inode(iocb, new_snapid, new_vid, base->data_vdi_id,
 			  base->gref);
-	/* the flags describe the kind of VDI, so they follow the base */
+	/*
+	 * The flags describe the kind of VDI, and the LBA size the format
+	 * of its data, so they follow the base
+	 */
 	new->header.vdi_flags = base->header.vdi_flags;
+	new->header.nvme_lba_shift = base->header.nvme_lba_shift;
 	memcpy(new->header.uuid, uuid, sizeof(uuid));
 	copy_resv_record(new, &base->header);
 	ret = create_inode_object(new_vid, new);
@@ -2175,8 +2183,12 @@ static int rebase_vdi(const struct vdi_iocb *iocb, uint32_t new_snapid,
 	/* create a new vdi */
 	new = alloc_inode(iocb, new_snapid, new_vid, base->data_vdi_id,
 			  base->gref);
-	/* the flags describe the kind of VDI, so they follow the base */
+	/*
+	 * The flags describe the kind of VDI, and the LBA size the format
+	 * of its data, so they follow the base
+	 */
 	new->header.vdi_flags = base->header.vdi_flags;
+	new->header.nvme_lba_shift = base->header.nvme_lba_shift;
 	memcpy(new->header.uuid, uuid, sizeof(uuid));
 	copy_resv_record(new, cur);
 	ret = create_inode_object(new_vid, new);

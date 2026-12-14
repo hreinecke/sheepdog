@@ -967,6 +967,16 @@ static int cluster_notify_vdi_del(const struct sd_req *req, struct sd_rsp *rsp,
 	return objlist_cache_cleanup(vid);
 }
 
+static int cluster_notify_ns_change(const struct sd_req *req,
+				    struct sd_rsp *rsp, void *data,
+				    const struct sd_node *sender)
+{
+#ifdef HAVE_NVMET
+	nvmet_notify_ns_change(*(uint32_t *)data);
+#endif
+	return SD_RES_SUCCESS;
+}
+
 static int cluster_delete_cache(const struct sd_req *req, struct sd_rsp *rsp,
 				void *data, const struct sd_node *sender)
 {
@@ -2230,6 +2240,13 @@ static struct sd_op_template sd_ops[] = {
 		.type = SD_OP_TYPE_CLUSTER,
 		.force = true,
 		.process_main = cluster_notify_vdi_add,
+	},
+
+	[SD_OP_NOTIFY_NS_CHANGE] = {
+		.name = "NOTIFY_NS_CHANGE",
+		.type = SD_OP_TYPE_CLUSTER,
+		.force = true,
+		.process_main = cluster_notify_ns_change,
 	},
 
 	[SD_OP_DELETE_CACHE] = {

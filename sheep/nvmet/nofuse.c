@@ -98,6 +98,7 @@ enum nofuse_event_type {
 	NOFUSE_EVENT_SUBSYS_REMOVE,
 	NOFUSE_EVENT_VDI_DELETE,
 	NOFUSE_EVENT_RESV,
+	NOFUSE_EVENT_NS_CHANGE,
 };
 
 /* Queued via nvmet_notify_acl_change(), drained by nofuse_main()'s loop. */
@@ -1004,7 +1005,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 	ns->nsid = nsid;
 	ns->vid = vid;
 	ns->size = inode->header.vdi_size;
-	ns->blksize = NVME_BLOCK_SIZE;
+	ns->blksize = 1U << ns_lba_shift(&inode->header);
 	ns->readonly = false;
 	ns->enabled = true;
 	ns->registered = false;
@@ -1048,6 +1049,7 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 			sd_debug("Namespace %u already present", nsid);
 			new->ana_grpid = ns->ana_grpid;
 			new->size = ns->size;
+			new->blksize = ns->blksize;
 			put_namespace(ns);
 			ns = NULL;
 		}
@@ -1830,6 +1832,86 @@ void nvmet_notify_resv(uint32_t vid, const struct resv_events *resv)
 		free(ev);
 }
 
+/*
+ * The header of namespace VDI 'vid' has changed, see SD_OP_NOTIFY_NS_CHANGE:
+ * pick up its size and LBA format.  Called from the main thread.
+ */
+void nvmet_notify_ns_change(uint32_t vid)
+{
+	struct nofuse_event *ev;
+
+	if (!this_ctx)
+		return;
+
+	ev = xzalloc(sizeof(*ev));
+	ev->type = NOFUSE_EVENT_NS_CHANGE;
+	ev->vid = vid;
+
+	if (nofuse_queue_event(ev) < 0)
+		free(ev);
+}
+
+/*
+ * Update the size and the LBA size of 'ns' from 'hdr', a recent copy of
+ * the header of its VDI.  Returns true if either changed, and the hosts
+ * need to be told with a Namespace Attribute Changed event.
+ */
+bool nvmet_update_ns_format(struct nofuse_namespace *ns,
+			    const struct sd_inode_header *hdr)
+{
+	unsigned int blksize = 1U << ns_lba_shift(hdr);
+	bool changed;
+
+	sd_mutex_lock(&ns->inode_lock);
+	changed = ns->size != hdr->vdi_size || ns->blksize != blksize;
+	ns->size = hdr->vdi_size;
+	ns->blksize = blksize;
+	ns->inode->header.vdi_size = hdr->vdi_size;
+	ns->inode->header.nvme_lba_shift = hdr->nvme_lba_shift;
+	sd_mutex_unlock(&ns->inode_lock);
+	return changed;
+}
+
+static void process_ns_change_event(struct nofuse_event *ev)
+{
+	struct nofuse_namespace *ns, **found = NULL;
+	struct sd_inode_header *hdr;
+	int nr = 0, ret;
+
+	sd_mutex_lock(&this_ctx->ns_lock);
+	rb_for_each_entry(ns, &this_ctx->ns_root, rb) {
+		if (ns->vid != ev->vid)
+			continue;
+		refcount_inc(&ns->refcnt);
+		found = xrealloc(found, (nr + 1) * sizeof(*found));
+		found[nr++] = ns;
+	}
+	sd_mutex_unlock(&this_ctx->ns_lock);
+	if (!nr)
+		return;
+
+	hdr = xzalloc(SD_INODE_HEADER_SIZE);
+	ret = sd_read_object(vid_to_vdi_oid(ev->vid), (char *)hdr,
+			     SD_INODE_HEADER_SIZE, 0);
+	if (ret != SD_RES_SUCCESS)
+		sd_err("failed to read the inode of VDI %"PRIx32": %s",
+		       ev->vid, sd_strerror(ret));
+
+	for (int i = 0; i < nr; i++) {
+		ns = found[i];
+		if (ret == SD_RES_SUCCESS && ns->vid == ev->vid &&
+		    nvmet_update_ns_format(ns, hdr)) {
+			sd_info("NSID %u of ACL %"PRIx32": size %zu, "
+				"LBA size %u", ns->nsid, ns->subsys_id,
+				ns->size, ns->blksize);
+			raise_ns_changed_aen(ns->subsys, ns->nsid);
+		}
+		put_namespace(ns);
+	}
+	free(hdr);
+	free(found);
+}
+
 static void process_resv_event(struct nofuse_event *ev)
 {
 	struct nofuse_namespace *ns, **found = NULL;
@@ -2043,6 +2125,7 @@ static int replace_namespace_vdi(struct nofuse_namespace *ns,
 	uint32_t old_vid = ns->vid;
 	struct sd_inode *inode;
 	size_t len;
+	unsigned int blksize;
 	bool resized;
 	int ret;
 
@@ -2074,8 +2157,11 @@ static int replace_namespace_vdi(struct nofuse_namespace *ns,
 	len = MAX(ns_inode_len(ns->inode), ns_inode_len(inode));
 	memcpy(ns->inode, inode, len);
 	uatomic_set(&ns->vid, new_vid);
-	resized = ns->size != inode->header.vdi_size;
+	blksize = 1U << ns_lba_shift(&inode->header);
+	resized = ns->size != inode->header.vdi_size ||
+		ns->blksize != blksize;
 	ns->size = inode->header.vdi_size;
+	ns->blksize = blksize;
 	uatomic_set(&ns->readonly_since, 0);
 	sd_mutex_unlock(&ns->inode_lock);
 	free_ns_inode(inode);
@@ -2084,7 +2170,7 @@ static int replace_namespace_vdi(struct nofuse_namespace *ns,
 		" to VDI %"PRIx32, ns->nsid, ns->subsys_id, old_vid, new_vid);
 	if (lock_vdi(old_vid, ns->subsys_id, true) < 0)
 		sd_warn("failed to unlock VDI %"PRIx32, old_vid);
-	/* a rollback can change the size */
+	/* a rollback can change the size, and the LBA format */
 	if (resized)
 		raise_ns_changed_aen(ns->subsys, ns->nsid);
 	return 0;
@@ -2323,6 +2409,10 @@ static void process_nofuse_event(struct nofuse_event *ev)
 	case NOFUSE_EVENT_RESV:
 		sd_debug("process 'RESV' event");
 		process_resv_event(ev);
+		break;
+	case NOFUSE_EVENT_NS_CHANGE:
+		sd_debug("process 'NS CHANGE' event");
+		process_ns_change_event(ev);
 		break;
 
 	default:

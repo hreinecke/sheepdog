@@ -1311,6 +1311,7 @@ static int etcd_msg_to_json(struct vdi_op_message *msg,
 		}
 		break;
 	case SD_OP_NOTIFY_VDI_DEL:
+	case SD_OP_NOTIFY_NS_CHANGE:
 		if (data_len) {
 			uint32_t *vdi_id = (uint32_t *)data;
 			data_obj = json_object_new_object();

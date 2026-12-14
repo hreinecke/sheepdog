@@ -124,6 +124,11 @@
 #define SD_OP_ACL_DEL_VDI 0xD4
 #define SD_OP_VDI_RESV 0xD5
 #define SD_OP_VDI_RESV_DRAIN 0xD6
+/*
+ * The size or the LBA format of a namespace VDI changed: have the NVMe
+ * targets of all nodes pick it up.  The data is the VDI id.
+ */
+#define SD_OP_NOTIFY_NS_CHANGE 0xD7
 
 /* flags of SD_OP_ACL_DEL_VDI */
 #define SD_ACL_VDI_FORCE 0x01 /* don't wait for the targets to let it go */
