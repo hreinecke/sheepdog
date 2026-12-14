@@ -655,6 +655,7 @@ int del_ana_group(int portid, int ana_grpid);
 
 size_t ns_inode_len(struct sd_inode *inode);
 uint16_t ns_readonly_status(struct nofuse_namespace *ns, uint64_t oid);
+int refresh_inode_sync(struct nofuse_namespace *ns);
 void refresh_inode_async(struct nofuse_namespace *ns);
 void refresh_inode_async_wait(struct nofuse_namespace *ns,
 			      struct nofuse_refresh_waiter *w);

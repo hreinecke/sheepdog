@@ -1067,6 +1067,25 @@ static int register_namespace(struct nofuse_subsystem *subsys, uint32_t vid)
 			sd_mutex_unlock(&this_ctx->ns_lock);
 			put_namespace(ns);
 		} else {
+			/*
+			 * Only the first node locking the VDI starts out
+			 * as its owner; every node joining later starts
+			 * out invalidated (add_participant() in
+			 * sheep/vdi.c), so the first write would fail
+			 * with SD_RES_INODE_INVALIDATED. That's a path
+			 * error under all_nodes_optimized, which the host
+			 * doesn't retry for passthrough commands. Refresh
+			 * the inode now instead, which also picks up any
+			 * change since the read above.
+			 */
+			if (is_refresh_required(ns->vid)) {
+				int rc = refresh_inode_sync(ns);
+
+				if (rc != SD_RES_SUCCESS)
+					sd_warn("VDI %"PRIx32": inode refresh "
+						"failed: %s", ns->vid,
+						sd_strerror(rc));
+			}
 			ns->registered = true;
 			raise_ns_changed_aen(subsys, ns->nsid);
 		}

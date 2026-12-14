@@ -30,7 +30,7 @@
  * (validate_myself()) and gives us the current data_vdi_id[] map.
  * See sheep/nvmet/uring.c's async equivalent of this dance.
  */
-static int vdi_refresh_inode(struct nofuse_namespace *ns)
+int refresh_inode_sync(struct nofuse_namespace *ns)
 {
 	size_t refresh_len = data_vid_offset(SD_INODE_DATA_INDEX);
 	char *buf = xmalloc(refresh_len);
@@ -103,7 +103,7 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 				ctrl_info(ep, "tag %d VDI %"PRIx32" idx %"PRIx64
 					  " object gone, refreshing",
 					  tag, ns->vid, idx);
-				ret = vdi_refresh_inode(ns);
+				ret = refresh_inode_sync(ns);
 				if (ret != SD_RES_SUCCESS)
 					break;
 				ret = SD_RES_NO_OBJ;
@@ -118,7 +118,7 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 			ctrl_info(ep, "tag %d VDI %"PRIx32" idx %"PRIx64
 				  " inode invalidated",
 				  tag, ns->vid, idx);
-			ret = vdi_refresh_inode(ns);
+			ret = refresh_inode_sync(ns);
 			if (ret != SD_RES_SUCCESS)
 				break;
 		}
@@ -154,7 +154,7 @@ static int ns_write_sync(struct nofuse_queue *ep, struct nofuse_namespace *ns,
 					refresh_inode_async(ns);
 					return NVME_SC_CTRL_PATH_ERROR;
 				}
-				ret = vdi_refresh_inode(ns);
+				ret = refresh_inode_sync(ns);
 				if (ret != SD_RES_SUCCESS)
 					break;
 			}
