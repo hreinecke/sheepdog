@@ -36,9 +36,7 @@ $DOG cluster user add ${API_USER} "$(openssl passwd -6 "${API_PASSWORD}")"
 [ "${format_only}" ] && exit 0
 $DOG acl create nqn.subsys-1
 $DOG vdi create nqn.ns-1 512M
-$DOG vdi create nqn.ns-2 64M
 $DOG acl add vdi nqn.subsys-1 nqn.ns-1
-$DOG acl add vdi nqn.subsys-1 nqn.ns-2
 $DOG acl add member nqn.subsys-1 $(cat /etc/nvme/hostnqn)
 $DOG acl list -j | jq
 
