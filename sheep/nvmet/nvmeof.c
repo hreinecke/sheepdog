@@ -211,9 +211,9 @@ static int set_resv_mask(struct nofuse_queue *ep, struct ep_qe *qe,
 	struct nofuse_ctrl *ctrl = ep->ctrl;
 
 	if (mask & ~NOFUSE_RESV_MASK_ALL)
-		return NVME_SC_INVALID_FIELD;
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
 	if (nsid != NVME_NSID_ALL && !valid_nsid(ep, nsid))
-		return NVME_SC_INVALID_FIELD;
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
 	pthread_mutex_lock(&ctrl->ctrl_mutex);
 	if (nsid == NVME_NSID_ALL)
 		memset(ctrl->resv_mask, mask, sizeof(ctrl->resv_mask));
@@ -308,7 +308,7 @@ static int handle_set_features(struct nofuse_queue *ep, struct ep_qe *qe,
 		ret = set_resv_persist(ep, le32toh(cmd->common.nsid), cdw11);
 		break;
 	default:
-		ret = NVME_SC_FEATURE_NOT_CHANGEABLE;
+		ret = NVME_SC_FEATURE_NOT_CHANGEABLE | NVME_SC_DNR;
 	}
 	return ret;
 }
@@ -320,10 +320,13 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 	uint8_t fid = (cdw10 & 0xff);
 	uint8_t sel = (cdw10 >> 8) & 0x7;
 	uint32_t result = 0;
-	int ret = NVME_SC_INVALID_FIELD;
 
 	ctrl_info(ep,"nvme_fabrics_type_get_features cdw10 %x fid %x sel %x",
 		  cdw10, fid, sel);
+
+	/* current, default, saved or supported capabilities */
+	if (sel > 3)
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
 
 	switch (fid) {
 	case NVME_FEAT_ARBITRATION:
@@ -351,15 +354,16 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 		switch (sel) {
 		case 0:
 		case 2:
-			result = htole32((ep->ctrl->max_queues - 1) |
-					 ((ep->ctrl->max_queues - 1) << 16));
+			result = (ep->ctrl->max_queues - 1) |
+				((ep->ctrl->max_queues - 1) << 16);
 			break;
 		case 1:
-			result = htole32((NVMF_NUM_QUEUES - 1) |
-					 ((NVMF_NUM_QUEUES - 1) << 16));
+			result = (NVMF_NUM_QUEUES - 1) |
+				((NVMF_NUM_QUEUES - 1) << 16);
 			break;
 		case 3:
-			result = 5;
+			/* changeable, not saveable */
+			result = 4;
 			break;
 		default:
 			break;
@@ -377,7 +381,8 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 				NVME_AEN_CFG_DISC_CHANGE;
 			break;
 		case 3:
-			result = 5;
+			/* changeable, not saveable */
+			result = 4;
 			break;
 		default:
 			break;
@@ -393,7 +398,8 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 			result = RETRY_COUNT * ep->kato_interval;
 			break;
 		case 3:
-			result = 5;
+			/* changeable, not saveable */
+			result = 4;
 			break;
 		default:
 			break;
@@ -403,7 +409,7 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 		uint32_t nsid = le32toh(cmd->common.nsid);
 
 		if (!valid_nsid(ep, nsid))
-			return NVME_SC_INVALID_FIELD;
+			return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
 		/* saveable no, namespace specific and changeable yes */
 		if (sel == 3)
 			result = 6;
@@ -434,13 +440,10 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 		return 0;
 	}
 	default:
-		break;
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
 	}
-	if (result) {
-		qe->resp.result.u32 = htole32(result);
-		ret = 0;
-	}
-	return ret;
+	qe->resp.result.u32 = htole32(result);
+	return 0;
 }
 
 static int handle_connect(struct nofuse_queue *ep, struct ep_qe *qe,
@@ -2335,12 +2338,8 @@ int handle_request(struct nofuse_queue *ep, struct ep_qe *qe,
 				return 0;
 		} else if (cmd->common.opcode == nvme_admin_set_features) {
 			ret = handle_set_features(ep, qe, cmd);
-			if (ret)
-				ret = NVME_SC_INVALID_FIELD | NVME_SC_DNR;
 		} else if (cmd->common.opcode == nvme_admin_get_features) {
 			ret = handle_get_features(ep, qe, cmd);
-			if (ret)
-				ret = NVME_SC_INVALID_FIELD | NVME_SC_DNR;
 		} else if (cmd->common.opcode == nvme_admin_format_nvm) {
 			ret = handle_format(ep, qe, cmd);
 			if (ret == -EINPROGRESS)
