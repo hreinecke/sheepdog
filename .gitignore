@@ -90,5 +90,3 @@ man/sheepfs.8
 
 compile_commands.json
 
-# the users of the admin API, created by docker/start_cluster.sh
-docker/htpasswd
