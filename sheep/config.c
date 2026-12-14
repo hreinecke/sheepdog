@@ -14,7 +14,7 @@
 
 static struct sheepdog_config config;
 
-char *config_path, *node_config_path;
+char *config_path;
 
 #define CONFIG_PATH "/config"
 
@@ -128,34 +128,6 @@ static int get_cluster_config(void)
 	       sizeof(config.default_store));
 
 	return SD_RES_SUCCESS;
-}
-
-int init_node_config_file(void)
-{
-	int fd, ret;
-	struct stat st;
-
-	fd = open(node_config_path, O_RDONLY);
-	if (fd < 0) {
-		/* this node doesn't have a node config, do nothing */
-		return 0;
-	}
-
-	ret = fstat(fd, &st);
-	if (ret < 0) {
-		close(fd);
-		sd_err("failed to stat node config (%s): %m", node_config_path);
-		return -1;
-	}
-
-	ret = xread(fd, &sys->ninfo, sizeof(sys->ninfo));
-	if (ret != sizeof(sys->ninfo)) {
-		sd_err("failed to read node config (%s): %m", node_config_path);
-		return -1;
-	}
-
-	close(fd);
-	return 0;
 }
 
 static void json_decode_flags(struct json_object *obj,
@@ -377,10 +349,6 @@ void init_config_path(const char *base_path)
 
 	config_path = xzalloc(len);
 	snprintf(config_path, len, "%s" CONFIG_PATH, base_path);
-
-	len = strlen(base_path) + strlen(NODE_CONFIG_PATH) + 1;
-	node_config_path = xzalloc(len);
-	snprintf(node_config_path, len, "%s" NODE_CONFIG_PATH, base_path);
 }
 
 int set_cluster_config(const struct cluster_info *cinfo)

@@ -1359,10 +1359,6 @@ int main(int argc, char **argv, char **envp)
 	if (ret)
 		goto cleanup_log;
 
-	ret = init_node_config_file();
-	if (ret)
-		goto cleanup_log;
-
 	ret = init_config_file();
 	if (ret)
 		goto cleanup_log;
