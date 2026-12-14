@@ -55,6 +55,7 @@ static inline const char *strstatus(enum http_status status)
 		[PARTIAL_CONTENT] = "206 Partial Content",
 		[BAD_REQUEST] = "400 Bad Request",
 		[UNAUTHORIZED] = "401 Unauthorized",
+		[FORBIDDEN] = "403 Forbidden",
 		[NOT_FOUND] = "404 Not Found",
 		[METHOD_NOT_ALLOWED] = "405 Method Not Allowed",
 		[CONFLICT] = "409 Conflict",
@@ -232,8 +233,10 @@ static int http_init_request(struct http_request *req)
 }
 
 /* These functions do nothing if we have already printed a status code. */
-void http_response_header_type(struct http_request *req,
-			       enum http_status status, const char *type)
+/* 'extra' are more header lines, each ending with "\r\n", or NULL */
+void http_response_header_extra(struct http_request *req,
+				enum http_status status, const char *type,
+				const char *extra)
 {
 	if (req->status != UNKNOWN)
 		return;
@@ -243,7 +246,15 @@ void http_response_header_type(struct http_request *req,
 	if (req->opcode == HTTP_GET || req->opcode == HTTP_HEAD)
 		http_request_writef(req, "Content-Length: %"PRIu64"\r\n",
 				    req->data_length);
+	if (extra)
+		http_request_writes(req, extra);
 	http_request_writef(req, "Content-type: %s;\r\n\r\n", type);
+}
+
+void http_response_header_type(struct http_request *req,
+			       enum http_status status, const char *type)
+{
+	http_response_header_extra(req, status, type, NULL);
 }
 
 void http_response_header(struct http_request *req, enum http_status status)

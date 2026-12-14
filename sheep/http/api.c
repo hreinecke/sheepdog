@@ -19,9 +19,10 @@
 #include "json.h"
 #include "fec.h"
 #include "strbuf.h"
+#include "base64.h"
+#include <crypt.h>
 #ifdef HAVE_CRYPTO
 #include "crypto.h"
-#include "base64.h"
 #include "crc32.h"
 #endif
 
@@ -2789,6 +2790,147 @@ out:
 }
 #endif /* HAVE_CRYPTO */
 
+/*
+ * Authentication: the write endpoints, and all of /acls and /nvme, need a
+ * user of SD_USERS_VDI ('dog cluster user add') with HTTP Basic
+ * authentication.  sheep checks the password itself, a server in front of
+ * it only has to pass the Authorization header on.
+ */
+
+#define API_REALM "Sheepdog admin API"
+
+/* A setting for crypt_r() if the user doesn't exist, taking as long */
+#define API_DUMMY_SETTING "$6$sheepdogsheepdo$"
+
+static void api_auth_error(struct http_request *req, enum http_status status,
+			   const char *msg)
+{
+	struct json_object *obj = json_object_new_object();
+	const char *str;
+
+	JSON_ADD_STRING(obj, "error", msg);
+	str = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
+	req->data_length = strlen(str);
+	http_response_header_extra(req, status, "application/json",
+				   status == UNAUTHORIZED ?
+				   "WWW-Authenticate: Basic realm=\""
+				   API_REALM "\"\r\n" : NULL);
+	http_request_write(req, str, strlen(str));
+	json_object_put(obj);
+}
+
+/* Compare without returning early on the first difference */
+static bool api_secure_streq(const char *a, const char *b)
+{
+	size_t la = strlen(a), lb = strlen(b);
+	unsigned char diff = la != lb;
+
+	for (size_t i = 0; i < la && i < lb; i++)
+		diff |= a[i] ^ b[i];
+	return !diff;
+}
+
+/* Read the users into 'users'; returns their number, or -SD_RES_* */
+static int api_read_users(struct sd_user *users)
+{
+	struct sd_inode_header *h = xmalloc(SD_INODE_HEADER_SIZE);
+	uint32_t vid;
+	int ret, nr = 0;
+
+	ret = api_read_header(SD_USERS_VDI, &vid, h);
+	if (ret == SD_RES_SUCCESS && !vdi_is_users(h))
+		ret = SD_RES_NO_VDI;
+	free(h);
+	if (ret == SD_RES_NO_VDI)
+		return 0;
+	if (ret == SD_RES_SUCCESS)
+		ret = sd_read_object(vid_to_vdi_oid(vid), (char *)users,
+				     SD_MAX_USERS * sizeof(*users),
+				     data_vid_offset(0));
+	if (ret != SD_RES_SUCCESS)
+		return -ret;
+	for (int i = 0; i < SD_MAX_USERS; i++) {
+		users[i].hash[sizeof(users[i].hash) - 1] = '\0';
+		if (users[i].name[0])
+			nr++;
+	}
+	return nr;
+}
+
+/* Check the credentials of 'req'; replies and returns false if they fail */
+static bool api_authenticate(struct http_request *req)
+{
+	const char *auth = FCGX_GetParam("HTTP_AUTHORIZATION", req->fcgx.envp);
+	struct sd_user *users = xzalloc(SD_MAX_USERS * sizeof(*users));
+	struct crypt_data *cd = NULL;
+	const char *hash;
+	char cred[256], *pass;
+	int nr, len, idx = -1;
+	bool ok = false;
+
+	nr = api_read_users(users);
+	if (nr < 0) {
+		api_sd_error(req, -nr);
+		goto out;
+	}
+	if (nr == 0) {
+		api_auth_error(req, FORBIDDEN, "No users are configured, add "
+			       "one with 'dog cluster user add'");
+		goto out;
+	}
+	if (!auth || strncasecmp(auth, "Basic ", 6)) {
+		api_auth_error(req, UNAUTHORIZED, "Authentication required");
+		goto out;
+	}
+	auth += 6;
+	while (*auth == ' ')
+		auth++;
+	len = strlen(auth);
+	if (len == 0 || len > (int)(sizeof(cred) - 1) / 3 * 4 ||
+	    (len = base64_decode(auth, len, (unsigned char *)cred)) <= 0 ||
+	    len >= (int)sizeof(cred)) {
+		api_auth_error(req, UNAUTHORIZED, "Invalid credentials");
+		goto out;
+	}
+	cred[len] = '\0';
+	pass = strchr(cred, ':');
+	if (!pass) {
+		api_auth_error(req, UNAUTHORIZED, "Invalid credentials");
+		goto wipe;
+	}
+	*pass++ = '\0';
+	for (int i = 0; i < SD_MAX_USERS; i++)
+		if (users[i].name[0] && strlen(cred) < SD_MAX_USER_LEN &&
+		    !strncmp(users[i].name, cred, SD_MAX_USER_LEN)) {
+			idx = i;
+			break;
+		}
+	cd = xzalloc(sizeof(*cd));
+	hash = crypt_r(pass, idx >= 0 ? users[idx].hash : API_DUMMY_SETTING,
+		       cd);
+	ok = idx >= 0 && hash && hash[0] != '*' &&
+		api_secure_streq(hash, users[idx].hash);
+	if (ok)
+		sd_debug("user %s: %s", cred, str_http_req(req));
+	else
+		api_auth_error(req, UNAUTHORIZED, "Invalid user or password");
+	memset(cd, 0, sizeof(*cd));
+	free(cd);
+wipe:
+	memset(cred, 0, sizeof(cred));
+out:
+	free(users);
+	return ok;
+}
+
+/* Whether the request needs a user: writes, and anything about ACLs or keys */
+static bool api_needs_auth(const struct http_request *req, char **segs)
+{
+	return req->opcode != HTTP_GET ||
+		(segs[0] && (!strcmp(segs[0], "acls") ||
+			     !strcmp(segs[0], "nvme")));
+}
+
 static void api_get_index(struct http_request *req, char **segs);
 
 static void api_get_openapi(struct http_request *req, char **segs)
@@ -2925,19 +3067,21 @@ static void api_handle_request(struct http_request *req)
 
 		if (!api_route_match(r, segs + 1))
 			continue;
-		if (req->opcode == HTTP_GET && r->get) {
-			r->get(req, segs + 1);
-			goto out;
-		}
 		if (req->opcode == HTTP_PUT)
 			write = r->put;
 		else if (req->opcode == HTTP_POST)
 			write = r->post;
 		else if (req->opcode == HTTP_DELETE)
 			write = r->del;
-		if (!write) {
+		if (!write && !(req->opcode == HTTP_GET && r->get)) {
 			api_error(req, METHOD_NOT_ALLOWED,
 				  "Method not allowed");
+			goto out;
+		}
+		if (api_needs_auth(req, segs + 1) && !api_authenticate(req))
+			goto out;
+		if (!write) {
+			r->get(req, segs + 1);
 			goto out;
 		}
 		body = api_read_body(req);

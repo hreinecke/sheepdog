@@ -33,6 +33,7 @@ enum http_status {
 	PARTIAL_CONTENT,                /* 206 */
 	BAD_REQUEST,                    /* 400 */
 	UNAUTHORIZED,			/* 401 */
+	FORBIDDEN,			/* 403 */
 	NOT_FOUND,                      /* 404 */
 	METHOD_NOT_ALLOWED,             /* 405 */
 	CONFLICT,                       /* 409 */
@@ -109,6 +110,9 @@ const char *str_http_req(const struct http_request *req);
 void http_response_header(struct http_request *req, enum http_status status);
 void http_response_header_type(struct http_request *req,
 			       enum http_status status, const char *type);
+void http_response_header_extra(struct http_request *req,
+				enum http_status status, const char *type,
+				const char *extra);
 int http_request_read(struct http_request *req, void *buf, int len);
 int http_request_write(struct http_request *req, const void *buf, int len);
 int http_request_writes(struct http_request *req, const char *str);
