@@ -1271,6 +1271,29 @@ out:
 	return ret;
 }
 
+/*
+ * Have the NVMe targets of all nodes pick up the new size of VDI 'vid',
+ * and tell the hosts of the namespace it backs, if any.  The resize is
+ * done by then, so a sheep which doesn't know this yet only gets a
+ * warning.
+ */
+static void notify_ns_change(uint32_t vid)
+{
+	struct sd_req hdr;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	int ret;
+
+	sd_init_req(&hdr, SD_OP_NOTIFY_NS_CHANGE);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(vid);
+
+	ret = dog_exec_req(&sd_nid, &hdr, &vid);
+	if (ret < 0 || rsp->result != SD_RES_SUCCESS)
+		sd_err("Warning: failed to notify the NVMe targets of the "
+		       "new size: %s",
+		       ret < 0 ? "network error" : sd_strerror(rsp->result));
+}
+
 static int vdi_resize(int argc, char **argv)
 {
 	const char *vdiname = argv[optind++];
@@ -1316,8 +1339,17 @@ static int vdi_resize(int argc, char **argv)
 	inode.vdi_size = new_size;
 	inode.vdi_epoch++;
 
-	ret = dog_write_object(vid_to_vdi_oid(vid), 0,
-			       &inode, SD_INODE_HEADER_SIZE, 0,
+	/*
+	 * Write vdi_size and vdi_epoch only, not the whole header: that
+	 * would undo the changes others made to it since we read it, like
+	 * those of the reservation record at its tail (see sheep/resv.c).
+	 */
+	BUILD_BUG_ON(offsetof(struct sd_inode_header, vdi_epoch) !=
+		     offsetof(struct sd_inode_header, vdi_size) +
+		     sizeof(inode.vdi_size));
+	ret = dog_write_object(vid_to_vdi_oid(vid), 0, &inode.vdi_size,
+			       sizeof(inode.vdi_size) + sizeof(inode.vdi_epoch),
+			       offsetof(struct sd_inode_header, vdi_size),
 			       SD_FLAG_CMD_DIRECT, inode.nr_copies,
 			       inode.copy_policy, false);
 	if (ret != SD_RES_SUCCESS) {
@@ -1325,6 +1357,7 @@ static int vdi_resize(int argc, char **argv)
 		return EXIT_FAILURE;
 	}
 
+	notify_ns_change(vid);
 	return EXIT_SUCCESS;
 }
 
