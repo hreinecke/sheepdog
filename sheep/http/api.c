@@ -19,6 +19,11 @@
 #include "json.h"
 #include "fec.h"
 #include "strbuf.h"
+#ifdef HAVE_CRYPTO
+#include "crypto.h"
+#include "base64.h"
+#include "crc32.h"
+#endif
 
 #define API_PATH "api"
 #define API_MAX_SEGS 6
@@ -1854,6 +1859,936 @@ static void api_put_node_vnodes(struct http_request *req, char **segs,
 		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
 }
 
+/* ACLs */
+
+/*
+ * Serializes the read-modify-write updates of ACL and host inodes made here;
+ * like dog's, they race with the ones of other nodes or of dog itself.
+ */
+static struct sd_mutex api_inode_lock = SD_MUTEX_INITIALIZER;
+
+/* Read the header of the VDI 'name' without an ACL, ie an ACL or a host */
+static int api_read_header(const char *name, uint32_t *vid,
+			   struct sd_inode_header *h)
+{
+	char buf[SD_MAX_VDI_LEN + SD_MAX_VDI_TAG_LEN] = {};
+	struct sd_req hdr;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	int ret;
+
+	pstrcpy(buf, SD_MAX_VDI_LEN, name);
+	sd_init_req(&hdr, SD_OP_GET_VDI_INFO);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	ret = exec_local_req(&hdr, buf);
+	if (ret != SD_RES_SUCCESS)
+		return ret;
+	*vid = rsp->vdi.vdi_id;
+	return sd_read_object(vid_to_vdi_oid(*vid), (char *)h,
+			      SD_INODE_HEADER_SIZE, 0);
+}
+
+/*
+ * Look up the ACL 'name' and read its header into 'h', if not NULL;
+ * replies and returns false if there is none.
+ */
+static bool api_lookup_acl(struct http_request *req, const char *name,
+			   uint32_t *vid, struct sd_inode_header *h)
+{
+	struct sd_inode_header *buf = h ? : xmalloc(SD_INODE_HEADER_SIZE);
+	int ret = api_read_header(name, vid, buf);
+
+	if (ret == SD_RES_SUCCESS && !vdi_is_acl(buf))
+		ret = SD_RES_NO_VDI;
+	if (!h)
+		free(buf);
+	if (ret == SD_RES_NO_VDI)
+		api_errorf(req, NOT_FOUND, "No such ACL '%s'", name);
+	else if (ret != SD_RES_SUCCESS)
+		api_sd_error(req, ret);
+	return ret == SD_RES_SUCCESS;
+}
+
+/* A string parameter of at most 'max' - 1 characters, not empty */
+static bool api_param_name(struct http_request *req, struct json_object *body,
+			   const char *name, size_t max, const char **val)
+{
+	struct json_object *obj;
+
+	if (!api_param(req, body, name, json_type_string, true, &obj))
+		return false;
+	*val = json_object_get_string(obj);
+	if (!**val || strlen(*val) >= max) {
+		api_errorf(req, BAD_REQUEST, "Parameter '%s' must have 1 to "
+			   "%zu characters", name, max - 1);
+		return false;
+	}
+	return true;
+}
+
+static int api_new_vdi(const char *name, uint32_t flags, uint32_t *vid)
+{
+	char buf[SD_MAX_VDI_LEN] = {};
+	struct sd_req hdr;
+	struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+	int ret;
+
+	pstrcpy(buf, sizeof(buf), name);
+	sd_init_req(&hdr, SD_OP_NEW_VDI);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	hdr.vdi.vdi_size = SD_INODE_SIZE;
+	hdr.vdi.vdi_flags = flags;
+	ret = exec_local_req(&hdr, buf);
+	if (ret == SD_RES_SUCCESS)
+		*vid = rsp->vdi.vdi_id;
+	return ret;
+}
+
+static int api_del_vdi(const char *name)
+{
+	char buf[SD_MAX_VDI_LEN] = {};
+	struct sd_req hdr;
+
+	pstrcpy(buf, sizeof(buf), name);
+	sd_init_req(&hdr, SD_OP_DEL_VDI);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	return exec_local_req(&hdr, buf);
+}
+
+struct acl_refs {
+	uint32_t acl;
+	unsigned int count;
+};
+
+static void count_acl_refs(struct sd_inode *inode, void *data)
+{
+	struct acl_refs *refs = data;
+
+	if (inode->header.acl_id == refs->acl)
+		refs->count++;
+}
+
+/* The number of VDIs in the ACL 'acl', in '*count' */
+static int api_count_acl_refs(uint32_t acl, unsigned int *count)
+{
+	struct acl_refs refs = { .acl = acl };
+	int ret = api_parse_vdis(false, false, count_acl_refs, &refs);
+
+	*count = refs.count;
+	return ret;
+}
+
+static void api_post_acls(struct http_request *req, char **segs,
+			  struct json_object *body)
+{
+	static const char * const params[] = { "name", "force", NULL };
+	struct json_object *obj;
+	const char *name;
+	unsigned int count;
+	uint32_t vid = 0;
+	bool force;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_name(req, body, "name", SD_MAX_VDI_LEN, &name) ||
+	    !api_param_bool(req, body, "force", &force))
+		return;
+	/* 'any' and 'none' mean every ACL and no ACL to dog */
+	if (!strcmp(name, "any") || !strcmp(name, "none") || strchr(name, '/')) {
+		api_errorf(req, BAD_REQUEST, "'%s' cannot name an ACL", name);
+		return;
+	}
+	ret = api_new_vdi(name, SD_VDI_FLAG_ACL, &vid);
+	if (ret == SD_RES_VDI_EXIST) {
+		api_errorf(req, CONFLICT, "A VDI '%s' exists already", name);
+		return;
+	} else if (ret != SD_RES_SUCCESS) {
+		api_write_error(req, ret);
+		return;
+	}
+	/* VDIs left behind by a deleted ACL of the same id would join it */
+	ret = api_count_acl_refs(vid, &count);
+	if (ret != SD_RES_SUCCESS) {
+		api_sd_error(req, ret);
+		return;
+	}
+	if (count && !force) {
+		api_del_vdi(name);
+		api_errorf(req, CONFLICT, "%u VDIs refer to the id %"PRIx32
+			   " of the new ACL, set 'force' to create it anyway",
+			   count, vid);
+		return;
+	}
+	obj = json_object_new_object();
+	JSON_ADD_STRING(obj, "name", name);
+	json_add_u32(obj, "vdi_id", vid);
+	api_reply(req, CREATED, obj);
+}
+
+static void api_delete_acl(struct http_request *req, char **segs,
+			   struct json_object *body)
+{
+	static const char * const params[] = { "force", NULL };
+	unsigned int count;
+	uint32_t vid;
+	bool force;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_bool(req, body, "force", &force) ||
+	    !api_lookup_acl(req, segs[1], &vid, NULL))
+		return;
+	ret = api_count_acl_refs(vid, &count);
+	if (ret != SD_RES_SUCCESS) {
+		api_sd_error(req, ret);
+		return;
+	}
+	if (count && !force) {
+		api_errorf(req, CONFLICT, "The ACL still contains %u VDIs, set "
+			   "'force' to delete it anyway", count);
+		return;
+	}
+	ret = api_del_vdi(segs[1]);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
+/* Add the VDI to the ACL or remove it, sheep makes the change */
+static void api_acl_change_vdi(struct http_request *req, const char *aclname,
+			       const char *vdiname, bool add, uint32_t nsid,
+			       bool force)
+{
+	struct sd_req hdr;
+	uint32_t acl, vid;
+	int ret;
+
+	if (!api_lookup_acl(req, aclname, &acl, NULL))
+		return;
+	ret = api_lookup_vdi(vdiname, &vid);
+	if (ret == SD_RES_NO_VDI) {
+		api_errorf(req, NOT_FOUND, "No such VDI '%s'", vdiname);
+		return;
+	} else if (ret != SD_RES_SUCCESS) {
+		api_sd_error(req, ret);
+		return;
+	}
+	sd_init_req(&hdr, add ? SD_OP_ACL_ADD_VDI : SD_OP_ACL_DEL_VDI);
+	hdr.acl_vdi.acl = acl;
+	hdr.acl_vdi.vid = vid;
+	hdr.acl_vdi.nsid = nsid;
+	if (force)
+		hdr.acl_vdi.flags = SD_ACL_VDI_FORCE;
+	ret = exec_local_req(&hdr, NULL);
+	switch (ret) {
+	case SD_RES_SUCCESS:
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+		break;
+	case SD_RES_VDI_IN_ACL:
+		api_error(req, CONFLICT, "The ACL contains the VDI already");
+		break;
+	case SD_RES_VDI_NOT_IN_ACL:
+		api_error(req, NOT_FOUND, "The ACL doesn't contain the VDI");
+		break;
+	case SD_RES_VDI_DENIED:
+		api_error(req, CONFLICT, "The VDI is in another ACL");
+		break;
+	case SD_RES_NSID_IN_USE:
+		api_errorf(req, CONFLICT, "NSID %"PRIu32" is in use", nsid);
+		break;
+	case SD_RES_ACL_FULL:
+		api_errorf(req, CONFLICT, "All %d NSIDs of the ACL are in use",
+			   SD_MAX_NSID);
+		break;
+	case SD_RES_VDI_LOCKED:
+		api_error(req, CONFLICT, "The VDI is still locked, set 'force' "
+			  "to remove it anyway");
+		break;
+	case SD_RES_AGAIN:
+		api_error(req, CONFLICT, "Another ACL change of the VDI is in "
+			  "progress");
+		break;
+	default:
+		api_write_error(req, ret);
+		break;
+	}
+}
+
+static void api_post_acl_vdis(struct http_request *req, char **segs,
+			      struct json_object *body)
+{
+	static const char * const params[] = { "vdi", "nsid", NULL };
+	uint64_t nsid = 0;
+	const char *vdi;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_name(req, body, "vdi", SD_MAX_VDI_LEN, &vdi) ||
+	    !api_param_uint(req, body, "nsid", false, 1, SD_MAX_NSID, &nsid))
+		return;
+	api_acl_change_vdi(req, segs[1], vdi, true, nsid, false);
+}
+
+static void api_delete_acl_vdi(struct http_request *req, char **segs,
+			       struct json_object *body)
+{
+	static const char * const params[] = { "force", NULL };
+	bool force;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_bool(req, body, "force", &force))
+		return;
+	api_acl_change_vdi(req, segs[1], segs[3], false, 0, force);
+}
+
+/*
+ * Write 'len' bytes of the ACL header at 'p' back; the write notifies nvmet
+ * on the nodes holding a copy of the inode, see peer_write_obj().
+ */
+static int api_write_acl_header(uint32_t acl, struct sd_inode_header *h,
+				void *p, size_t len)
+{
+	return sd_write_object(vid_to_vdi_oid(acl), p, len,
+			       (char *)p - (char *)h, false);
+}
+
+static void api_acl_change_member(struct http_request *req, const char *aclname,
+				  const char *member, bool add)
+{
+	struct sd_inode_header *h = xmalloc(SD_INODE_HEADER_SIZE);
+	char *slot = NULL;
+	uint32_t acl;
+	int ret;
+
+	sd_mutex_lock(&api_inode_lock);
+	if (!api_lookup_acl(req, aclname, &acl, h))
+		goto out;
+	for (size_t i = 0; i + SD_MAX_VDI_LEN <= sizeof(h->metadata);
+	     i += SD_MAX_VDI_LEN) {
+		char *item = (char *)&h->metadata[i];
+
+		if (!strncmp(item, member, SD_MAX_VDI_LEN)) {
+			if (add) {
+				api_error(req, CONFLICT, "The ACL contains "
+					  "the member already");
+				goto out;
+			}
+			slot = item;
+			break;
+		}
+		if (add && !slot && !item[0])
+			slot = item;
+	}
+	if (!slot) {
+		if (add)
+			api_error(req, CONFLICT, "The member list of the ACL "
+				  "is full");
+		else
+			api_error(req, NOT_FOUND, "The ACL doesn't contain the "
+				  "member");
+		goto out;
+	}
+	memset(slot, 0, SD_MAX_VDI_LEN);
+	if (add)
+		memcpy(slot, member, strlen(member));
+	ret = api_write_acl_header(acl, h, slot, SD_MAX_VDI_LEN);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+out:
+	sd_mutex_unlock(&api_inode_lock);
+	free(h);
+}
+
+static void api_post_acl_members(struct http_request *req, char **segs,
+				 struct json_object *body)
+{
+	static const char * const params[] = { "member", NULL };
+	const char *member;
+
+	/* a member fills its slot, it needn't be NUL terminated */
+	if (!api_check_params(req, body, params) ||
+	    !api_param_name(req, body, "member", SD_MAX_VDI_LEN + 1, &member))
+		return;
+	api_acl_change_member(req, segs[1], member, true);
+}
+
+static void api_delete_acl_member(struct http_request *req, char **segs,
+				  struct json_object *body)
+{
+	static const char * const params[] = { NULL };
+
+	if (!api_check_params(req, body, params))
+		return;
+	if (strlen(segs[3]) > SD_MAX_VDI_LEN)
+		api_error(req, NOT_FOUND, "The ACL doesn't contain the member");
+	else
+		api_acl_change_member(req, segs[1], segs[3], false);
+}
+
+/* Register an owner of the ACL, or unregister it */
+static void api_acl_change_owner(struct http_request *req, const char *aclname,
+				 const char *owner, bool add)
+{
+	char buf[SD_MAX_VDI_LEN] = {};
+	struct sd_req hdr;
+	uint32_t acl;
+	int ret;
+
+	if (strlen(owner) >= SD_MAX_VDI_LEN) {
+		api_errorf(req, BAD_REQUEST, "An owner has at most %d "
+			   "characters", SD_MAX_VDI_LEN - 1);
+		return;
+	}
+	if (!api_lookup_acl(req, aclname, &acl, NULL))
+		return;
+	pstrcpy(buf, sizeof(buf), owner);
+	sd_init_req(&hdr, add ? SD_OP_REGISTER_VDI : SD_OP_UNREGISTER_VDI);
+	hdr.flags = SD_FLAG_CMD_WRITE;
+	hdr.data_length = sizeof(buf);
+	hdr.vdi_lock.vid = acl;
+	hdr.vdi_lock.acl = LOCK_TYPE_SHARED;
+	ret = exec_local_req(&hdr, buf);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+}
+
+static void api_post_acl_owners(struct http_request *req, char **segs,
+				struct json_object *body)
+{
+	static const char * const params[] = { "owner", NULL };
+	const char *owner;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_name(req, body, "owner", SD_MAX_VDI_LEN, &owner))
+		return;
+	api_acl_change_owner(req, segs[1], owner, true);
+}
+
+static void api_delete_acl_owner(struct http_request *req, char **segs,
+				 struct json_object *body)
+{
+	static const char * const params[] = { NULL };
+
+	if (api_check_params(req, body, params))
+		api_acl_change_owner(req, segs[1], segs[3], false);
+}
+
+/*
+ * Set or clear SD_VDI_FLAG_DENY: an ACL with it set allows no host, and the
+ * NVMe target disconnects the controllers of all of them.
+ */
+static void api_post_acl_deny(struct http_request *req, char **segs,
+			      struct json_object *body)
+{
+	static const char * const params[] = { NULL };
+	struct sd_inode_header *h;
+	bool deny = !strcmp(segs[2], "deny");
+	uint32_t acl;
+	int ret;
+
+	if (!api_check_params(req, body, params))
+		return;
+	h = xmalloc(SD_INODE_HEADER_SIZE);
+	sd_mutex_lock(&api_inode_lock);
+	if (!api_lookup_acl(req, segs[1], &acl, h))
+		goto out;
+	if (deny)
+		h->vdi_flags |= SD_VDI_FLAG_DENY;
+	else
+		h->vdi_flags &= ~SD_VDI_FLAG_DENY;
+	ret = api_write_acl_header(acl, h, &h->vdi_flags,
+				   sizeof(h->vdi_flags));
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply_buf(req, NO_CONTENT, "application/json", NULL, 0);
+out:
+	sd_mutex_unlock(&api_inode_lock);
+	free(h);
+}
+
+#ifdef HAVE_CRYPTO
+/*
+ * NVMe hosts: VDIs named by the host NQN with SD_VDI_FLAG_MEMBER set, which
+ * keep the TLS PSKs and DH-HMAC-CHAP keys of the host in data_vdi_id[].
+ */
+
+#define NR_HOST_KEYS (sizeof(((struct sd_inode *)0)->data_vdi_id) / \
+		      sizeof(struct nvme_psk_data))
+
+static const char * const dhchap_hash_names[] = {
+	[1] = "sha256",
+	[2] = "sha384",
+	[3] = "sha512",
+};
+
+static const char * const dhchap_dhgroup_names[] = {
+	"null", "ffdhe2048", "ffdhe3072", "ffdhe4096", "ffdhe6144",
+	"ffdhe8192",
+};
+
+static struct nvme_psk_data *host_keys(struct sd_inode *inode)
+{
+	return (struct nvme_psk_data *)inode->data_vdi_id;
+}
+
+/* The key 'psk' as JSON, like 'dog nvme psk list' and 'dhchap list' */
+static struct json_object *host_key_to_json(const struct nvme_psk_data *psk,
+					    bool dhchap)
+{
+	struct json_object *obj = json_object_new_object();
+	char encoded[128];
+	int len;
+
+	JSON_ADD_STRING(obj, "protocol", psk->protocol);
+	JSON_ADD_STRING(obj, "hostnqn", psk->hostnqn);
+	JSON_ADD_STRING(obj, "subsysnqn", psk->subsysnqn);
+	if (dhchap) {
+		/* the secret representation: the key and its CRC-32 */
+		uint8_t buf[sizeof(psk->key) + 4];
+		uint32_t crc = strtoul(psk->digest, NULL, 16);
+
+		memcpy(buf, psk->key, psk->key_len);
+		memcpy(buf + psk->key_len, &crc, 4);
+		len = base64_encode(buf, psk->key_len + 4, encoded);
+	} else {
+		JSON_ADD_STRING(obj, "digest", psk->digest);
+		len = base64_encode(psk->key, psk->key_len, encoded);
+	}
+	encoded[len] = '\0';
+	JSON_ADD_STRING(obj, "key", encoded);
+	JSON_ADD_INT(obj, "key_len", psk->key_len);
+	if (psk->dhchap_hash && psk->dhchap_hash < ARRAY_SIZE(dhchap_hash_names))
+		JSON_ADD_STRING(obj, "hash",
+				dhchap_hash_names[psk->dhchap_hash]);
+	if ((psk->flags & NVME_PSK_FLAG_DHGROUP) &&
+	    psk->dhchap_dhgroup < ARRAY_SIZE(dhchap_dhgroup_names))
+		JSON_ADD_STRING(obj, "dhgroup",
+				dhchap_dhgroup_names[psk->dhchap_dhgroup]);
+	return obj;
+}
+
+/*
+ * Read the full inode of the host 'name' into 'inode'; with 'create', the
+ * host is created if it doesn't exist.  Replies and returns false on errors.
+ */
+static bool api_read_host(struct http_request *req, const char *name,
+			  bool create, uint32_t *vid, struct sd_inode *inode)
+{
+	int ret = api_read_header(name, vid, &inode->header);
+
+	if (ret == SD_RES_NO_VDI && create) {
+		ret = api_new_vdi(name, SD_VDI_FLAG_MEMBER, vid);
+		if (ret == SD_RES_SUCCESS)
+			ret = sd_read_object(vid_to_vdi_oid(*vid),
+					     (char *)inode, SD_INODE_HEADER_SIZE,
+					     0);
+	}
+	if (ret == SD_RES_SUCCESS && !vdi_is_member(&inode->header))
+		ret = SD_RES_NO_VDI;
+	if (ret == SD_RES_SUCCESS)
+		ret = sd_read_object(vid_to_vdi_oid(*vid), (char *)inode,
+				     sizeof(*inode), 0);
+	if (ret == SD_RES_NO_VDI)
+		api_errorf(req, NOT_FOUND, "No such host '%s'", name);
+	else if (ret != SD_RES_SUCCESS)
+		api_sd_error(req, ret);
+	return ret == SD_RES_SUCCESS;
+}
+
+/* Write the key 'psk' of the host inode back, which isn't a data VID */
+static int api_write_host_key(uint32_t vid, struct sd_inode *inode,
+			      struct nvme_psk_data *psk)
+{
+	return sd_write_object_fwd(vid_to_vdi_oid(vid), (char *)psk,
+				   sizeof(*psk), (char *)psk - (char *)inode,
+				   false, SD_FLAG_CMD_NO_REFCNT);
+}
+
+struct host_list_data {
+	struct json_object *arr;
+};
+
+static void host_list_cb(struct sd_inode *inode, void *data)
+{
+	struct host_list_data *d = data;
+	struct sd_inode *full;
+	struct nvme_psk_data *psk;
+	struct json_object *obj;
+	int nr_psks = 0, nr_dhchap = 0;
+
+	if (!vdi_is_member(&inode->header))
+		return;
+	/* the keys are no index, api_parse_vdis() doesn't read them all */
+	full = xmalloc(sizeof(*full));
+	if (sd_read_object(vid_to_vdi_oid(inode->header.vdi_id), (char *)full,
+			   sizeof(*full), 0) != SD_RES_SUCCESS) {
+		sd_err("failed to read host %s", inode->header.name);
+		free(full);
+		return;
+	}
+	psk = host_keys(full);
+	for (size_t i = 0; i < NR_HOST_KEYS && psk[i].protocol[0]; i++) {
+		if (!strncmp(psk[i].protocol, "DHHC-", 5))
+			nr_dhchap++;
+		else if (!strncmp(psk[i].protocol, "NVMe", 4))
+			nr_psks++;
+	}
+	obj = json_object_new_object();
+	JSON_ADD_STRING(obj, "hostnqn", inode->header.name);
+	json_add_u32(obj, "vdi_id", inode->header.vdi_id);
+	JSON_ADD_INT(obj, "nr_psks", nr_psks);
+	JSON_ADD_INT(obj, "nr_dhchap_keys", nr_dhchap);
+	json_object_array_add(d->arr, obj);
+	free(full);
+}
+
+static void api_get_hosts(struct http_request *req, char **segs)
+{
+	struct host_list_data d = { .arr = json_object_new_array() };
+	int ret = api_parse_vdis(false, false, host_list_cb, &d);
+
+	if (ret != SD_RES_SUCCESS) {
+		json_object_put(d.arr);
+		api_sd_error(req, ret);
+	} else
+		api_reply(req, OK, d.arr);
+}
+
+/* GET .../psks and .../dhchap: the keys of the host */
+static void api_get_host_keys(struct http_request *req, char **segs)
+{
+	struct sd_inode *inode = xmalloc(sizeof(*inode));
+	bool dhchap = !strcmp(segs[3], "dhchap");
+	const char *protocol = dhchap ? "DHHC" : "NVMe";
+	struct nvme_psk_data *psk = host_keys(inode);
+	struct json_object *arr;
+	uint32_t vid;
+
+	if (!api_read_host(req, segs[2], false, &vid, inode))
+		goto out;
+	arr = json_object_new_array();
+	for (size_t i = 0; i < NR_HOST_KEYS && psk[i].protocol[0]; i++)
+		if (!strncmp(psk[i].protocol, protocol, 4))
+			json_object_array_add(arr,
+					      host_key_to_json(&psk[i], dhchap));
+	api_reply(req, OK, arr);
+out:
+	free(inode);
+}
+
+/* Import a TLS PSK in the interchange format, like 'dog nvme psk import' */
+static void api_post_host_psks(struct http_request *req, char **segs,
+			       struct json_object *body)
+{
+	static const char * const params[] = { "acl", "key", NULL };
+	unsigned char *configured = NULL, *retained = NULL;
+	char *identity = NULL, *id, *protocol, *subsysnqn, *digest;
+	const char *aclname, *key, *hostnqn = segs[2];
+	struct nvme_psk_data *psk, *slot = NULL;
+	struct sd_inode *inode = NULL;
+	unsigned char version, hmac;
+	size_t key_len;
+	uint32_t acl, vid;
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_name(req, body, "acl", SD_MAX_VDI_LEN, &aclname) ||
+	    !api_param_name(req, body, "key", 256, &key) ||
+	    !api_lookup_acl(req, aclname, &acl, NULL))
+		return;
+	if (nvme_import_tls_key(key, &version, &hmac, &key_len,
+				&configured) < 0 || key_len > sizeof(psk->key)) {
+		api_error(req, BAD_REQUEST, "Invalid TLS PSK");
+		goto out;
+	}
+	ret = nvme_derive_tls_key(hostnqn, aclname, 1, hmac, configured,
+				  key_len, &identity, &retained);
+	id = identity;
+	/* "<protocol> <hostnqn> <subsysnqn> <digest>" */
+	if (ret < 0 || !id || !(protocol = strsep(&id, " ")) ||
+	    !strsep(&id, " ") || !(subsysnqn = strsep(&id, " ")) ||
+	    !(digest = strsep(&id, " ")) ||
+	    strlen(protocol) >= sizeof(psk->protocol) ||
+	    strlen(subsysnqn) >= sizeof(psk->subsysnqn) ||
+	    strlen(digest) >= sizeof(psk->digest)) {
+		api_error(req, BAD_REQUEST, "Failed to derive the TLS PSK");
+		goto out;
+	}
+
+	inode = xmalloc(sizeof(*inode));
+	sd_mutex_lock(&api_inode_lock);
+	if (!api_read_host(req, hostnqn, true, &vid, inode))
+		goto unlock;
+	psk = host_keys(inode);
+	for (size_t i = 0; i < NR_HOST_KEYS; i++) {
+		if (!psk[i].protocol[0]) {
+			slot = &psk[i];
+			break;
+		}
+		if (!strcmp(psk[i].protocol, protocol) &&
+		    !strcmp(psk[i].subsysnqn, subsysnqn) &&
+		    !strcmp(psk[i].digest, digest)) {
+			api_error(req, CONFLICT, "The host has this PSK "
+				  "already");
+			goto unlock;
+		}
+	}
+	if (!slot) {
+		api_errorf(req, CONFLICT, "All %zu keys of the host are in use",
+			   NR_HOST_KEYS);
+		goto unlock;
+	}
+	memset(slot, 0, sizeof(*slot));
+	pstrcpy(slot->protocol, sizeof(slot->protocol), protocol);
+	pstrcpy(slot->subsysnqn, sizeof(slot->subsysnqn), subsysnqn);
+	pstrcpy(slot->digest, sizeof(slot->digest), digest);
+	memcpy(slot->key, retained, key_len);
+	slot->key_len = key_len;
+	slot->hash_len = key_len;
+	slot->digest_len = strlen(digest);
+	ret = api_write_host_key(vid, inode, slot);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply(req, CREATED, host_key_to_json(slot, false));
+unlock:
+	sd_mutex_unlock(&api_inode_lock);
+out:
+	free(inode);
+	free(identity);
+	free(retained);
+	free(configured);
+}
+
+/*
+ * Import a DH-HMAC-CHAP secret "DHHC-1:<hmac>:<base64 key and CRC>:", like
+ * 'dog nvme dhchap import'; with 'ctrl_key' it is the key of the controller.
+ */
+static void api_post_host_dhchap(struct http_request *req, char **segs,
+				 struct json_object *body)
+{
+	static const char * const params[] = {
+		"acl", "key", "ctrl_key", "force", NULL,
+	};
+	const char *aclname, *key, *hostnqn, *subsysnqn;
+	unsigned char decoded[128];
+	struct nvme_psk_data *psk, *slot = NULL;
+	struct sd_inode *inode = NULL;
+	size_t expected_len, len;
+	uint32_t crc, key_crc, acl, vid;
+	unsigned char hmac;
+	bool ctrl_key, force, replace = false;
+	char digest[9];
+	int ret;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param_name(req, body, "acl", SD_MAX_VDI_LEN, &aclname) ||
+	    !api_param_name(req, body, "key", 128, &key) ||
+	    !api_param_bool(req, body, "ctrl_key", &ctrl_key) ||
+	    !api_param_bool(req, body, "force", &force) ||
+	    !api_lookup_acl(req, aclname, &acl, NULL))
+		return;
+	if (sscanf(key, "DHHC-1:%02hhx:", &hmac) != 1)
+		goto invalid;
+	switch (hmac) {
+	case NVME_HMAC_ALG_NONE:
+		expected_len = 0;
+		break;
+	case NVME_HMAC_ALG_SHA2_256:
+		expected_len = 32;
+		break;
+	case NVME_HMAC_ALG_SHA2_384:
+		expected_len = 48;
+		break;
+	case NVME_HMAC_ALG_SHA2_512:
+		expected_len = 64;
+		break;
+	default:
+		goto invalid;
+	}
+	len = strlen(key);
+	if (len < 11 || key[len - 1] != ':' || (len - 11) * 3 / 4 >
+	    sizeof(decoded))
+		goto invalid;
+	ret = base64_decode(key + 10, len - 11, decoded);
+	/* 32, 48 or 64 bytes of key and the CRC */
+	if (ret < 36 || ret > (int)sizeof(psk->key) + 4)
+		goto invalid;
+	len = ret - 4;
+	if (expected_len && len != expected_len)
+		goto invalid;
+	crc = crc32(crc32(0L, NULL, 0), decoded, len);
+	key_crc = decoded[len] | (uint32_t)decoded[len + 1] << 8 |
+		(uint32_t)decoded[len + 2] << 16 |
+		(uint32_t)decoded[len + 3] << 24;
+	if (crc != key_crc)
+		goto invalid;
+	snprintf(digest, sizeof(digest), "%08x", crc);
+
+	hostnqn = ctrl_key ? aclname : segs[2];
+	subsysnqn = ctrl_key ? segs[2] : aclname;
+	inode = xmalloc(sizeof(*inode));
+	sd_mutex_lock(&api_inode_lock);
+	if (!api_read_host(req, segs[2], true, &vid, inode))
+		goto unlock;
+	/* sheep only uses the first key of a host for a subsystem */
+	psk = host_keys(inode);
+	for (size_t i = 0; i < NR_HOST_KEYS; i++) {
+		if (!psk[i].protocol[0]) {
+			slot = &psk[i];
+			break;
+		}
+		if (!strncmp(psk[i].protocol, "DHHC-", 5) &&
+		    !strcmp(psk[i].hostnqn, hostnqn) &&
+		    !strcmp(psk[i].subsysnqn, subsysnqn)) {
+			if (!force) {
+				api_error(req, CONFLICT, "The host has a key "
+					  "for the ACL already, set 'force' to "
+					  "replace it");
+				goto unlock;
+			}
+			slot = &psk[i];
+			replace = true;
+			break;
+		}
+	}
+	if (!slot) {
+		api_errorf(req, CONFLICT, "All %zu keys of the host are in use",
+			   NR_HOST_KEYS);
+		goto unlock;
+	}
+	if (replace) {
+		/* keep the hash and the DH group set for the key */
+		uint8_t dhchap_hash = slot->dhchap_hash;
+		uint8_t dhchap_dhgroup = slot->dhchap_dhgroup;
+		uint8_t flags = slot->flags & NVME_PSK_FLAG_DHGROUP;
+
+		memset(slot, 0, sizeof(*slot));
+		slot->dhchap_hash = dhchap_hash;
+		slot->dhchap_dhgroup = dhchap_dhgroup;
+		slot->flags = flags;
+	} else
+		memset(slot, 0, sizeof(*slot));
+	memcpy(slot->protocol, key, 9);
+	pstrcpy(slot->hostnqn, sizeof(slot->hostnqn), hostnqn);
+	pstrcpy(slot->subsysnqn, sizeof(slot->subsysnqn), subsysnqn);
+	pstrcpy(slot->digest, sizeof(slot->digest), digest);
+	memcpy(slot->key, decoded, len);
+	slot->key_len = len;
+	slot->digest_len = strlen(digest);
+	ret = api_write_host_key(vid, inode, slot);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply(req, replace ? OK : CREATED,
+			  host_key_to_json(slot, true));
+unlock:
+	sd_mutex_unlock(&api_inode_lock);
+	free(inode);
+	return;
+invalid:
+	api_error(req, BAD_REQUEST, "Invalid DH-HMAC-CHAP secret");
+}
+
+static int lookup_name(const char * const *names, size_t nr, const char *name)
+{
+	char buf[16];
+
+	/* 'hmac(sha256)' like a kernel target, too */
+	if (sscanf(name, "hmac(%15[^)])", buf) == 1)
+		name = buf;
+	for (size_t i = 0; i < nr; i++)
+		if (names[i] && !strcmp(names[i], name))
+			return i;
+	return -1;
+}
+
+/*
+ * Set the hash and the DH group the controller selects when the host
+ * authenticates to the ACL, like 'dog nvme dhchap set'.
+ */
+static void api_put_host_dhchap(struct http_request *req, char **segs,
+				struct json_object *body)
+{
+	static const char * const params[] = { "hash", "dhgroup", NULL };
+	struct json_object *hash_obj, *group_obj;
+	struct sd_inode *inode;
+	struct nvme_psk_data *psk, *slot = NULL;
+	int hash = 0, dhgroup = -1, ret;
+	uint32_t vid;
+
+	if (!api_check_params(req, body, params) ||
+	    !api_param(req, body, "hash", json_type_string, false,
+		       &hash_obj) ||
+	    !api_param(req, body, "dhgroup", json_type_string, false,
+		       &group_obj))
+		return;
+	if (!hash_obj && !group_obj) {
+		api_error(req, BAD_REQUEST, "Set 'hash' or 'dhgroup'");
+		return;
+	}
+	if (hash_obj) {
+		hash = lookup_name(dhchap_hash_names,
+				   ARRAY_SIZE(dhchap_hash_names),
+				   json_object_get_string(hash_obj));
+		if (hash <= 0) {
+			api_error(req, BAD_REQUEST, "Parameter 'hash' must be "
+				  "sha256, sha384 or sha512");
+			return;
+		}
+	}
+	if (group_obj) {
+		dhgroup = lookup_name(dhchap_dhgroup_names,
+				      ARRAY_SIZE(dhchap_dhgroup_names),
+				      json_object_get_string(group_obj));
+		if (dhgroup < 0) {
+			api_error(req, BAD_REQUEST, "Parameter 'dhgroup' must "
+				  "be null, ffdhe2048, ffdhe3072, ffdhe4096, "
+				  "ffdhe6144 or ffdhe8192");
+			return;
+		}
+	}
+	inode = xmalloc(sizeof(*inode));
+	sd_mutex_lock(&api_inode_lock);
+	if (!api_read_host(req, segs[2], false, &vid, inode))
+		goto out;
+	psk = host_keys(inode);
+	for (size_t i = 0; i < NR_HOST_KEYS && psk[i].protocol[0]; i++)
+		if (!strncmp(psk[i].protocol, "DHHC-", 5) &&
+		    !strcmp(psk[i].hostnqn, segs[2]) &&
+		    !strcmp(psk[i].subsysnqn, segs[4])) {
+			slot = &psk[i];
+			break;
+		}
+	if (!slot) {
+		api_error(req, NOT_FOUND, "The host has no DH-HMAC-CHAP key "
+			  "for the ACL");
+		goto out;
+	}
+	if (hash)
+		slot->dhchap_hash = hash;
+	if (dhgroup >= 0) {
+		slot->dhchap_dhgroup = dhgroup;
+		slot->flags |= NVME_PSK_FLAG_DHGROUP;
+	}
+	ret = api_write_host_key(vid, inode, slot);
+	if (ret != SD_RES_SUCCESS)
+		api_write_error(req, ret);
+	else
+		api_reply(req, OK, host_key_to_json(slot, true));
+out:
+	sd_mutex_unlock(&api_inode_lock);
+	free(inode);
+}
+#endif /* HAVE_CRYPTO */
+
 static void api_get_index(struct http_request *req, char **segs);
 
 static void api_get_openapi(struct http_request *req, char **segs)
@@ -1874,6 +2809,7 @@ struct api_route {
 	void (*get)(struct http_request *req, char **segs);
 	api_write_fn put;
 	api_write_fn post;
+	api_write_fn del;
 };
 
 /* The first match wins: fixed segments go before ANY in the same place */
@@ -1910,9 +2846,25 @@ static const struct api_route api_routes[] = {
 	{ { "vdis", ANY, "locks" }, api_get_vdi_locks },
 	{ { "vdi-tree" }, api_get_vdi_tree },
 	{ { "locks" }, api_get_locks },
-	{ { "acls" }, api_get_acls },
-	{ { "acls", ANY }, api_get_acls },
-	{ { "acls", ANY, "owners" }, api_get_acl_owners },
+	{ { "acls" }, api_get_acls, .post = api_post_acls },
+	{ { "acls", ANY }, api_get_acls, .del = api_delete_acl },
+	{ { "acls", ANY, "vdis" }, .post = api_post_acl_vdis },
+	{ { "acls", ANY, "vdis", ANY }, .del = api_delete_acl_vdi },
+	{ { "acls", ANY, "members" }, .post = api_post_acl_members },
+	{ { "acls", ANY, "members", ANY }, .del = api_delete_acl_member },
+	{ { "acls", ANY, "owners" }, api_get_acl_owners,
+	  .post = api_post_acl_owners },
+	{ { "acls", ANY, "owners", ANY }, .del = api_delete_acl_owner },
+	{ { "acls", ANY, "deny" }, .post = api_post_acl_deny },
+	{ { "acls", ANY, "allow" }, .post = api_post_acl_deny },
+#ifdef HAVE_CRYPTO
+	{ { "nvme", "hosts" }, api_get_hosts },
+	{ { "nvme", "hosts", ANY, "psks" }, api_get_host_keys,
+	  .post = api_post_host_psks },
+	{ { "nvme", "hosts", ANY, "dhchap" }, api_get_host_keys,
+	  .post = api_post_host_dhchap },
+	{ { "nvme", "hosts", ANY, "dhchap", ANY }, .put = api_put_host_dhchap },
+#endif
 };
 
 /* The list of the top level endpoints, the first segments of the routes */
@@ -1981,6 +2933,8 @@ static void api_handle_request(struct http_request *req)
 			write = r->put;
 		else if (req->opcode == HTTP_POST)
 			write = r->post;
+		else if (req->opcode == HTTP_DELETE)
+			write = r->del;
 		if (!write) {
 			api_error(req, METHOD_NOT_ALLOWED,
 				  "Method not allowed");
