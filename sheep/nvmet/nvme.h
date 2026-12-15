@@ -344,6 +344,7 @@ enum {
 	NVME_CTRL_OACS_FORMAT			= 1 << 1,
 	NVME_CTRL_OACS_DIRECTIVES		= 1 << 5,
 	NVME_CTRL_OACS_DBBUF_SUPP		= 1 << 8,
+	NVME_CTRL_OACS_GLSS			= 1 << 9,
 	NVME_CTRL_LPA_CMD_EFFECTS_LOG		= 1 << 1,
 	NVME_CTRL_CTRATT_128_ID			= 1 << 0,
 	NVME_CTRL_CTRATT_NON_OP_PSP		= 1 << 1,
@@ -450,7 +451,9 @@ struct nvme_id_ns_nvm {
 	__u32	npra;
 	__u32	nors;
 	__u32	npdal;
-	__u8	rsvd288[3808];
+	__u32	lbapss;
+	__u32	tlbaag;
+	__u8	rsvd296[3800];
 };
 
 struct nvme_id_ctrl_nvm {
@@ -602,6 +605,47 @@ struct nvme_effects_log {
 	__u8   resv[2048];
 };
 
+/* Get LBA Status */
+enum {
+	NVME_LBA_STATUS_ATYPE_ALLOCATED	= 0x02,
+	NVME_LBA_STATUS_ATYPE_SCAN	= 0x10,
+	NVME_LBA_STATUS_ATYPE_TRACKED	= 0x11,
+};
+
+enum {
+	NVME_LBA_STATUS_LBARS_MAY_ERR	= 0x0,
+	NVME_LBA_STATUS_LBARS_ALLOCATED	= 0x2,
+};
+
+enum {
+	NVME_LBA_STATUS_CMPC_INCOMPLETE	= 0x1,
+	NVME_LBA_STATUS_CMPC_COMPLETE	= 0x2,
+};
+
+struct nvme_lba_status_desc {
+	__u64	dslba;
+	__u32	nlb;
+	__u8	rsvd12;
+	__u8	status;
+	__u8	rsvd14[2];
+};
+
+struct nvme_lba_status {
+	__u32	nlsd;
+	__u8	cmpc;
+	__u8	rsvd5[3];
+	struct nvme_lba_status_desc descs[];
+};
+
+/* LBA Status Information log page */
+struct nvme_lba_status_log {
+	__u32	lslplen;
+	__u32	nlslne;
+	__u32	estulb;
+	__u8	rsvd12[2];
+	__u16	lsgc;
+};
+
 /* Feature Identifiers Supported and Effects log page */
 struct nvme_supported_features_log {
 	__u32 fis[256];
@@ -688,6 +732,7 @@ enum {
 	NVME_AEN_BIT_NS_ATTR		= 8,
 	NVME_AEN_BIT_FW_ACT		= 9,
 	NVME_AEN_BIT_ANA_CHANGE		= 11,
+	NVME_AEN_BIT_LBA_STATUS		= 13,
 	NVME_AEN_BIT_DISC_CHANGE	= 31,
 };
 
@@ -695,6 +740,7 @@ enum {
 	NVME_AEN_CFG_NS_ATTR		= 1 << NVME_AEN_BIT_NS_ATTR,
 	NVME_AEN_CFG_FW_ACT		= 1 << NVME_AEN_BIT_FW_ACT,
 	NVME_AEN_CFG_ANA_CHANGE		= 1 << NVME_AEN_BIT_ANA_CHANGE,
+	NVME_AEN_CFG_LBA_STATUS		= 1 << NVME_AEN_BIT_LBA_STATUS,
 	NVME_AEN_CFG_DISC_CHANGE	= 1 << NVME_AEN_BIT_DISC_CHANGE,
 };
 
@@ -1222,6 +1268,7 @@ enum {
 	NVME_FEAT_RRL		= 0x12,
 	NVME_FEAT_PLM_CONFIG	= 0x13,
 	NVME_FEAT_PLM_WINDOW	= 0x14,
+	NVME_FEAT_LBA_STS_ATTR	= 0x15,
 	NVME_FEAT_HOST_BEHAVIOR	= 0x16,
 	NVME_FEAT_SANITIZE	= 0x17,
 	NVME_FEAT_SW_PROGRESS	= 0x80,
@@ -1242,6 +1289,7 @@ enum {
 	NVME_LOG_TELEMETRY_CTRL = 0x08,
 	NVME_LOG_ENDURANCE_GROUP = 0x09,
 	NVME_LOG_ANA		= 0x0c,
+	NVME_LOG_LBA_STATUS	= 0x0e,
 	NVME_LOG_FEATURES	= 0x12,
 	NVME_LOG_DISC		= 0x70,
 	NVME_LOG_RESERVATION	= 0x80,

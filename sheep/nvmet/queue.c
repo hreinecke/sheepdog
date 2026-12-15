@@ -488,6 +488,8 @@ static int queue_drain_io_done(struct nofuse_queue *ep)
 			ret = handle_resv_complete(ep, qe);
 		else if (qe->opcode == nvme_admin_format_nvm)
 			ret = handle_format_complete(ep, qe);
+		else if (qe->opcode == nvme_admin_get_lba_status)
+			ret = handle_get_lba_status_complete(ep, qe);
 		else
 			ret = handle_data(ep, qe, -EINPROGRESS);
 	}

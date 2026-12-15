@@ -268,6 +268,22 @@ static int set_resv_persist(struct nofuse_queue *ep, uint32_t nsid,
 	return 0;
 }
 
+/*
+ * LBA Status Information Poll Interval, in 100 ms: there is nothing to
+ * poll for, as no potentially unrecoverable LBAs are tracked (see
+ * handle_get_lba_status()), so not too often.
+ */
+#define LBA_STATUS_LSIPI	600
+
+/* The LBA Status Information Attributes of 'ctrl', in Dword 0 format */
+static uint32_t lba_status_attrs(struct nofuse_ctrl *ctrl)
+{
+	uint16_t lsiri = ctrl->lba_status_lsiri_set ?
+		ctrl->lba_status_lsiri : LBA_STATUS_LSIPI;
+
+	return LBA_STATUS_LSIPI << 16 | lsiri;
+}
+
 static int handle_set_features(struct nofuse_queue *ep, struct ep_qe *qe,
 			       struct nvme_command *cmd)
 {
@@ -306,6 +322,14 @@ static int handle_set_features(struct nofuse_queue *ep, struct ep_qe *qe,
 		break;
 	case NVME_FEAT_RESV_PERSIST:
 		ret = set_resv_persist(ep, le32toh(cmd->common.nsid), cdw11);
+		break;
+	case NVME_FEAT_LBA_STS_ATTR:
+		/* only the Report Interval, the Poll Interval is fixed */
+		if (ep->ctrl->subsys->type != NVME_NQN_NVM)
+			return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+		ep->ctrl->lba_status_lsiri = cdw11 & 0xffff;
+		ep->ctrl->lba_status_lsiri_set = true;
+		qe->resp.result.u32 = htole32(lba_status_attrs(ep->ctrl));
 		break;
 	default:
 		ret = NVME_SC_FEATURE_NOT_CHANGEABLE | NVME_SC_DNR;
@@ -402,6 +426,23 @@ static int handle_get_features(struct nofuse_queue *ep, struct ep_qe *qe,
 			result = 4;
 			break;
 		default:
+			break;
+		}
+		break;
+	case NVME_FEAT_LBA_STS_ATTR:
+		if (ep->ctrl->subsys->type != NVME_NQN_NVM)
+			return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+		switch (sel) {
+		case 0:
+		case 2:
+			result = lba_status_attrs(ep->ctrl);
+			break;
+		case 1:
+			result = LBA_STATUS_LSIPI << 16 | LBA_STATUS_LSIPI;
+			break;
+		case 3:
+			/* changeable, not saveable */
+			result = 4;
 			break;
 		}
 		break;
@@ -600,13 +641,20 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 		id.ioccsz = NVME_NVM_IOSQES;
 	id.iorcsz = NVME_NVM_IOCQES;
 	if (ep->ctrl->subsys->type == NVME_NQN_NVM) {
+		/*
+		 * LBA Status Information Alert notices: required for Get LBA
+		 * Status with the Action Types 10h and 11h (GLSS), though
+		 * never sent, as there are no tracked LBAs
+		 */
 		id.oaes = htole32(NVME_AEN_CFG_NS_ATTR |
-				  NVME_AEN_CFG_ANA_CHANGE);
+				  NVME_AEN_CFG_ANA_CHANGE |
+				  NVME_AEN_CFG_LBA_STATUS);
 		/*
 		 * Format NVM, per namespace (FNA 0), User Data Erase but
-		 * no Cryptographic Erase, see handle_format()
+		 * no Cryptographic Erase, see handle_format(); Get LBA
+		 * Status, see handle_get_lba_status()
 		 */
-		id.oacs = htole16(NVME_CTRL_OACS_FORMAT);
+		id.oacs = htole16(NVME_CTRL_OACS_FORMAT | NVME_CTRL_OACS_GLSS);
 		/* Announce write cache settings */
 		if (ep->ctrl->subsys->wce)
 			id.vwc = NVME_CTRL_VWC_PRESENT;
@@ -993,7 +1041,8 @@ static int handle_identify_cs_indep_ns(struct nofuse_queue *ep,
 /*
  * The I/O Command Set specific Identify Namespace data structure of the NVM
  * command set (CNS 05h, CSI 00h): the namespaces have no protection
- * information, storage tags or extended LBA formats, so it is all zero.
+ * information, storage tags or extended LBA formats, so it is all zero but
+ * for the Tracked LBA Allocation Granularity of Get LBA Status.
  */
 static int handle_identify_ns_nvm(struct nofuse_queue *ep, uint32_t nsid,
 				  uint8_t *id_buf, uint64_t len)
@@ -1008,9 +1057,11 @@ static int handle_identify_ns_nvm(struct nofuse_queue *ep, uint32_t nsid,
 		put_namespace(ns);
 		return -NVME_SC_NS_NOT_READY;
 	}
-	put_namespace(ns);
 
 	memset(&id, 0, sizeof(id));
+	/* Get LBA Status reports allocated LBAs per data object */
+	id.tlbaag = htole32(SD_DATA_OBJ_SIZE / ns->blksize);
+	put_namespace(ns);
 	if (len > sizeof(id))
 		len = sizeof(id);
 	memcpy(id_buf, &id, len);
@@ -1274,6 +1325,7 @@ static int format_effects_log(uint8_t *data, uint64_t offset, int len)
 	 * Changes the LBA size, and the data with SES 1; to be submitted
 	 * with no other commands outstanding (CSE 2), see handle_format()
 	 */
+	log.acs[nvme_admin_get_lba_status] = htole32(NVME_CMD_EFFECTS_CSUPP);
 	log.acs[nvme_admin_format_nvm] =
 		htole32(NVME_CMD_EFFECTS_CSUPP | NVME_CMD_EFFECTS_LBCC |
 			NVME_CMD_EFFECTS_NCC | (2 << 16));
@@ -1332,6 +1384,8 @@ static int format_features_log(struct nofuse_queue *ep, uint8_t *data,
 	if (ep->ctrl->subsys->wce)
 		log.fis[NVME_FEAT_VOLATILE_WC] =
 			htole32(NVME_FIS_FSUPP | NVME_FIS_CSCPE);
+	log.fis[NVME_FEAT_LBA_STS_ATTR] =
+		htole32(NVME_FIS_FSUPP | NVME_FIS_CSCPE);
 	log.fis[NVME_FEAT_RESV_MASK] =
 	log.fis[NVME_FEAT_RESV_PERSIST] =
 		htole32(NVME_FIS_FSUPP | NVME_FIS_NSCPE);
@@ -1366,6 +1420,7 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 			log_page[NVME_LOG_FEATURES] = htole32(1);
 			log_page[NVME_LOG_CHANGED_NS] = htole32(1);
 			log_page[NVME_LOG_ANA] = htole32(1);
+			log_page[NVME_LOG_LBA_STATUS] = htole32(1);
 			log_page[NVME_LOG_RESERVATION] = htole32(1);
 		} else
 			log_page[NVME_LOG_DISC] = htole32(1);
@@ -1396,6 +1451,26 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		log_len = qe->data_len;
 		memset(qe->data, 0, log_len);
 		break;
+	case NVME_LOG_LBA_STATUS: {
+		/*
+		 * LBA Status Information: no potentially unrecoverable
+		 * LBAs are tracked, so no namespace elements, and nothing
+		 * for the host to look for (see handle_get_lba_status())
+		 */
+		struct nvme_lba_status_log lsl = {
+			.lslplen = htole32(sizeof(lsl)),
+		};
+
+		if (ep->ctrl->subsys->type != NVME_NQN_NVM)
+			return NVME_SC_INVALID_LOG_PAGE | NVME_SC_DNR;
+		if (qe->data_pos >= sizeof(lsl)) {
+			log_len = 0;
+			break;
+		}
+		log_len = MIN(sizeof(lsl) - qe->data_pos, qe->data_len);
+		memcpy(qe->data, (uint8_t *)&lsl + qe->data_pos, log_len);
+		break;
+	}
 	case NVME_LOG_FW_SLOT:
 		if (ep->ctrl->subsys->type != NVME_NQN_NVM)
 			return NVME_SC_INVALID_LOG_PAGE | NVME_SC_DNR;
@@ -2229,6 +2304,363 @@ static int handle_format(struct nofuse_queue *ep, struct ep_qe *qe,
 	return -EINPROGRESS;
 }
 
+/*
+ * Get LBA Status (NVM Command Set specification, section 4.2.1), mapping
+ * the LBA range to the data objects of the VDI:
+ *
+ * - Action Type 02h (allocated LBAs): a data object is allocated if its
+ *   entry in data_vdi_id[] is set, so report the runs of allocated
+ *   objects, at the granularity of an object (see TLBAAG).
+ * - Action Type 10h (scan for potentially unrecoverable LBAs): check
+ *   which allocated data objects of the range still have enough replicas
+ *   to be recovered, see lbas_scan_chunk(). The blocks of a lost one read
+ *   as zero (see vdi_submit_read()), so report them as ones which may
+ *   read successfully.
+ * - Action Type 11h (tracked potentially unrecoverable LBAs): nothing is
+ *   tracked, so there is nothing to report.
+ *
+ * The entries of data_vdi_id[] are read from the VDI object, not taken
+ * from the cached inode: that may miss objects which another node
+ * created. Both can take long for a large range, and a scan asks the
+ * nodes about every object, so this runs as a work item on sys->nvmet_lbas_wqueue, like a
+ * format.
+ */
+#define LBAS_IDX_CHUNK	1024
+
+struct lbas_work {
+	struct work work;
+	struct ep_qe *qe;
+	struct nofuse_namespace *ns;
+	/* the epoch a scan started in, see lbas_scan_valid() */
+	uint32_t epoch;
+	uint8_t atype;
+	uint64_t slba;
+	uint64_t elba;
+	uint32_t len;
+};
+
+struct lbas_list {
+	struct nvme_lba_status *hdr;
+	uint32_t max_descs;
+	uint32_t nr_descs;
+	bool full;
+};
+
+/*
+ * Add blocks [slba, elba) with LBA Range Status 'lbars' to 'list', merging
+ * them into the last descriptor if contiguous and of the same status.
+ * Returns false if the list is full.
+ */
+static bool lbas_add(struct lbas_list *list, uint64_t slba, uint64_t elba,
+		     uint8_t lbars)
+{
+	struct nvme_lba_status_desc *desc;
+
+	while (slba < elba) {
+		/* NLB is 0's based and 32 bit */
+		uint64_t nlb = min(elba - slba, (uint64_t)UINT32_MAX + 1);
+
+		desc = list->nr_descs ? &list->hdr->descs[list->nr_descs - 1] :
+			NULL;
+		if (desc && desc->status == lbars &&
+		    le64toh(desc->dslba) + le32toh(desc->nlb) + 1 == slba &&
+		    (uint64_t)le32toh(desc->nlb) + 1 + nlb <=
+		    (uint64_t)UINT32_MAX + 1) {
+			desc->nlb = htole32(le32toh(desc->nlb) + nlb);
+		} else {
+			if (list->nr_descs == list->max_descs) {
+				list->full = true;
+				return false;
+			}
+			desc = &list->hdr->descs[list->nr_descs++];
+			memset(desc, 0, sizeof(*desc));
+			desc->dslba = htole64(slba);
+			desc->nlb = htole32(nlb - 1);
+			desc->status = lbars;
+		}
+		slba += nlb;
+	}
+	return true;
+}
+
+/* The data objects of a scan which a node is asked about */
+struct lbas_node {
+	const struct sd_node *node;
+	uint64_t *oids;
+	uint32_t nr;
+};
+
+/*
+ * For a scan: find which of the data objects of 'vids', the data_vdi_id[]
+ * entries of the objects 'idx' to 'idx' + 'nr' - 1, are lost, without
+ * reading them: ask every node with replicas of them which ones it
+ * doesn't have (SD_OP_OIDS_EXIST, as 'dog vdi check' does), and set
+ * lost[i] for the objects with fewer replicas left than needed to recover
+ * them: one, or the number of data strips with erasure coding. Returns
+ * an SD_RES_* code.
+ */
+static int lbas_scan_chunk(const uint32_t *vids, uint32_t idx, uint32_t nr,
+			   bool *lost)
+{
+	struct vnode_info *vinfo = get_vnode_info();
+	struct lbas_node *nodes = xcalloc(vinfo->nr_nodes, sizeof(*nodes));
+	uint8_t *present = xcalloc(nr, sizeof(*present));
+	uint8_t *needed = xcalloc(nr, sizeof(*needed));
+	int nr_nodes = 0, ret = SD_RES_SUCCESS;
+
+	for (uint32_t i = 0; i < nr; i++) {
+		const struct sd_vnode *vnodes[SD_MAX_COPIES];
+		uint64_t oid = vid_to_data_oid(vids[i], idx + i);
+		int policy, copies, d = 1, p;
+
+		lost[i] = false;
+		if (!vids[i])
+			continue;
+		policy = get_vdi_copy_policy(vids[i]);
+		if (policy) {
+			ec_policy_to_dp(policy, &d, &p);
+			copies = d + p;
+		} else
+			copies = min(get_vdi_copy_number(vids[i]),
+				     vinfo->nr_zones);
+		needed[i] = d;
+		oid_to_vnodes(oid, &vinfo->vroot, copies, vnodes);
+		for (int c = 0; c < copies; c++) {
+			struct lbas_node *n = NULL;
+
+			if (!vnodes[c])
+				continue;
+			for (int j = 0; j < nr_nodes; j++)
+				if (nodes[j].node == vnodes[c]->node)
+					n = &nodes[j];
+			if (!n) {
+				n = &nodes[nr_nodes++];
+				n->node = vnodes[c]->node;
+				n->oids = xmalloc(nr * sizeof(*n->oids));
+			}
+			n->oids[n->nr++] = oid;
+			present[i]++;
+		}
+	}
+
+	for (int j = 0; j < nr_nodes && ret == SD_RES_SUCCESS; j++) {
+		struct lbas_node *n = &nodes[j];
+		struct sd_req hdr;
+		struct sd_rsp *rsp = (struct sd_rsp *)&hdr;
+
+		/* the missing ones come back in the same buffer */
+		sd_init_req(&hdr, SD_OP_OIDS_EXIST);
+		hdr.flags = SD_FLAG_CMD_WRITE | SD_FLAG_CMD_PIGGYBACK;
+		hdr.data_length = n->nr * sizeof(*n->oids);
+		ret = sheep_exec_req(&n->node->nid, &hdr, n->oids);
+		if (ret < 0)
+			ret = SD_RES_NETWORK_ERROR;
+		if (ret == SD_RES_NO_OBJ) {
+			uint32_t nr_missing = rsp->data_length /
+				sizeof(*n->oids);
+
+			for (uint32_t k = 0; k < nr_missing; k++)
+				present[data_oid_to_idx(n->oids[k]) - idx]--;
+			ret = SD_RES_SUCCESS;
+		}
+	}
+	for (uint32_t i = 0; i < nr; i++)
+		lost[i] = vids[i] && present[i] < needed[i];
+
+	for (int j = 0; j < nr_nodes; j++)
+		free(nodes[j].oids);
+	free(nodes);
+	free(present);
+	free(needed);
+	put_vnode_info(vinfo);
+	return ret;
+}
+
+/*
+ * Whether the replica locations a scan looked at are still valid: not
+ * while the objects move to other nodes in a recovery, where they may be
+ * missing on the nodes they belong to now, but not yet lost. Tell the
+ * host to try again later then.
+ */
+static bool lbas_scan_valid(struct lbas_work *lw)
+{
+	return !nofuse_node_in_recovery() && sys_epoch() == lw->epoch;
+}
+
+static void lbas_work_fn(struct work *work)
+{
+	struct lbas_work *lw = container_of(work, struct lbas_work, work);
+	struct ep_qe *qe = lw->qe;
+	struct nofuse_namespace *ns = lw->ns;
+	uint32_t vid = uatomic_read(&ns->vid);
+	uint64_t blocks_per_obj = SD_DATA_OBJ_SIZE / ns->blksize;
+	uint32_t idx = lw->slba / blocks_per_obj;
+	uint32_t idx_end = DIV_ROUND_UP(lw->elba, blocks_per_obj);
+	struct lbas_list list = {
+		.hdr = qe->data,
+		.max_descs = (lw->len - sizeof(*list.hdr)) /
+			sizeof(list.hdr->descs[0]),
+	};
+	uint32_t *vids = NULL;
+	bool *lost = NULL;
+	int ret, status = NVME_SC_SUCCESS;
+
+	memset(qe->data, 0, lw->len);
+	if (lw->atype == NVME_LBA_STATUS_ATYPE_TRACKED)
+		goto out;
+
+	vids = xmalloc(LBAS_IDX_CHUNK * sizeof(*vids));
+	lost = xmalloc(LBAS_IDX_CHUNK * sizeof(*lost));
+	while (idx < idx_end && !list.full) {
+		uint32_t nr = min(idx_end - idx, (uint32_t)LBAS_IDX_CHUNK);
+
+		ret = sd_read_object(vid_to_vdi_oid(vid), (char *)vids,
+				     nr * sizeof(*vids),
+				     data_vid_offset(idx));
+		if (ret != SD_RES_SUCCESS) {
+			ctrl_err(qe->ep, "get lba status: failed to read the "
+				 "inode of VDI %"PRIx32": %s", vid,
+				 sd_strerror(ret));
+			status = sd_res_to_nvme_status(ret);
+			goto out;
+		}
+		if (lw->atype == NVME_LBA_STATUS_ATYPE_SCAN) {
+			ret = lbas_scan_chunk(vids, idx, nr, lost);
+			if (!lbas_scan_valid(lw)) {
+				ctrl_info(qe->ep, "get lba status: recovery "
+					  "during the scan of VDI %"PRIx32,
+					  vid);
+				status = NVME_SC_NS_NOT_READY;
+				goto out;
+			}
+			if (ret != SD_RES_SUCCESS) {
+				ctrl_err(qe->ep, "get lba status: failed to "
+					 "check the objects of VDI %"PRIx32
+					 ": %s", vid, sd_strerror(ret));
+				status = sd_res_to_nvme_status(ret);
+				goto out;
+			}
+		}
+		for (uint32_t i = 0; i < nr && !list.full; i++, idx++) {
+			uint64_t slba = max(lw->slba, idx * blocks_per_obj);
+			uint64_t elba = min(lw->elba,
+					    (idx + 1) * blocks_per_obj);
+			uint8_t lbars = NVME_LBA_STATUS_LBARS_ALLOCATED;
+
+			if (!vids[i])
+				continue;
+			if (lw->atype == NVME_LBA_STATUS_ATYPE_SCAN) {
+				/* a lost object reads as zero */
+				if (!lost[i])
+					continue;
+				lbars = NVME_LBA_STATUS_LBARS_MAY_ERR;
+			}
+			lbas_add(&list, slba, elba, lbars);
+		}
+	}
+out:
+	free(vids);
+	free(lost);
+	list.hdr->nlsd = htole32(list.nr_descs);
+	list.hdr->cmpc = list.full ? NVME_LBA_STATUS_CMPC_INCOMPLETE :
+		NVME_LBA_STATUS_CMPC_COMPLETE;
+	qe->async_status = status;
+	ctrl_info(qe->ep, "get lba status: nsid %u atype %#x slba %"PRIu64
+		  " elba %"PRIu64": %u descriptors%s, status %#x", ns->nsid,
+		  lw->atype, lw->slba, lw->elba, list.nr_descs,
+		  list.full ? " (incomplete)" : "", status);
+}
+
+static void lbas_work_done(struct work *work)
+{
+	struct lbas_work *lw = container_of(work, struct lbas_work, work);
+
+	put_namespace(lw->ns);
+	queue_defer_qe(lw->qe->ep, lw->qe);
+	free(lw);
+}
+
+int handle_get_lba_status_complete(struct nofuse_queue *ep, struct ep_qe *qe)
+{
+	int ret;
+
+	if (qe->async_status != NVME_SC_SUCCESS) {
+		set_response(&qe->resp, qe->ccid, qe->async_status);
+		return ep->ops->send_rsp(ep, qe, &qe->resp);
+	}
+	ret = ep->ops->rma_write(ep, qe, qe->data, qe->data_addr,
+				 qe->data_len, qe->data_key, qe->data_mr);
+	if (ret)
+		ctrl_err(ep, "get lba status: tag %#x rma_write failed with "
+			 "error %d", qe->tag, ret);
+	return ret;
+}
+
+static int handle_get_lba_status(struct nofuse_queue *ep, struct ep_qe *qe,
+				 struct nvme_command *cmd)
+{
+	uint32_t nsid = le32toh(cmd->common.nsid);
+	uint64_t slba = le32toh(cmd->common.cdw10) |
+		(uint64_t)le32toh(cmd->common.cdw11) << 32;
+	uint64_t len = 4 * ((uint64_t)le32toh(cmd->common.cdw12) + 1);
+	uint32_t cdw13 = le32toh(cmd->common.cdw13);
+	uint8_t atype = cdw13 >> 24;
+	uint16_t rl = cdw13 & 0xffff;
+	struct nofuse_namespace *ns;
+	struct lbas_work *lw;
+	uint64_t nsze, elba;
+
+	ctrl_info(ep, "nsid %u tag %#x ccid %#x get lba status atype %#x "
+		  "slba %"PRIu64" rl %u len %"PRIu64, nsid, qe->tag, qe->ccid,
+		  atype, slba, rl, len);
+
+	if (atype != NVME_LBA_STATUS_ATYPE_ALLOCATED &&
+	    atype != NVME_LBA_STATUS_ATYPE_SCAN &&
+	    atype != NVME_LBA_STATUS_ATYPE_TRACKED)
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+	if (len > qe->data_len)
+		len = qe->data_len;
+	if (len < sizeof(struct nvme_lba_status))
+		return NVME_SC_INVALID_FIELD | NVME_SC_DNR;
+
+	ns = lookup_namespace(ep->ctrl, nsid);
+	if (!ns)
+		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+	if (!ns->registered) {
+		put_namespace(ns);
+		return NVME_SC_NS_NOT_READY;
+	}
+	/* A Range Length of 0 means up to the end of the namespace */
+	nsze = (uint64_t)ns->size / ns->blksize;
+	elba = rl ? slba + rl : nsze;
+	if (slba >= nsze || elba > nsze) {
+		put_namespace(ns);
+		return NVME_SC_LBA_RANGE | NVME_SC_DNR;
+	}
+
+	lw = xzalloc(sizeof(*lw));
+	lw->qe = qe;
+	lw->ns = ns;
+	lw->epoch = sys_epoch();
+	lw->atype = atype;
+	/* no scan during a recovery, see lbas_scan_valid() */
+	if (atype == NVME_LBA_STATUS_ATYPE_SCAN && !lbas_scan_valid(lw)) {
+		put_namespace(ns);
+		free(lw);
+		return NVME_SC_NS_NOT_READY;
+	}
+	lw->slba = slba;
+	lw->elba = elba;
+	lw->len = len;
+	qe->data_len = len;
+	qe->opcode = nvme_admin_get_lba_status;
+	qe->async_status = NVME_SC_SUCCESS;
+	lw->work.fn = lbas_work_fn;
+	lw->work.done = lbas_work_done;
+	queue_work(sys->nvmet_lbas_wqueue, &lw->work);
+	return -EINPROGRESS;
+}
+
 /* Reservation Report, from the reservation of the VDI on this node */
 static int handle_resv_report(struct nofuse_queue *ep, struct ep_qe *qe,
 			      struct nvme_command *cmd)
@@ -2424,6 +2856,11 @@ int handle_request(struct nofuse_queue *ep, struct ep_qe *qe,
 			ret = handle_get_features(ep, qe, cmd);
 		} else if (cmd->common.opcode == nvme_admin_format_nvm) {
 			ret = handle_format(ep, qe, cmd);
+			if (ret == -EINPROGRESS)
+				return 0;
+		} else if (cmd->common.opcode == nvme_admin_get_lba_status &&
+			   ep->ctrl->subsys->type == NVME_NQN_NVM) {
+			ret = handle_get_lba_status(ep, qe, cmd);
 			if (ret == -EINPROGRESS)
 				return 0;
 		} else if (cmd->common.opcode == nvme_admin_async_event) {

@@ -254,6 +254,11 @@ struct system_info {
 	struct work_queue *nvmet_flush_wqueue;
 	/* nvmet reservation changes, see handle_resv() */
 	struct work_queue *nvmet_resv_wqueue;
+	/*
+	 * nvmet Get LBA Status, see handle_get_lba_status(): a scan reads
+	 * every data object of the range, so not to hold up the others
+	 */
+	struct work_queue *nvmet_lbas_wqueue;
 #ifdef HAVE_HTTP
 	struct work_queue *http_wqueue;
 #endif

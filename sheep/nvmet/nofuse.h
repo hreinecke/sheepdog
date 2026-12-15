@@ -481,6 +481,12 @@ struct nofuse_ctrl {
 	uint16_t num_queues;
 	uint16_t max_queues;
 	uint32_t aen_enabled;
+	/*
+	 * LBA Status Information Report Interval, if set; the default is
+	 * the Poll Interval, see handle_set_features()
+	 */
+	uint16_t lba_status_lsiri;
+	bool lba_status_lsiri_set;
 	uint32_t aen_masked;
 	uint32_t aen_pending;
 	/* the controller registers, guarded by ctrl_mutex */
@@ -735,6 +741,7 @@ void ns_resv_load(struct nofuse_namespace *ns);
 bool is_resv_cmd(int opcode);
 int handle_resv_complete(struct nofuse_queue *ep, struct ep_qe *qe);
 int handle_format_complete(struct nofuse_queue *ep, struct ep_qe *qe);
+int handle_get_lba_status_complete(struct nofuse_queue *ep, struct ep_qe *qe);
 
 struct nvme_dsm_range;
 int ns_discard_ranges(struct nofuse_queue *ep, struct nofuse_namespace *ns,
