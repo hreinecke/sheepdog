@@ -99,9 +99,6 @@ fi
 # Checks for libraries.
 AC_CHECK_LIB([socket], [socket])
 AC_CHECK_LIB([rt], [clock_gettime], , AC_MSG_ERROR(librt not found))
-# SHA-512 crypt for the users of the admin API
-AC_CHECK_LIB([crypt], [crypt_gensalt_rn], , AC_MSG_ERROR(libcrypt not found))
-AC_CHECK_HEADERS([crypt.h], , AC_MSG_ERROR(crypt.h not found))
 
 # Checks for header files.
 AC_FUNC_ALLOCA
@@ -277,6 +274,7 @@ AC_ARG_ENABLE([http],
 	[  --enable-http            : enable http request service (default no) ],,
 	[ enable_http="no" ],)
 AM_CONDITIONAL(BUILD_HTTP, test x$enable_http = xyes)
+AC_SUBST(CRYPT_LIBS)
 
 AC_ARG_ENABLE([nfs],
 	[  --enable-nfs             : enable nfs server service (default no) ],,
@@ -499,6 +497,10 @@ if test "x${enable_http}" = xyes; then
 		AC_MSG_ERROR(fcgiapp.h header not found))
 	AC_CHECK_LIB([fcgi], [FCGX_Accept],,
 		AC_MSG_ERROR(libfcgi not found))
+	# SHA-512 crypt for the users of the admin API, in sheep and dog
+	AC_CHECK_HEADERS([crypt.h],, AC_MSG_ERROR(crypt.h not found))
+	AC_CHECK_LIB([crypt], [crypt_gensalt_rn], [CRYPT_LIBS=-lcrypt],
+		AC_MSG_ERROR(libcrypt not found))
 	AC_DEFINE_UNQUOTED(HAVE_HTTP, 1, [have http])
 	PACKAGE_FEATURES="$PACKAGE_FEATURES http"
 fi

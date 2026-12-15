@@ -103,6 +103,10 @@ if BUILD_NFS
 sheep_LDADD		+= -lrt
 endif
 
+if BUILD_HTTP
+sheep_LDADD		+= $(CRYPT_LIBS)
+endif
+
 if BUILD_NVMET
 if BUILD_GNUTLS
 sheep_LDADD		+= -lgnutls

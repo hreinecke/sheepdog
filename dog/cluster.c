@@ -14,13 +14,16 @@
 #include <ctype.h>
 #include <sys/time.h>
 #include <uuid/uuid.h>
-#include <crypt.h>
 #include <unistd.h>
 
 #include "dog.h"
 #include "sheep.h"
 #include "farm/farm.h"
 #include "json.h"
+
+#ifdef HAVE_HTTP
+#include <crypt.h>
+#endif
 
 static struct json_object *out_obj;
 
@@ -1047,6 +1050,7 @@ static int cluster_alter_copy(int argc, char **argv)
 	return EXIT_SUCCESS;
 }
 
+#ifdef HAVE_HTTP
 /*
  * The users of the http admin API, see struct sd_user: 'dog cluster user add'
  * creates the VDI holding them on demand.
@@ -1325,6 +1329,7 @@ static int cluster_user(int argc, char **argv)
 {
 	return do_generic_subcommand(cluster_user_cmd, argc, argv);
 }
+#endif /* HAVE_HTTP */
 
 static struct subcommand cluster_cmd[] = {
 	{"info", NULL, "ajprhvTd", "show cluster information",
@@ -1341,9 +1346,11 @@ static struct subcommand cluster_cmd[] = {
 	 "See 'dog cluster recover' for more information",
 	 cluster_recover_cmd, CMD_NEED_ROOT|CMD_NEED_ARG,
 	 cluster_recover, cluster_options},
+#ifdef HAVE_HTTP
 	{"user", NULL, "afjprhT",
 	 "See 'dog cluster user' for more information",
 	 cluster_user_cmd, CMD_NEED_ARG, cluster_user, cluster_options},
+#endif
 	{"reweight", NULL, "aphT", "reweight the cluster", NULL, CMD_NEED_ROOT,
 	 cluster_reweight, cluster_options},
 	{"check", NULL, "aphT", "check and repair cluster", NULL,

@@ -53,6 +53,10 @@ if BUILD_EARTHQUAKE
 dog_LDADD		+= -leq_embed
 endif
 
+if BUILD_HTTP
+dog_LDADD		+= $(CRYPT_LIBS)
+endif
+
 if BUILD_NVMET
 if BUILD_GNUTLS
 dog_LDADD		+= -lgnutls
