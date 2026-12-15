@@ -1446,9 +1446,10 @@ static int handle_get_log_page(struct nofuse_queue *ep, struct ep_qe *qe,
 		}
 		break;
 	default:
+		/* the status for a log page not supported, or reserved */
 		ctrl_err(ep, "%s: lid %02x not supported",
 			 __func__, cmd->get_log_page.lid);
-		return NVME_SC_INVALID_FIELD;
+		return NVME_SC_INVALID_LOG_PAGE | NVME_SC_DNR;
 	}
 	if (log_len > qe->data_len) {
 		ctrl_err(ep, "truncating log page");
