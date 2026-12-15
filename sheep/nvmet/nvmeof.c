@@ -612,7 +612,8 @@ static int handle_identify_ctrl(struct nofuse_queue *ep,
 			id.vwc = NVME_CTRL_VWC_PRESENT;
 	} else
 		id.oaes = htole32(NVME_AEN_CFG_DISC_CHANGE);
-	id.oncs = htole16(NVME_CTRL_ONCS_DSM | NVME_CTRL_ONCS_RESERVATIONS);
+	id.oncs = htole16(NVME_CTRL_ONCS_DSM | NVME_CTRL_ONCS_WRITE_ZEROES |
+			  NVME_CTRL_ONCS_RESERVATIONS);
 	id.acl = 3;
 	id.aerl = NVME_NR_AEN_COMMANDS - 1;
 	/*
@@ -704,12 +705,14 @@ static int handle_identify_ctrl_nvm(struct nofuse_queue *ep,
 	id.dmrsl = htole32((uint64_t)DSM_MAX_OBJECTS * SD_DATA_OBJ_SIZE >>
 			   NVME_MAX_BLOCK_SHIFT);
 	/*
-	 * WZSL bounds Write Zeroes, which we don't implement at all (ONCS
-	 * doesn't advertise it, so a compliant host won't read this
-	 * field) -- 0 here, not a limit, since asserting a specific size
-	 * for a command we don't handle would be misleading.
+	 * WZSL, in units of the minimum memory page size (4K), as a power
+	 * of two: Write Zeroes deallocates like DSM (see
+	 * handle_write_zeroes()), so allow DSM_MAX_OBJECTS objects as for
+	 * a DSM range. Without it Linux limits Write Zeroes to MDTS, and
+	 * would only zero parts of objects instead of removing them.
 	 */
-	id.wzsl = 0;
+	id.wzsl = __builtin_ctzll((uint64_t)DSM_MAX_OBJECTS *
+				  SD_DATA_OBJ_SIZE) - 12;
 
 	if (len > sizeof(id))
 		len = sizeof(id);
@@ -1283,6 +1286,7 @@ static int format_effects_log(uint8_t *data, uint64_t offset, int len)
 	log.iocs[nvme_cmd_resv_release] =
 		htole32(NVME_CMD_EFFECTS_CSUPP);
 	log.iocs[nvme_cmd_write] =
+	log.iocs[nvme_cmd_write_zeroes] =
 		htole32(NVME_CMD_EFFECTS_CSUPP | NVME_CMD_EFFECTS_LBCC);
 	len = MIN((uint64_t)len, sizeof(log) - offset);
 	memcpy(data, (uint8_t *)&log + offset, len);
@@ -1628,6 +1632,79 @@ static int handle_write(struct nofuse_queue *ep, struct ep_qe *qe,
 out_fail:
 	qe_put_ns(qe);
 	return inline_data ? fail_inline_data(ep, qe, status) : status;
+}
+
+/*
+ * Write Zeroes: deallocate the blocks, as deallocated blocks read as zero
+ * (DLFEAT, see handle_identify_ns()), whether or not the host asked for
+ * that with DEAC. The command has no data, so put a single DSM range
+ * descriptor into the buffer of the command and run it as a deallocate
+ * of the namespace backend.
+ */
+static int handle_write_zeroes(struct nofuse_queue *ep, struct ep_qe *qe,
+			       struct nvme_command *cmd)
+{
+	uint32_t nsid = le32toh(cmd->write_zeroes.nsid);
+	uint64_t slba = le64toh(cmd->write_zeroes.slba);
+	uint16_t nlb = le16toh(cmd->write_zeroes.length);
+	struct nvme_dsm_range *range;
+	int status;
+
+	qe_get_ns(ep, qe, nsid);
+	if (!qe->ns) {
+		ctrl_err(ep, "write zeroes: invalid namespace %d", nsid);
+		return NVME_SC_INVALID_NS | NVME_SC_DNR;
+	}
+	if (!qe->ns->registered) {
+		status = NVME_SC_NS_NOT_READY;
+		goto out_fail;
+	}
+
+	if (nofuse_node_in_recovery()) {
+		status = NVME_SC_ANA_TRANSITION;
+		goto out_fail;
+	}
+
+	status = ns_resv_admit(ep, qe, true);
+	if (status)
+		goto out_fail;
+
+	if (!lba_range_valid(qe->ns, slba, nlb)) {
+		ctrl_err(ep, "nsid %u write zeroes slba %"PRIu64" nlb %u "
+			 "out of range", nsid, slba, nlb + 1);
+		status = NVME_SC_LBA_RANGE | NVME_SC_DNR;
+		goto out_fail;
+	}
+
+	/*
+	 * No data: TCP has no buffer for the command then, RDMA one of
+	 * NVMF_MDTS_SIZE; the transport frees ours on releasing the tag.
+	 */
+	if (!qe->data) {
+		qe->data = malloc(sizeof(*range));
+		if (!qe->data) {
+			status = NVME_SC_INTERNAL;
+			goto out_fail;
+		}
+	}
+	range = qe->data;
+	memset(range, 0, sizeof(*range));
+	range->slba = htole64(slba);
+	/* NLB is 0's based here, but not in a range descriptor */
+	range->nlb = htole32((uint32_t)nlb + 1);
+	qe->data_len = sizeof(*range);
+	qe->opcode = nvme_cmd_dsm;
+	qe->data_remaining = 0;
+	qe->iovec.iov_base = qe->data;
+	qe->iovec.iov_len = qe->data_len;
+
+	ctrl_info(ep, "nsid %u tag %#x ccid %#x write zeroes slba %"PRIu64
+		  " nlb %u", nsid, qe->tag, qe->ccid, slba, nlb + 1);
+	return handle_data(ep, qe, -EINPROGRESS);
+
+out_fail:
+	qe_put_ns(qe);
+	return status;
 }
 
 /*
@@ -2303,6 +2380,10 @@ int handle_request(struct nofuse_queue *ep, struct ep_qe *qe,
 				return 0;
 		} else if (cmd->common.opcode == nvme_cmd_dsm) {
 			ret = handle_dsm(ep, qe, cmd);
+			if (!ret)
+				return 0;
+		} else if (cmd->common.opcode == nvme_cmd_write_zeroes) {
+			ret = handle_write_zeroes(ep, qe, cmd);
 			if (!ret)
 				return 0;
 		} else if (cmd->common.opcode == nvme_cmd_flush) {
