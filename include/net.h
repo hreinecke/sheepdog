@@ -6,6 +6,7 @@
 
 #include "list.h"
 #include "sheepdog_proto.h"
+#include "net_tls.h"
 
 /*
  * We can't always retry because if only IO NIC is down, we'll retry for ever.
@@ -34,6 +35,7 @@ struct connection {
 	char ipstr[INET6_ADDRSTRLEN];
 
 	bool dead;
+	bool tls;	/* TLS is required; the session is set up on first rx */
 };
 
 int conn_tx_off(struct connection *conn);
@@ -70,9 +72,6 @@ int do_writev2(int fd, void *hdr, size_t hdr_len, void *body, size_t body_len);
 #define writev2(fd, hdr, body, body_len)	\
 	do_writev2(fd, hdr, sizeof(*hdr), body, body_len)
 
-static inline int connect_to_addr(const uint8_t *addr, int port)
-{
-	return connect_to(addr_to_str(addr, 0), port);
-}
+int connect_to_addr(const uint8_t *addr, int port);
 
 #endif

@@ -178,9 +178,9 @@ static inline void destroy_all_slots(struct sockfd_cache_entry *entry)
 	int i;
 	for (i = 0; i < fds_count; i++)
 		if (entry->fds_io[i].fd != -1) {
-			close(entry->fds_io[i].fd);
+			net_close(entry->fds_io[i].fd);
 			entry->fds_io[i].fd = -1;
-			close(entry->fds_nio[i].fd);
+			net_close(entry->fds_nio[i].fd);
 			entry->fds_nio[i].fd = -1;
 		}
 }
@@ -393,7 +393,7 @@ static inline int revalidate_node(const struct node_id *nid)
 	fd = connect_to_addr(nid->addr, nid->port);
 	if (fd < 0)
 		return false;
-	close(fd);
+	net_close(fd);
 	sockfd_cache_add(nid);
 	return true;
 }
@@ -418,12 +418,12 @@ static void prepare_conns(struct sockfd_cache_entry *entry, bool first_only)
 		sd_write_lock(&sockfd_cache.lock);
 		if (!sockfd_cache_search(nid)) {
 			if (fd >= 0)
-				close(fd);
+				net_close(fd);
 			return;
 		}
 		if (fd >= 0) {
 			if (entry->fds_nio[idx].fd != -1)
-				close(fd);
+				net_close(fd);
 			else
 				entry->fds_nio[idx].fd = fd;
 			if (first_only) {
@@ -534,11 +534,11 @@ static void sockfd_cache_close(const struct node_id *nid, int idx, bool isIO)
 		return;
 	}
 	if (!isIO) {
-		close(entry->fds_nio[idx].fd);
+		net_close(entry->fds_nio[idx].fd);
 		entry->fds_nio[idx].fd = -1;
 		uatomic_set_false(&entry->fds_nio[idx].in_use);
 	} else {
-		close(entry->fds_io[idx].fd);
+		net_close(entry->fds_io[idx].fd);
 		entry->fds_io[idx].fd = -1;
 		uatomic_set_false(&entry->fds_io[idx].in_use);
 	}
@@ -586,7 +586,7 @@ struct sockfd *sockfd_cache_get(const struct node_id *nid)
 
 	sfd = xmalloc(sizeof(*sfd));
 	if (!sfd) {
-		close(fd);
+		net_close(fd);
 		return NULL;
 	}
 	sfd->idx = -1;
@@ -612,7 +612,7 @@ void sockfd_cache_put(const struct node_id *nid, struct sockfd *sfd)
 #ifdef SOCKFD_DEBUG
 		sd_debug("%d", sfd->fd);
 #endif
-		close(sfd->fd);
+		net_close(sfd->fd);
 		free(sfd);
 
 		tracepoint(sockfd_cache, cache_put, 0);
@@ -653,7 +653,7 @@ void sockfd_cache_del(const struct node_id *nid, struct sockfd *sfd)
 #ifdef SOCKFD_DEBUG
 		sd_debug("%d", sfd->fd);
 #endif
-		close(sfd->fd);
+		net_close(sfd->fd);
 		free(sfd);
 		return;
 	}

@@ -1165,6 +1165,11 @@ static void rx_read_header_done(int res, void *data)
 	memcpy(&req->rq, &ci->rx_hdr, sizeof(req->rq));
 
 	if (ci->rx_hdr.data_length && ci->rx_hdr.flags & SD_FLAG_CMD_WRITE) {
+		if (net_tls_active(conn->fd)) {
+			rx_read_data_done(net_tls_read_all(conn->fd, req->data,
+						ci->rx_hdr.data_length), ci);
+			return;
+		}
 		aio_read(conn->fd, req->data, ci->rx_hdr.data_length,
 			 rx_read_data_done, ci);
 		return;
@@ -1177,16 +1182,45 @@ static void rx_work(struct work *work)
 {
 	struct client_info *ci = container_of(work, struct client_info,
 					      rx_work);
+	struct connection *conn = &ci->conn;
 
-	aio_read(ci->conn.fd, &ci->rx_hdr, sizeof(ci->rx_hdr),
+	if (conn->tls) {
+		/*
+		 * The first data on a TLS connection is the ClientHello.
+		 * Don't wait for a request afterwards: pooled connections
+		 * may stay idle.  rx_main() re-arms rx without a request.
+		 */
+		if (!net_tls_active(conn->fd)) {
+			if (net_tls_handshake(conn->fd, true) < 0) {
+				sd_err("TLS handshake with %s:%d failed: %m",
+				       conn->ipstr, conn->port);
+				conn->dead = true;
+				finish_work_fn(&ci->rx_work);
+				return;
+			}
+			if (!net_tls_pending(conn->fd)) {
+				finish_work_fn(&ci->rx_work);
+				return;
+			}
+		}
+		/* aio would bypass the TLS session */
+		rx_read_header_done(net_tls_read_all(conn->fd, &ci->rx_hdr,
+						     sizeof(ci->rx_hdr)), ci);
+		return;
+	}
+
+	aio_read(conn->fd, &ci->rx_hdr, sizeof(ci->rx_hdr),
 		 rx_read_header_done, ci);
 }
+
+static void queue_rx(struct client_info *ci);
 
 static void rx_main(struct work *work)
 {
 	struct client_info *ci = container_of(work, struct client_info,
 					      rx_work);
 	struct request *req = ci->rx_req;
+	bool more;
 
 	ci->rx_req = NULL;
 
@@ -1200,9 +1234,23 @@ static void rx_main(struct work *work)
 		return;
 	}
 
-	if (conn_rx_on(&ci->conn))
+	/*
+	 * Data the TLS library already decrypted (e.g. pipelined requests)
+	 * won't make the fd readable, so receive it right away.
+	 */
+	more = net_tls_pending(ci->conn.fd);
+	if (!more && conn_rx_on(&ci->conn))
 		sd_err("switch on receiving flag failure, "
 				"connection maybe closed");
+
+	/* the TLS handshake completed without a request */
+	if (!req) {
+		finish_work_done(work);
+		if (more)
+			queue_rx(ci);
+		refcount_dec(&ci->refcnt);
+		return;
+	}
 
 	if (is_logging_op(get_sd_op(req->rq.opcode))) {
 		sd_info("req=%p, fd=%d, client=%s:%d, max=%u, op=%s, data=%s",
@@ -1222,6 +1270,8 @@ static void rx_main(struct work *work)
 
 	tracepoint(request, rx_main, ci->conn.fd, work, req);
 	finish_work_done(work);
+	if (more)
+		queue_rx(ci);
 	refcount_dec(&ci->refcnt);
 	queue_request(req);
 }
@@ -1263,6 +1313,10 @@ static void tx_work(struct work *work)
 		iovcnt = 2;
 	}
 
+	if (net_tls_active(conn->fd)) {
+		tx_write_done(net_tls_writev_all(conn->fd, iov, iovcnt), ci);
+		return;
+	}
 	aio_writev(conn->fd, iov, iovcnt, tx_write_done, ci);
 }
 
@@ -1316,7 +1370,7 @@ static void destroy_client(struct client_info *ci)
 	}
 #endif
 	sd_debug("connection from: %s:%d", ci->conn.ipstr, ci->conn.port);
-	close(ci->conn.fd);
+	net_close(ci->conn.fd);
 	free(ci);
 }
 
@@ -1388,6 +1442,21 @@ static struct client_info *create_client(int fd)
 	return ci;
 }
 
+/* receive the next request; rx must be switched off */
+static void queue_rx(struct client_info *ci)
+{
+	/*
+	 * Increment refcnt so that the client_info isn't freed while
+	 * rx_work uses it.
+	 */
+	refcount_inc(&ci->refcnt);
+	ci->rx_work.fn = rx_work;
+	ci->rx_work.done = rx_main;
+	ci->rx_work.async = true;
+	tracepoint(request, queue_request, ci->conn.fd, &ci->rx_work, 1);
+	queue_work(sys->net_wqueue, &ci->rx_work);
+}
+
 static void client_handler(int fd, int events, void *data)
 {
 	struct client_info *ci = (struct client_info *)data;
@@ -1408,17 +1477,7 @@ static void client_handler(int fd, int events, void *data)
 					"connection maybe closed");
 			return;
 		}
-
-		/*
-		 * Increment refcnt so that the client_info isn't freed while
-		 * rx_work uses it.
-		 */
-		refcount_inc(&ci->refcnt);
-		ci->rx_work.fn = rx_work;
-		ci->rx_work.done = rx_main;
-		ci->rx_work.async = true;
-		tracepoint(request, queue_request, fd, &ci->rx_work, 1);
-		queue_work(sys->net_wqueue, &ci->rx_work);
+		queue_rx(ci);
 	}
 
 	if (events & EPOLLOUT) {
@@ -1480,6 +1539,8 @@ static void listen_handler(int listen_fd, int events, void *data)
 		close(fd);
 		return;
 	}
+	/* local (unix domain) clients are trusted */
+	ci->conn.tls = is_inet_socket && net_tls_enabled();
 
 	ret = register_event(fd, client_handler, ci);
 	if (ret) {

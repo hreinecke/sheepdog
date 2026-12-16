@@ -142,6 +142,22 @@ static const char recovery_help[] =
 "\tinterval=: object recovery interval time (millisec)\n"
 "Example:\n\t$ sheep -R max=50,interval=1000 ...\n";
 
+#ifdef HAVE_NET_TLS
+static const char tls_help[] =
+"Example:\n\t$ sheep -t ca=/etc/sheepdog/ca.pem,cert=/etc/sheepdog/node.pem,"
+"key=/etc/sheepdog/node.key ...\n"
+"Available arguments:\n"
+"\tca=: PEM CA certificate(s) peer certificates must chain to\n"
+"\tcert=: PEM certificate (chain) of this sheep\n"
+"\tkey=: PEM private key of this sheep\n\n"
+"Encrypts the sheep protocol on the TCP port, both for accepted\n"
+"connections and for connections to other sheep, with mutually\n"
+"authenticated TLS 1.3.  Every sheep and every client (dog) of the cluster\n"
+"needs a certificate signed by the CA; as sheep act both as TLS server and\n"
+"client, an extended key usage must allow both serverAuth and clientAuth.\n"
+"Host names are not checked.  The unix domain socket stays plaintext.\n";
+#endif
+
 static const char vnodes_help[] =
 "Example:\n\t$ sheep -V 128\n"
 "\tset number of vnodes\n";
@@ -186,6 +202,10 @@ static struct sd_option sheep_options[] = {
 #endif
 	{'R', "recovery", true, "specify the recovery speed throttling",
 	 recovery_help},
+#ifdef HAVE_NET_TLS
+	{'t', "tls", true, "use TLS for the sheep protocol (default: disabled)",
+	 tls_help},
+#endif
 	{'u', "upgrade", false, "upgrade to the latest data layout"},
 	{'v', "version", false, "show the version"},
 	{'V', "vnodes", true, "set number of vnodes", vnodes_help},
@@ -605,6 +625,47 @@ static struct option_parser recovery_parsers[] = {
 	{ "interval=", queue_work_interval_parser },
 	{ NULL, NULL },
 };
+
+#ifdef HAVE_NET_TLS
+static struct net_tls_config tls_cfg;
+static bool use_tls;
+
+/* sheep may chdir() when daemonizing; keep the paths valid */
+static int tls_path(const char *s, const char **path)
+{
+	char *p = realpath(s, NULL);
+
+	if (!p) {
+		sd_err("invalid TLS file '%s': %m", s);
+		return -1;
+	}
+	free((char *)*path);
+	*path = p;
+	return 0;
+}
+
+static int tls_ca_parser(const char *s)
+{
+	return tls_path(s, &tls_cfg.ca_file);
+}
+
+static int tls_cert_parser(const char *s)
+{
+	return tls_path(s, &tls_cfg.cert_file);
+}
+
+static int tls_key_parser(const char *s)
+{
+	return tls_path(s, &tls_cfg.key_file);
+}
+
+static struct option_parser tls_parsers[] = {
+	{ "ca=", tls_ca_parser },
+	{ "cert=", tls_cert_parser },
+	{ "key=", tls_key_parser },
+	{ NULL, NULL },
+};
+#endif
 
 static size_t get_nr_nodes(void)
 {
@@ -1170,6 +1231,18 @@ int main(int argc, char **argv, char **envp)
 			}
 			break;
 #endif
+#ifdef HAVE_NET_TLS
+		case 't':
+			if (option_parse(optarg, ",", tls_parsers) < 0)
+				exit(1);
+			if (!tls_cfg.ca_file || !tls_cfg.cert_file ||
+			    !tls_cfg.key_file) {
+				sd_err("tls: ca, cert and key must be specified");
+				exit(1);
+			}
+			use_tls = true;
+			break;
+#endif
 #ifdef HAVE_RDMA
 		case 'I':
 			use_rdma = true;
@@ -1363,6 +1436,15 @@ int main(int argc, char **argv, char **envp)
 	ret = init_config_file();
 	if (ret)
 		goto cleanup_log;
+
+#ifdef HAVE_NET_TLS
+	if (use_tls) {
+		ret = net_tls_init(&tls_cfg);
+		if (ret)
+			goto cleanup_log;
+		sd_info("TLS enabled for the sheep protocol");
+	}
+#endif
 
 	ret = create_listen_port(bindaddr, port);
 	if (ret)

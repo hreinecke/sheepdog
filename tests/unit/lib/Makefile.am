@@ -14,7 +14,7 @@ AM_CPPFLAGS		= -I$(top_srcdir)/include			\
 			  @CHECK_CFLAGS@
 
 LIBS			= -pthread -lm					\
-			  $(top_srcdir)/lib/libsd.a			\
+			  $(top_srcdir)/lib/libsd.a @NET_TLS_LIBS@	\
 			  @CHECK_LIBS@
 
 test_util_SOURCES	= test_util.c lib/util.c		\

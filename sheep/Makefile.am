@@ -93,7 +93,7 @@ endif
 
 sheep_LDADD	  	= ../lib/libsd.a ../lib/libisa.a -luuid -lpthread -lm -ljson-c \
 			  -lurcu-bp \
-			  $(libacrd_LIBS) $(corosync_LIBS) $(LIBS)
+			  $(libacrd_LIBS) $(corosync_LIBS) $(NET_TLS_LIBS) $(LIBS)
 
 if BUILD_RDMA
 sheep_LDADD		+= -libverbs -lrdmacm

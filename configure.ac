@@ -525,6 +525,23 @@ if test "x${enable_nvmet}" = xyes; then
 		PACKAGE_FEATURES="$PACKAGE_FEATURES openssl"
 	fi
 fi
+# TLS for the sheep protocol (lib/net.c), independent of nvmet
+NET_TLS_LIBS=""
+if test "x${enable_gnutls}" = xyes; then
+	AC_DEFINE_UNQUOTED(HAVE_NET_TLS, 1, [TLS for the sheep protocol])
+	AC_DEFINE_UNQUOTED(HAVE_NET_GNUTLS, 1, [sheep protocol TLS via gnutls])
+	NET_TLS_LIBS="-lgnutls"
+	PACKAGE_FEATURES="$PACKAGE_FEATURES net-tls"
+elif test "x${enable_openssl}" = xyes; then
+	AC_DEFINE_UNQUOTED(HAVE_NET_TLS, 1, [TLS for the sheep protocol])
+	AC_DEFINE_UNQUOTED(HAVE_NET_OPENSSL, 1, [sheep protocol TLS via openssl])
+	NET_TLS_LIBS="-lssl -lcrypto"
+	PACKAGE_FEATURES="$PACKAGE_FEATURES net-tls"
+fi
+AC_SUBST(NET_TLS_LIBS)
+AM_CONDITIONAL(BUILD_NET_TLS, test "x${enable_gnutls}" = xyes -o \
+				   "x${enable_openssl}" = xyes)
+
 AM_CONDITIONAL(BUILD_TLS, test "x$enable_nvmet" = xyes -a \
 			  \( "x${enable_gnutls}" = xyes -o "x$enable_openssl" = xyes \))
 AM_CONDITIONAL(BUILD_CRYPTO, test "x$enable_nvmet" = xyes -a \

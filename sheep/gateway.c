@@ -416,7 +416,16 @@ static int wait_forward_request(struct forward_info *fi, struct request *req)
 	uint32_t err_epoch = 0;
 again:
 	pfd_info_init(fi, &pi);
-	pollret = poll(pi.pfds, pi.nr, 1000 * POLL_TIMEOUT);
+	/* decrypted TLS data doesn't make the fd readable */
+	pollret = 0;
+	for (i = 0; i < pi.nr; i++)
+		if (net_tls_pending(pi.pfds[i].fd)) {
+			pi.pfds[i].revents = POLLIN;
+			pollret++;
+		} else
+			pi.pfds[i].revents = 0;
+	if (!pollret)
+		pollret = poll(pi.pfds, pi.nr, 1000 * POLL_TIMEOUT);
 	if (pollret < 0) {
 		if (errno == EINTR)
 			goto again;

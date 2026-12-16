@@ -36,7 +36,15 @@ noinst_LIBRARIES	+= libsd.a
 
 libsd_a_SOURCES		= event.c logger.c net.c util.c rbtree.c strbuf.c \
 			  sha1.c option.c work.c sockfd_cache.c fec.c \
-			  sd_inode.c common.c json.c base64.c
+			  sd_inode.c common.c json.c base64.c tls.c
+
+if BUILD_NET_TLS
+if BUILD_GNUTLS
+libsd_a_SOURCES		+= tls-gnutls.c
+else
+libsd_a_SOURCES		+= tls-openssl.c
+endif
+endif
 
 if BUILD_CRYPTO
 if BUILD_GNUTLS

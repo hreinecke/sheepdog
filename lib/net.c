@@ -32,6 +32,7 @@
 #include "util.h"
 #include "event.h"
 #include "net.h"
+#include "net_tls.h"
 
 int conn_tx_off(struct connection *conn)
 {
@@ -248,7 +249,10 @@ int do_read(int sockfd, void *buf, uint32_t len,
 {
 	int ret, repeat = max_count;
 reread:
-	ret = read(sockfd, buf, len);
+	if (net_tls_active(sockfd))
+		ret = net_tls_recv(sockfd, buf, len);
+	else
+		ret = read(sockfd, buf, len);
 	if (ret == 0) {
 		sd_debug("connection is closed (%d bytes left)", len);
 		errno = ENOTCONN;
@@ -298,7 +302,10 @@ static int do_write(int sockfd, struct msghdr *msg, int len,
 {
 	int ret, repeat = max_count;
 rewrite:
-	ret = sendmsg(sockfd, msg, 0);
+	if (net_tls_active(sockfd))
+		ret = net_tls_sendv(sockfd, msg->msg_iov, msg->msg_iovlen);
+	else
+		ret = sendmsg(sockfd, msg, 0);
 	if (ret < 0) {
 		if (errno == EINTR)
 			goto rewrite;
@@ -371,7 +378,12 @@ static int read_rsp(int sockfd, struct sd_rsp *rsp, void *data,
 	int ret, repeat = max_count;
 
 	while (done < len) {
-		ret = recvmsg(sockfd, &msg, 0);
+		/* TLS fills one iovec at a time, all this loop needs */
+		if (net_tls_active(sockfd))
+			ret = net_tls_recv(sockfd, msg.msg_iov->iov_base,
+					   msg.msg_iov->iov_len);
+		else
+			ret = recvmsg(sockfd, &msg, 0);
 		if (ret == 0) {
 			sd_debug("connection is closed (%u bytes left)",
 				 len - done);
@@ -450,6 +462,27 @@ int exec_req(int sockfd, struct sd_req *hdr, void *data,
 	}
 
 	return 0;
+}
+
+/*
+ * Connect to a sheep, using TLS if it is configured.  Use connect_to() for
+ * services that don't speak the sheep protocol (e.g. shepherd).
+ */
+int connect_to_addr(const uint8_t *addr, int port)
+{
+	int fd;
+
+	fd = connect_to(addr_to_str(addr, 0), port);
+	if (fd < 0 || !net_tls_enabled())
+		return fd;
+
+	if (net_tls_handshake(fd, false) < 0) {
+		sd_err("TLS handshake with %s failed: %m",
+		       addr_to_str(addr, port));
+		close(fd);
+		return -1;
+	}
+	return fd;
 }
 
 const char *addr_to_str(const uint8_t *addr, uint16_t port)

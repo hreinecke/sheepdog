@@ -15,7 +15,7 @@ AM_CPPFLAGS		= -I$(top_srcdir)/include			\
 			  @CHECK_CFLAGS@
 
 LIBS			= $(top_srcdir)/lib/libsd.a		\
-			  ../mock/libmock.a -lpthread -lm		\
+			  ../mock/libmock.a -lpthread -lm @NET_TLS_LIBS@		\
 			  @CHECK_LIBS@
 
 test_vdi_SOURCES	= test_vdi.c sheep/vdi.c mock_sheep.c mock_store.c		\

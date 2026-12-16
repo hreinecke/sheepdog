@@ -455,6 +455,33 @@ out:
 	free(msg);
 }
 
+/*
+ * Talk TLS to sheep started with --tls.  Configured like the address and
+ * port, via the environment, so that it applies to every subcommand.
+ */
+static int init_tls(void)
+{
+	struct net_tls_config cfg = {
+		.ca_file = getenv("SHEEPDOG_DOG_TLS_CA"),
+		.cert_file = getenv("SHEEPDOG_DOG_TLS_CERT"),
+		.key_file = getenv("SHEEPDOG_DOG_TLS_KEY"),
+	};
+
+	if (!cfg.ca_file && !cfg.cert_file && !cfg.key_file)
+		return 0;
+	if (!cfg.ca_file || !cfg.cert_file || !cfg.key_file) {
+		sd_err("TLS needs SHEEPDOG_DOG_TLS_CA, SHEEPDOG_DOG_TLS_CERT "
+		       "and SHEEPDOG_DOG_TLS_KEY");
+		return -1;
+	}
+#ifdef HAVE_NET_TLS
+	return net_tls_init(&cfg);
+#else
+	sd_err("dog was built without TLS support");
+	return -1;
+#endif
+}
+
 int main(int argc, char **argv)
 {
 	int ch, longindex, ret;
@@ -561,6 +588,9 @@ int main(int argc, char **argv)
 	}
 
 	if (sd_inode_actor_init(dog_bnode_writer, dog_bnode_reader) < 0)
+		exit(EXIT_SYSFAIL);
+
+	if (init_tls() < 0)
 		exit(EXIT_SYSFAIL);
 
 	if (!is_stdout_console() || raw_output|| json_output)

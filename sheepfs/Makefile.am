@@ -30,7 +30,7 @@ if BUILD_HTTP
 sheepfs_SOURCES		+= http.c
 endif
 
-sheepfs_LDADD	  	= ../lib/libsd.a $(fuse_LIBS) $(LIBS) -lpthread -ljson-c
+sheepfs_LDADD	  	= ../lib/libsd.a $(fuse_LIBS) $(NET_TLS_LIBS) $(LIBS) -lpthread -ljson-c
 
 if BUILD_HTTP
 sheepfs_LDADD		+= -lcurl
