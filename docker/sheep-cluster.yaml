@@ -36,6 +36,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9000
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep1:
@@ -68,6 +71,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9001
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep2:
@@ -100,6 +106,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9002
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep3:
@@ -132,6 +141,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9003
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep4:
@@ -164,6 +176,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9004
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep5:
@@ -196,6 +211,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9005
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep6:
@@ -228,6 +246,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9006
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep7:
@@ -260,6 +281,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9007
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep8:
@@ -292,6 +316,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9008
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep9:
@@ -324,6 +351,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9009
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep10:
@@ -356,6 +386,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9010
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep11:
@@ -388,6 +421,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9011
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep12:
@@ -420,6 +456,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9012
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep13:
@@ -452,6 +491,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9013
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep14:
@@ -484,6 +526,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9014
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep15:
@@ -516,6 +561,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9015
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep16:
@@ -548,6 +596,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9016
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep17:
@@ -580,6 +631,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9017
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep18:
@@ -612,6 +666,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9018
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep19:
@@ -644,6 +701,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9019
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep20:
@@ -676,6 +736,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9020
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep21:
@@ -708,6 +771,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9021
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep22:
@@ -740,6 +806,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9022
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   sheep23:
@@ -772,6 +841,9 @@ services:
       - SHEEP_TRADDR=127.0.0.1
       - SHEEP_TRSVCID=9023
       - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api
+      - SHEEP_TLS_CA=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/ca.pem}
+      - SHEEP_TLS_CERT=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/cert.pem}
+      - SHEEP_TLS_KEY=${SHEEP_TLS:+${SHEEP_BASE_DIR}/tls/key.pem}
       - VALGRIND=${VALGRIND}
     command: ${VALGRIND} /usr/sbin/sheep -f
   nginx:

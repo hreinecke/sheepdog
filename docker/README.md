@@ -50,6 +50,16 @@ or default to "n1 n2 n3". If any of the nodes already exist they will
 be killed and removed. You can specify the image with IMAGE, or
 default to sheepdog:latest.
 
+`docker/start_cluster.sh tls` encrypts the sheep protocol with TLS: it
+generates a CA (kept in `${STORE}/tls` on the host for later runs) and a
+certificate for every sheep and for dog, or uses the CA, certificate and
+key passed in with SHEEP_TLS_CA, SHEEP_TLS_CERT and SHEEP_TLS_KEY for all
+of them.  Every sheep gets its CA, certificate and key in the `tls`
+directory below its base directory, `${STORE}/<node>/tls` on the host.
+The containers use TLS whenever SHEEP_TLS is set, so keep it set when
+restarting them with `docker compose`; the script prints it and the
+SHEEPDOG_DOG_TLS_* variables dog on the host needs.
+
 Use `docker/cdog` to run dog commands on the cluster nodes. You can
 specify the target node with NODE=nodename, or default to n1.
 

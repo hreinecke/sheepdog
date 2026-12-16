@@ -3,4 +3,7 @@
 node=${NODE:-n1}
 docker=${DOCKER:-docker}
 
-$docker exec -t $node /usr/bin/dog $*
+# With TLS, use the certificate of the sheep in the container (empty without)
+$docker exec -t $node sh -c 'SHEEPDOG_DOG_TLS_CA="$SHEEP_TLS_CA" \
+	SHEEPDOG_DOG_TLS_CERT="$SHEEP_TLS_CERT" \
+	SHEEPDOG_DOG_TLS_KEY="$SHEEP_TLS_KEY" exec /usr/bin/dog "$@"' dog "$@"

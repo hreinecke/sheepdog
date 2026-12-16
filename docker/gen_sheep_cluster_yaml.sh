@@ -22,6 +22,9 @@ services:
     command: echo sheep container ready
 EOF
 
+# Setting SHEEP_TLS enables TLS for the sheep protocol, with ca.pem,
+# cert.pem and key.pem in the tls directory below the sheep base directory,
+# see start_cluster.sh.
 for i in $(seq ${NUM_NODES}); do
     node=$(( $i - 1 ))
     port=$(( $node + 7000 ))
@@ -57,6 +60,9 @@ for i in $(seq ${NUM_NODES}); do
     echo "      - SHEEP_TRADDR=127.0.0.1"
     echo "      - SHEEP_TRSVCID=${disc_port}"
     echo "      - SHEEP_HTTP=host=0.0.0.0,port=8000,swift,s3,api"
+    echo "      - SHEEP_TLS_CA=\${SHEEP_TLS:+\${SHEEP_BASE_DIR}/tls/ca.pem}"
+    echo "      - SHEEP_TLS_CERT=\${SHEEP_TLS:+\${SHEEP_BASE_DIR}/tls/cert.pem}"
+    echo "      - SHEEP_TLS_KEY=\${SHEEP_TLS:+\${SHEEP_BASE_DIR}/tls/key.pem}"
     echo "      - VALGRIND=\${VALGRIND}"
     echo "    command: \${VALGRIND} /usr/sbin/sheep -f"
 done
