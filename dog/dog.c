@@ -459,12 +459,20 @@ out:
  * Talk TLS to sheep started with --tls.  Configured like the address and
  * port, via the environment, so that it applies to every subcommand.
  */
+static const char *tls_getenv(const char *name)
+{
+	const char *val = getenv(name);
+
+	/* empty variables count as unset */
+	return val && *val ? val : NULL;
+}
+
 static int init_tls(void)
 {
 	struct net_tls_config cfg = {
-		.ca_file = getenv("SHEEPDOG_DOG_TLS_CA"),
-		.cert_file = getenv("SHEEPDOG_DOG_TLS_CERT"),
-		.key_file = getenv("SHEEPDOG_DOG_TLS_KEY"),
+		.ca_file = tls_getenv("SHEEPDOG_DOG_TLS_CA"),
+		.cert_file = tls_getenv("SHEEPDOG_DOG_TLS_CERT"),
+		.key_file = tls_getenv("SHEEPDOG_DOG_TLS_KEY"),
 	};
 
 	if (!cfg.ca_file && !cfg.cert_file && !cfg.key_file)

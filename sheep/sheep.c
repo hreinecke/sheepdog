@@ -155,7 +155,9 @@ static const char tls_help[] =
 "authenticated TLS 1.3.  Every sheep and every client (dog) of the cluster\n"
 "needs a certificate signed by the CA; as sheep act both as TLS server and\n"
 "client, an extended key usage must allow both serverAuth and clientAuth.\n"
-"Host names are not checked.  The unix domain socket stays plaintext.\n";
+"Host names are not checked.  The unix domain socket stays plaintext.\n\n"
+"The files can also be given with SHEEP_TLS_CA, SHEEP_TLS_CERT and\n"
+"SHEEP_TLS_KEY; this option overrides them.\n";
 #endif
 
 static const char vnodes_help[] =
@@ -665,6 +667,44 @@ static struct option_parser tls_parsers[] = {
 	{ "key=", tls_key_parser },
 	{ NULL, NULL },
 };
+
+static bool tls_cfg_complete(void)
+{
+	if (!tls_cfg.ca_file || !tls_cfg.cert_file || !tls_cfg.key_file) {
+		sd_err("tls: ca, cert and key must be specified");
+		return false;
+	}
+	return true;
+}
+
+/* SHEEP_TLS_{CA,CERT,KEY}; empty variables count as unset */
+static void tls_env(void)
+{
+	static const struct {
+		const char *name;
+		int (*parser)(const char *);
+	} vars[] = {
+		{ "SHEEP_TLS_CA", tls_ca_parser },
+		{ "SHEEP_TLS_CERT", tls_cert_parser },
+		{ "SHEEP_TLS_KEY", tls_key_parser },
+	};
+	const char *opt;
+	bool any = false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(vars); i++) {
+		opt = getenv(vars[i].name);
+		if (!opt || !strlen(opt))
+			continue;
+		if (vars[i].parser(opt) < 0)
+			exit(1);
+		any = true;
+	}
+	if (!any)
+		return;
+	if (!tls_cfg_complete())
+		exit(1);
+	use_tls = true;
+}
 #endif
 
 static size_t get_nr_nodes(void)
@@ -1060,6 +1100,9 @@ int main(int argc, char **argv, char **envp)
 			exit(1);
 		}
 	}
+#ifdef HAVE_NET_TLS
+	tls_env();
+#endif
 	if ((opt = getenv("SHEEP_VNODES")) && strlen(opt)) {
 		nr_vnodes = str_to_u16(opt);
 		if (errno != 0) {
@@ -1233,13 +1276,9 @@ int main(int argc, char **argv, char **envp)
 #endif
 #ifdef HAVE_NET_TLS
 		case 't':
-			if (option_parse(optarg, ",", tls_parsers) < 0)
+			if (option_parse(optarg, ",", tls_parsers) < 0 ||
+			    !tls_cfg_complete())
 				exit(1);
-			if (!tls_cfg.ca_file || !tls_cfg.cert_file ||
-			    !tls_cfg.key_file) {
-				sd_err("tls: ca, cert and key must be specified");
-				exit(1);
-			}
 			use_tls = true;
 			break;
 #endif
