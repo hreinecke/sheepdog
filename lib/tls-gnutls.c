@@ -229,6 +229,19 @@ ssize_t tlsb_send(struct tlsb_session *s, const void *buf, size_t len)
 	return record_error(s, ret, "send");
 }
 
+int tlsb_key_update(struct tlsb_session *s)
+{
+	int ret;
+
+	do {
+		ret = gnutls_session_key_update(s->session, 0);
+	} while (ret == GNUTLS_E_INTERRUPTED);
+
+	if (ret == GNUTLS_E_SUCCESS)
+		return 0;
+	return record_error(s, ret, "key update");
+}
+
 bool tlsb_pending(struct tlsb_session *s)
 {
 	return gnutls_record_check_pending(s->session) > 0;

@@ -22,6 +22,7 @@
 struct tlsb_session {
 	SSL *ssl;
 	bool established;
+	bool key_update;	/* a KeyUpdate is scheduled, not yet sent */
 };
 
 static SSL_CTX *ctx;
@@ -198,6 +199,35 @@ ssize_t tlsb_send(struct tlsb_session *s, const void *buf, size_t len)
 	if (ret == 1)
 		return done;
 	ret = ssl_result(s, ret, "TLS send failed");
+	if (ret == 0) {
+		errno = EPIPE;
+		return TLSB_ERR;
+	}
+	return ret;
+}
+
+int tlsb_key_update(struct tlsb_session *s)
+{
+	int ret;
+
+	ERR_clear_error();
+	if (!s->key_update) {
+		if (SSL_key_update(s->ssl, SSL_KEY_UPDATE_NOT_REQUESTED) != 1) {
+			log_ssl_errors("TLS key update failed");
+			errno = EPROTO;
+			return TLSB_ERR;
+		}
+		s->key_update = true;
+	}
+
+	/* SSL_key_update() only schedules it, send it right away */
+	errno = 0;
+	ret = SSL_do_handshake(s->ssl);
+	if (ret == 1) {
+		s->key_update = false;
+		return 0;
+	}
+	ret = ssl_result(s, ret, "TLS key update failed");
 	if (ret == 0) {
 		errno = EPIPE;
 		return TLSB_ERR;

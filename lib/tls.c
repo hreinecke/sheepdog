@@ -35,6 +35,20 @@
 /* plaintext gathered per record when sending small iovecs (max TLS record) */
 #define TLS_STAGE_SIZE		16384
 #define TLS_HANDSHAKE_TIMEOUT	(MAX_POLLTIME * 1000)	/* ms */
+/*
+ * Rekey (TLS 1.3 KeyUpdate) before sending, after this much data was sent
+ * with the current key, or when it is older than this.  Well within the
+ * AES-GCM limit of 2^24.5 full-size records per key.  Each end rekeys the
+ * direction it sends in.
+ */
+#ifndef TLS_REKEY_BYTES
+#define TLS_REKEY_BYTES		(10ULL << 30)
+#endif
+#ifndef TLS_REKEY_INTERVAL
+#define TLS_REKEY_INTERVAL	(60 * 60 * 1000)	/* ms */
+#endif
+/* gnutls drops a connection which receives more than 8 KeyUpdates/s */
+#define TLS_REKEY_MIN_INTERVAL	1000	/* ms */
 
 struct net_tls_session {
 	struct tlsb_session *b;
@@ -45,6 +59,12 @@ struct net_tls_session {
 	struct sd_mutex lock;
 	int rcv_timeout;	/* ms, -1 for none */
 	int snd_timeout;	/* ms, -1 for none */
+
+	/* rekeying, protected by lock */
+	uint64_t key_sent;	/* bytes sent with the current key */
+	int64_t key_time;	/* when the current key was set up, ms */
+	bool send_pending;	/* tlsb_send() must be repeated first */
+	bool key_update;	/* tlsb_key_update() must be repeated first */
 };
 
 static struct net_tls_session **sessions;
@@ -200,6 +220,7 @@ int net_tls_handshake(int fd, bool server)
 		}
 	}
 
+	s->key_time = now_ms();
 	old = __atomic_exchange_n(&sessions[fd], s, __ATOMIC_ACQ_REL);
 	if (old) {
 		/* the fd was closed with close() instead of net_close() */
@@ -256,6 +277,41 @@ ssize_t net_tls_recv(int fd, void *buf, size_t len)
 }
 
 /*
+ * Rekey if due, called with the lock held before sending.  Returns 0 to go
+ * on sending, or a TLSB_* code.
+ */
+static int tls_rekey(struct net_tls_session *s)
+{
+	int ret;
+
+	/* the libraries insist on a send being repeated before anything else */
+	if (s->send_pending)
+		return 0;
+	if (!s->key_update) {
+		int64_t age = now_ms() - s->key_time;
+
+		if (age < TLS_REKEY_MIN_INTERVAL)
+			return 0;
+		if (s->key_sent < TLS_REKEY_BYTES && age < TLS_REKEY_INTERVAL)
+			return 0;
+	}
+
+	ret = tlsb_key_update(s->b);
+	if (ret == TLSB_WANT_READ || ret == TLSB_WANT_WRITE) {
+		s->key_update = true;
+		return ret;
+	}
+	s->key_update = false;
+	if (ret == 0) {
+		sd_debug("TLS key update after %" PRIu64 " bytes",
+			 s->key_sent);
+		s->key_sent = 0;
+		s->key_time = now_ms();
+	}
+	return ret;
+}
+
+/*
  * Send the start of the iovec array, returning the number of bytes sent.
  *
  * Small iovecs (e.g. a request header followed by its data) are gathered
@@ -300,7 +356,14 @@ ssize_t net_tls_sendv(int fd, const struct iovec *iov, int iovcnt)
 
 	for (;;) {
 		sd_mutex_lock(&s->lock);
-		ret = tlsb_send(s->b, buf, len);
+		ret = tls_rekey(s);
+		if (!ret) {
+			ret = tlsb_send(s->b, buf, len);
+			s->send_pending = ret == TLSB_WANT_READ ||
+					  ret == TLSB_WANT_WRITE;
+			if (ret > 0)
+				s->key_sent += ret;
+		}
 		err = errno;
 		sd_mutex_unlock(&s->lock);
 		if (ret >= 0)

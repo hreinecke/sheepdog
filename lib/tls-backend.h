@@ -36,6 +36,14 @@ int tlsb_handshake(struct tlsb_session *s);
 ssize_t tlsb_recv(struct tlsb_session *s, void *buf, size_t len);
 /* bytes sent (at least 1) */
 ssize_t tlsb_send(struct tlsb_session *s, const void *buf, size_t len);
+/*
+ * Send a TLS 1.3 KeyUpdate and switch to a new key for sending; 0 once it
+ * is sent.  The peer isn't asked to update its key: it rekeys on its own,
+ * and gnutls fails when KeyUpdates asking for one cross on the wire,
+ * contrary to RFC 8446 4.6.3.  Must not be called while a tlsb_send() is to be
+ * repeated, nor tlsb_send() while a tlsb_key_update() is.
+ */
+int tlsb_key_update(struct tlsb_session *s);
 /* true if tlsb_recv() can return data without reading from the fd */
 bool tlsb_pending(struct tlsb_session *s);
 /* best-effort close_notify, then free; does not close the fd */
