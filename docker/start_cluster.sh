@@ -14,6 +14,12 @@ for arg in "$@"; do
     esac
 done
 
+# The users of the admin API need a dog built with --enable-http
+if ! $DOG cluster 2>&1 | grep -q '^  cluster user$'; then
+    echo "$DOG has no 'cluster user', configure it with --enable-http" >&2
+    exit 1
+fi
+
 NODES=$(seq 0 4)
 
 eval $(grep -E '^(SHEEP_STORE|STORE|SHEEP[0-9]+_IP)=' $ENV)
@@ -122,6 +128,21 @@ done
 # nginx serving the KV/S3 interface and the admin API of the sheep
 docker compose --env-file ${ENV} -f ${SHEEP} up -d nginx
 
+# The admin API, served by sheep0 through nginx
+API_URL=${SHEEP_API_URL:-http://localhost/sheepdog/api}
+
+# api <method> <path> [<JSON body>]: a request to the admin API as the user
+# below; fails on an HTTP error, after printing the error sheep returned
+api() {
+    curl -sS --fail-with-body --retry 5 --retry-connrefused \
+        -u "${API_USER}:${API_PASSWORD}" -X "$1" \
+        ${3:+-H 'Content-Type: application/json' -d "$3"} \
+        "${API_URL}$2" || { echo; exit 1; }
+}
+
+# Formatting and the users stay with dog: the users are kept in a VDI, so
+# the API can't authenticate a request before the cluster is formatted,
+# and it has no requests for the users
 $DOG cluster format -l -U
 # The user of the admin API, below /sheepdog/api, kept in the cluster
 API_USER=${SHEEP_API_USER:-admin}
@@ -138,9 +159,10 @@ if [ "${tls}" ]; then
     echo "  export SHEEPDOG_DOG_TLS_KEY=${SHEEPDOG_DOG_TLS_KEY}"
 fi
 [ "${format_only}" ] && exit 0
-$DOG acl create nqn.subsys-1
-$DOG vdi create nqn.ns-1 512M
-$DOG acl add vdi nqn.subsys-1 nqn.ns-1
-$DOG acl add member nqn.subsys-1 $(cat /etc/nvme/hostnqn)
-$DOG acl list -j | jq
+api POST /acls '{"name": "nqn.subsys-1"}'
+api POST /vdis '{"name": "nqn.ns-1", "size": "512M"}'
+api POST /acls/nqn.subsys-1/vdis '{"vdi": "nqn.ns-1"}'
+api POST /acls/nqn.subsys-1/members \
+    "$(jq -cn --arg m "$(cat /etc/nvme/hostnqn)" '{member: $m}')"
+api GET /acls | jq
 
